@@ -196,7 +196,11 @@ function Invoke-WorkerRun($Record) {
             $Record.deferredMs.Count -lt 1 -or $Record.deferredMs[0] -lt $Record.acquiredMs -or
             $Record.deferredMs[-1] -gt $Record.releasedMs -or
             $Record.doneMs -lt $Record.releasedMs -or $Record.doneMs -gt $Record.wallMs) {
-            throw 'The log does not confirm the simulated worker interval or clean exit.'
+            $failed = [regex]::Matches($text, '\b[a-z_0-9><=]+=(?:FAIL|fail)\b') | ForEach-Object Value
+            $tray = [regex]::Matches($text, 'tray_(?:add_ok|delete_ok|failures)=\d+') | ForEach-Object Value
+            throw ("Unconfirmed worker interval, exit={0} acquired={1} released={2} done={3} wall={4} deferred={5} {6} {7}" -f
+                $Record.exitCode,$Record.acquiredMs,$Record.releasedMs,$Record.doneMs,$Record.wallMs,
+                ($Record.deferredMs -join ','),($failed -join ','),($tray -join ','))
         }
         foreach ($marker in @(
             'SMOKE_RESULT auto_ok=true ok=true exit=0', 'jobs_started=1 jobs_accepted=1 jobs_stale=0',

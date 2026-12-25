@@ -61,8 +61,6 @@ if ($Worker) {
         $report.stage = 'uia'
         & (Join-Path $PSScriptRoot 'test-rust-uia-isolated.ps1') -Exe $gui -ReportPath $uia
         if ($LASTEXITCODE) { throw 'Isolated UIA probe failed' }
-        $report.stage = 'worker latency'
-        & "$PSScriptRoot/test-rust-worker-latency.ps1" -Exe $gui -ReportPath "$package/worker-latency.json"
         foreach ($binary in $cli,$gui) {
             # -Clean tests refusal only, after independently verifying both
             # the caller's role and the EXE's non-elevated --status response.
@@ -106,6 +104,8 @@ if ($Worker) {
             MsiSha256=$env:MR_MSI_SHA
         }
         & "$PSScriptRoot/test-rust-msi-hosted.ps1" @msiArgs
+        $report.stage = 'worker latency'
+        & "$PSScriptRoot/test-rust-worker-latency.ps1" -Exe $gui -ReportPath "$package/worker-latency.json"
         $report.stage = 'finished'
         $report.passed = $true
     } catch {
@@ -118,7 +118,7 @@ if ($Worker) {
     exit 0
 }
 
-$base = '09bcbaa820695b6103c51ce8200384ecd8e13dca'
+$base = 'e95ec4805d739fc0cb2039e0e1089570c50aea68'
 $push = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
 $head = git rev-parse HEAD
 $parents = @((git cat-file -p HEAD) -cmatch '^parent [0-9a-f]{40}$')
