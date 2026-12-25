@@ -83,6 +83,14 @@ jobs:
             PackageDirectory = Join-Path $env:RUNNER_TEMP 'memreduct-rs-preview-package'
           }
           ./scripts/ci-rust.ps1 @paths -Offline -UseInheritedToolchain
+      - name: Check native UI and CLI refusal as Basic User
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          MR_HOST_TYPE: ${{ runner.environment }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: ./scripts/test-hosted-basic-user.ps1
       - name: Upload preview and corresponding source
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -92,6 +100,7 @@ jobs:
             ${{ runner.temp }}/memreduct-rs-preview-package/pe-report.json
             ${{ runner.temp }}/memreduct-rs-preview-package/desktop-locales-*.json
             ${{ runner.temp }}/memreduct-rs-preview-package/desktop-uia-*.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/desktop-basic.json
           if-no-files-found: error
           retention-days: 7
       - name: Upload debug symbols separately
