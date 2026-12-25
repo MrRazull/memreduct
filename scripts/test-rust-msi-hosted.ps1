@@ -165,6 +165,37 @@ $report = [ordered]@{
     cleanupErrors=@(); registrationAbsent=$false; directoryAbsent=$false
     profilePreserved=$false; occupiedRejected=$false; fixtureRemoved=$false
     shortcutVerified=$false; shortcutRemoved=$false; foreignShortcutPreserved=$false
+    markerKeyInitiallyAbsent=$false; markersVerified=$false; markerKeyAbsent=$false
+    occupiedReasonVerified=$false; menuReasonVerified=$false
+}
+
+function Assert-MrMarkerState([ValidateSet('absent','installed')][string]$Expected) {
+    # Read-only. Only the MSI may create or remove its own five named DWORDs.
+    # Do not log paths, the names of foreign entries or their contents.
+    $report.markerKeyAbsent = $false
+    $hive = $node = $null
+    try {
+        $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+            [Microsoft.Win32.RegistryHive]::CurrentUser,[Microsoft.Win32.RegistryView]::Registry64)
+        $node = $hive.OpenSubKey($markerKey,$false)
+        $report.markerKeyAbsent = $null -eq $node
+        if ($Expected -eq 'absent') {
+            if (!$report.markerKeyAbsent) { throw 'occupied' }
+            return
+        }
+        if (!$node -or $node.SubKeyCount -ne 0 -or $node.ValueCount -ne 5) { throw 'unexpected layout' }
+        $names = $node.GetValueNames()
+        foreach ($name in 'cli','gui','lang','license','portable') {
+            if ($names -cnotcontains $name -or $node.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::DWord -or
+                $node.GetValue($name) -ne 1) { throw 'unexpected marker' }
+        }
+        $report.markersVerified = $true
+    } catch {
+        throw "Failed to verify private HKCU markers (expected $Expected)"
+    } finally {
+        if ($node) { $node.Dispose() }
+        if ($hive) { $hive.Dispose() }
+    }
 }
 
 function Get-MrMsiFailure([string]$Log) {
@@ -178,7 +209,7 @@ function Get-MrMsiFailure([string]$Log) {
         $last = ''
         foreach ($line in (Get-Content -LiteralPath $Log)) {
             if ($line -match '\bError\s+([0-9]{4})\b') { $codes += $Matches[1] }
-            if ($line -match '\b2228\b' -and $line -match '\b(Signature|AppSearch|DrLocator|RegLocator|IniLocator|CompLocator|Shortcut|Directory|File|Media|Feature|Component|Upgrade|Property)\b') {
+            if ($line -match '\b2228\b' -and $line -match '\b(Signature|AppSearch|DrLocator|RegLocator|IniLocator|CompLocator|Registry|Shortcut|Directory|File|Media|Feature|Component|Upgrade|Property)\b') {
                 $missing += $Matches[1]
             }
             if ($line -match '^Action start [^ ]+:\s+([A-Za-z0-9_]{1,72})\.') { $last = $Matches[1] }
@@ -188,6 +219,16 @@ function Get-MrMsiFailure([string]$Log) {
         }
         return "MSI errors=$($codes -join ','), 2228-tables=$($missing -join ','), failed=$($failed -join ','), last=$last"
     } catch { return 'unreadable MSI log' }
+}
+
+function Assert-MrConflictReason([ValidateSet('occupied','menu')][string]$Tag, [string]$Reason) {
+    $log = Join-Path $root "msi-${Tag}_i.log"
+    $verified = (Test-Path -LiteralPath $log -PathType Leaf) -and
+        (Select-String -LiteralPath $log -SimpleMatch -CaseSensitive -Pattern $Reason -Quiet)
+    $report["${Tag}ReasonVerified"] = $verified
+    if (!$verified) {
+        throw "Unconfirmed $Tag rejection (expected LaunchConditions), $(Get-MrMsiFailure $log)"
+    }
 }
 
 function Invoke-MrHostedMsi([string]$Action, [string]$Target, [string]$Tag=$Action, [int]$ExpectedExit=0) {
@@ -213,6 +254,7 @@ function Invoke-MrHostedMsi([string]$Action, [string]$Target, [string]$Tag=$Acti
 }
 
 function Assert-MrProfileOnly {
+    Assert-MrMarkerState absent
     if ([MrHostedMsi]::Installed($product,$testedSid) -or (Test-Path -LiteralPath $menuDir) -or
         (Get-MrCanonicalPath $installDir) -ine $installDir -or
         (Get-MrCanonicalPath $ini) -ine $ini -or
@@ -224,6 +266,7 @@ function Assert-MrProfileOnly {
 
 function Test-MrHostedProfile {
     $report.stage = 'profile-preflight'
+    Assert-MrMarkerState absent
     if ((Test-Path -LiteralPath $installDir) -or (Test-Path -LiteralPath $menuDir) -or
         [MrHostedMsi]::Installed($product,$testedSid)) {
         throw 'Profile exercise needs a clean installation path'
@@ -252,11 +295,7 @@ function Test-MrHostedProfile {
         $report.profilePreserved = $true
         $report.stage = 'occupied-directory'
         Invoke-MrHostedMsi 'i' $MsiPath 'occupied_i' 1603
-        $log = Join-Path $root 'msi-occupied_i.log'
-        $reason = 'Back up and move the existing Rust preview directory first.'
-        if (!(Select-String -LiteralPath $log -SimpleMatch $reason -Quiet)) {
-            throw "Installation failed for an unconfirmed reason, $(Get-MrMsiFailure $log)"
-        }
+        Assert-MrConflictReason occupied 'Back up and move the existing Rust preview directory first.'
         Assert-MrProfileOnly
         $report.occupiedRejected = $true
         $report.stage = 'profile-cleanup'
@@ -288,6 +327,7 @@ function Test-MrHostedProfile {
             } catch { $report.cleanupErrors += "profile cleanup $($_.Exception.Message)" }
         }
         try {
+            Assert-MrMarkerState absent
             $report.registrationAbsent = ![MrHostedMsi]::Installed($product,$testedSid)
             $report.directoryAbsent = !(Test-Path -LiteralPath $installDir)
             $report.shortcutRemoved = !(Test-Path -LiteralPath $menuDir)
@@ -325,6 +365,7 @@ function Assert-MrMenuLink {
 
 function Test-MrMenuCollision {
     $report.stage = 'occupied-start-menu'
+    Assert-MrMarkerState absent
     if ((Test-Path -LiteralPath $installDir) -or (Test-Path -LiteralPath $menuDir) -or
         [MrHostedMsi]::Installed($product,$testedSid)) {
         throw 'Expected a clean profile before the shortcut collision test'
@@ -343,14 +384,13 @@ function Test-MrMenuCollision {
         finally { $file.Dispose() }
         if ((Get-FileHash -LiteralPath $shortcut).Hash -cne $expected) { throw 'Menu fixture mismatch' }
         Invoke-MrHostedMsi 'i' $MsiPath 'menu_i' 1603
-        $log = Join-Path $root 'msi-menu_i.log'
-        $reason = 'The Rust preview Start menu directory already exists.'
-        if (!(Select-String -LiteralPath $log -SimpleMatch $reason -Quiet) -or
-            [MrHostedMsi]::Installed($product,$testedSid) -or (Test-Path -LiteralPath $installDir) -or
+        Assert-MrConflictReason menu 'The Rust preview Start menu directory already exists.'
+        Assert-MrMarkerState absent
+        if ([MrHostedMsi]::Installed($product,$testedSid) -or (Test-Path -LiteralPath $installDir) -or
             (Get-MrCanonicalPath $shortcut) -ine $shortcut -or
             @(Get-ChildItem -LiteralPath $menuDir -Force).Count -ne 1 -or
             (Get-FileHash -LiteralPath $shortcut).Hash -cne $expected) {
-            throw "Start menu conflict not safely refused, $(Get-MrMsiFailure $log)"
+            throw 'Unexpected installation, menu contents or modified shortcut after conflict'
         }
         $report.foreignShortcutPreserved = $true
     } finally {
@@ -371,11 +411,13 @@ function Test-MrMenuCollision {
             if (Test-Path -LiteralPath $menuDir) { [IO.Directory]::Delete($menuDir,$false) }
         }
     }
+    Assert-MrMarkerState absent
     if ((Test-Path -LiteralPath $menuDir) -or (Test-Path -LiteralPath $installDir) -or
         [MrHostedMsi]::Installed($product,$testedSid)) { throw 'Start menu fixture not removed' }
 }
 
 function Assert-MrInstalledFiles {
+    Assert-MrMarkerState installed
     if ((Get-MrCanonicalPath $installDir) -ine $installDir -or
         @(Get-ChildItem -LiteralPath $installDir -Force).Count -ne 5 -or $receipt.files.Count -ne 5) {
         throw 'Unexpected installation directory or file count'
@@ -428,9 +470,13 @@ try {
         throw 'Missing or inconsistent MSI verification result'
     }
     $product = $receipt.productCode
+    $markerKey = 'Software\MemReductRustPreview-' + $product.Trim('{}')
+    if ($receipt.markerKey -cne $markerKey) { throw 'Unexpected MSI marker location' }
     $report.productCode = $product
     $report.gitHead = $receipt.gitHead
     $report.stage = 'preflight'
+    Assert-MrMarkerState absent
+    $report.markerKeyInitiallyAbsent = $true
     $installDir = Join-Path $local $receipt.directory
     $programs = [Environment]::GetFolderPath('Programs','DoNotVerify')
     if (!$programs -or (Get-MrCanonicalPath $programs) -ine $programs -or !(Test-MrChildPath $programs $env:APPDATA) -or
@@ -483,15 +529,17 @@ try {
             $report.shortcutRemoved = !(Test-Path -LiteralPath $menuDir)
             if (!$report.shortcutRemoved) { $report.cleanupErrors += 'Start menu directory remains' }
         } catch { $report.cleanupErrors += 'Cannot check preview directory' }
+        try { Assert-MrMarkerState absent }
+        catch { $report.cleanupErrors += 'Cannot confirm removal of preview HKCU markers' }
         $report.removed = $report.Contains('exit_x') -and $report.exit_x -eq 0 -and
-            $report.registrationAbsent -and $report.directoryAbsent -and $report.shortcutRemoved
+            $report.registrationAbsent -and $report.directoryAbsent -and $report.shortcutRemoved -and $report.markerKeyAbsent
     }
     # Policy denial is evidence of an unavailable standard-user installation,
     # never a successful install. Accept only the initial /i with no residue.
     if (!$HostedOwner -and $server2022 -and $report.stage -ceq 'install' -and $report.Contains('exit_i') -and
         $report.exit_i -eq 1625 -and !$report.Contains('exit_x') -and !$report.installed -and
         !$report.cleanupErrors.Count -and $report.registrationAbsent -and
-        $report.directoryAbsent -and $report.shortcutRemoved) {
+        $report.directoryAbsent -and $report.shortcutRemoved -and $report.markerKeyAbsent -and !$report.markersVerified) {
         $report.stage = 'policyRejected'
         $report.policyRejected = $true
         $report.policyDetail = $failure
@@ -506,6 +554,8 @@ try {
     }
     Test-MrHostedProfile
     Test-MrMenuCollision
+    if (!$report.markerKeyInitiallyAbsent -or !$report.markersVerified -or !$report.markerKeyAbsent -or
+        !$report.occupiedReasonVerified -or !$report.menuReasonVerified) { throw 'Incomplete marker or conflict checks' }
     $report.stage = 'finished'
     $report.passed = $true
 } catch {

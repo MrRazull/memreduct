@@ -116,7 +116,7 @@ if ($Worker) {
     exit 0
 }
 
-$base = '9d999a9a77f78111031a447c08decc4e80243bea'
+$base = '7c00095f2f95394225682a85825195b908947176'
 $push = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
 $head = git rev-parse HEAD
 $parents = @((git cat-file -p HEAD) -cmatch '^parent [0-9a-f]{40}$')
@@ -265,7 +265,8 @@ Copy-Item -LiteralPath "$scratch/msi-basic.json","$root/native-reference/referen
 if ($install.policyRejected) {
     # Server 2022 may prohibit an unmanaged standard-user install. Preserve
     # the rejection separately. A client job must complete as a standard user.
-    if ($arch -cne 'x64' -or [Environment]::OSVersion.Version.Build -ne 20348 -or
+    if ($arch -cne 'x64' -or [Environment]::OSVersion.Version.Build -ne 20348 -or !$install.server2022 -or
+        $install.hostedOwner -or $install.elevated -or !$install.markerKeyInitiallyAbsent -or !$install.markerKeyAbsent -or
         $install.stage -cne 'policyRejected' -or !$install.standardUser -or $install.exit_i -ne 1625 -or
         $install.passed -or $install.installed -or $install.removed -or $install.statuses.Count -or
         !$install.registrationAbsent -or !$install.directoryAbsent -or !$install.shortcutRemoved -or
@@ -276,12 +277,16 @@ if ($install.policyRejected) {
     $ownerMsi = Join-Path $package $msi.Name
     & "$PSScriptRoot/test-rust-msi-hosted.ps1" @pins -MsiPath $ownerMsi -MsiSha256 $built.msiSha256 -HostedOwner
     $install = Get-Content -Raw -LiteralPath "$package/msi-owner.json" | ConvertFrom-Json
-    if ($install.standardUser -or $install.policyRejected) { throw 'Invalid owner receipt' }
-} elseif (!$install.standardUser) { throw 'Expected a standard-user installation' }
+    if ($install.standardUser -or $install.policyRejected -or !$install.hostedOwner -or !$install.elevated -or
+        !$install.server2022) { throw 'Invalid owner receipt' }
+} elseif (!$install.standardUser -or $install.elevated -or $install.hostedOwner) { throw 'Expected a standard-user installation' }
 if (!$install.passed -or !$install.installed -or !$install.removed -or $install.stage -cne 'finished' -or
     !$install.registrationAbsent -or !$install.directoryAbsent -or $install.exit_i -ne 0 -or $install.exit_x -ne 0 -or
     !$install.profilePreserved -or !$install.occupiedRejected -or !$install.fixtureRemoved -or
     !$install.shortcutVerified -or !$install.shortcutRemoved -or !$install.foreignShortcutPreserved -or
+    !$install.markerKeyInitiallyAbsent -or !$install.markersVerified -or !$install.markerKeyAbsent -or
+    !$install.occupiedReasonVerified -or !$install.menuReasonVerified -or
+    @($install.statuses | Where-Object { $_.exitCode -ne 0 -or $_.elevated -ne $install.elevated }).Count -or
     $install.exit_menu_i -ne 1603 -or
     $install.exit_profile_i -ne 0 -or $install.exit_profile_x -ne 0 -or $install.exit_occupied_i -ne 1603 -or
     $install.profileSha256 -notmatch '^[a-f0-9]{64}$' -or $install.gitHead -cne $head -or

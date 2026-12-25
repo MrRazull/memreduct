@@ -11,6 +11,9 @@
     loop removes only this process's notification icon before each targeted
     TaskbarCreated; it does not restart Explorer. Each removal records the
     single NIM_DELETE and every GetRect result before the timed recovery.
+    For a separate diagnostic run, -WarmupSeconds 40 records one hidden
+    idle sample per second before the usual six warmup cycles. By default
+    there is no idle delay. Keep the original run for acceptance.
     wmNullLatencyMs times the first WM_NULL after visibility or recovery.
     postToReplyMs includes the posted command, polling and the same reply.
     Add -HotkeyLifecycle to check owned hotkey registrations and conflict
@@ -29,7 +32,8 @@ param(
     [ValidateRange(0, 2147483647)][int]$LegacyCoexistencePid = 0,
     [string]$ReportPath,
     [string]$CProfileReadback,
-    [string]$LegacyCProfileReadback
+    [string]$LegacyCProfileReadback,
+    [ValidateRange(0, 3600)][int]$WarmupSeconds = 0
 )
 
 Set-StrictMode -Version Latest
@@ -53,6 +57,9 @@ $buttonChecked = 1
 $tabGetItemCount = 0x1304
 $timeoutMs = 10000
 $windowPollMs = 20
+if ($WarmupSeconds -and -not ($LifecycleCycles -or $TaskbarCycles)) {
+    throw '-WarmupSeconds requires -LifecycleCycles or -TaskbarCycles.'
+}
 
 function Assert-NoPreviewInstance {
     $mutex = $null
@@ -314,6 +321,27 @@ function Invoke-DesktopLifecycle($Report) {
             throw 'The preview did not stay hidden after reannouncing an existing tray icon.'
         }
         $Report['presentTrayReannounce'] = $true
+    }
+
+    if ($WarmupSeconds) {
+        # Keep the diagnostic interval separate from the six ordinary
+        # warmup cycles, their baseline, and every timed observation.
+        $Report.idleWarmup = [Collections.Generic.List[object]]::new()
+        $idle = [Diagnostics.Stopwatch]::StartNew()
+        for ($second = 0; $second -le $WarmupSeconds; $second++) {
+            $remaining = 1000 * $second - $idle.ElapsedMilliseconds
+            if ($remaining -gt 0) { [Threading.Thread]::Sleep([int]$remaining) }
+            if ($main.HasExited -or [MemReductDesktopTest]::IsWindowVisible($window)) {
+                throw "The preview did not stay hidden during idle warmup at second $second."
+            }
+            $sample = Get-DesktopSample $main $second 'idle-hidden'
+            $sample.idleMs = $idle.Elapsed.TotalMilliseconds
+            $Report.idleWarmup.Add($sample)
+        }
+        if (-not [MemReductDesktopTest]::HasTrayIcon($window, $main.Id) -or
+            (Get-FileHash -LiteralPath $profile).Hash -cne $Report.profileInitialSha256) {
+            throw 'Idle warmup lost the tray icon or changed the test profile.'
+        }
     }
 
     $startMinimizedValue = 0
@@ -861,6 +889,7 @@ try {
                 countersScriptSha256 = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'gui-desktop-counters.ps1')).Hash
                 lifecycleRequested = $LifecycleCycles
                 taskbarRequested = $TaskbarCycles
+                warmupSeconds = $WarmupSeconds
                 hotkeyRequested = [bool]$HotkeyLifecycle
                 scope = 'Short ordinary Release preview run. Tray cycles use targeted TaskbarCreated after removing the preview icon. Hotkey lifecycle checks Win32 registrations without sending keypresses. No Explorer restart or long-duration acceptance.'
                 warmup = [Collections.Generic.List[object]]::new()

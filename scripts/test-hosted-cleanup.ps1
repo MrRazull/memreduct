@@ -4,7 +4,7 @@
 param()
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$base = '51fd2f26582f39ac965803e590d7d76f161a5ee3'
+$base = '7c00095f2f95394225682a85825195b908947176'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or
     $env:MR_HOST_TYPE -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
     $env:GITHUB_REPOSITORY -cne 'MrRazull/memreduct' -or
@@ -33,10 +33,20 @@ $triple = Get-MrRustTarget $arch
 $work = Join-Path $env:RUNNER_TEMP 'memreduct-hosted-once'
 $null = New-Item -ItemType Directory -Path $work
 $cli = Join-Path $work 'memreduct-rs.exe'
+$gui = Join-Path $work 'memreduct-rs-gui.exe'
 $probe = Join-Path $work 'hosted_cleanup.exe'
 $source = Join-Path $env:RUNNER_TEMP 'memreduct-rs-build/cli/memreduct-rs.exe'
+$guiSource = Join-Path $env:RUNNER_TEMP 'memreduct-rs-build/gui/memreduct-rs-gui.exe'
+$cliHash = Get-MrSha256 $source
+$guiHash = Get-MrSha256 $guiSource
 Copy-Item -LiteralPath $source -Destination $cli
-if ((Get-MrSha256 $source) -cne (Get-MrSha256 $cli)) { throw 'CLI changed' }
+Copy-Item -LiteralPath $guiSource -Destination $gui
+function Assert-CleanImages {
+    if ((Get-MrSha256 $cli) -cne $cliHash -or (Get-MrSha256 $gui) -cne $guiHash) {
+        throw 'Unexpected cleanup image'
+    }
+}
+Assert-CleanImages
 $target = Join-Path $work 'build'
 Push-Location -LiteralPath (Join-Path $PSScriptRoot '../rust')
 try {
@@ -49,11 +59,14 @@ try {
     rustc @options
     if ($LASTEXITCODE) { throw 'Probe build failed' }
 } finally { Pop-Location }
-foreach ($path in $cli,$probe) {
+foreach ($path in $cli,$gui,$probe) {
     if ((Get-MrPeHeader $path).architecture -cne $arch) { throw 'Non-native image' }
 }
+$probeHash = Get-MrSha256 $probe
 
 function Invoke-CheckedProcess([string]$File, [string[]]$Arguments) {
+    Assert-CleanImages
+    if ($File -ceq $probe -and (Get-MrSha256 $probe) -cne $probeHash) { throw 'Probe changed' }
     $psi = [Diagnostics.ProcessStartInfo]::new($File)
     $psi.WorkingDirectory = $work
     $psi.UseShellExecute = $false
@@ -65,12 +78,34 @@ function Invoke-CheckedProcess([string]$File, [string[]]$Arguments) {
     try {
         $out = $child.StandardOutput.ReadToEndAsync()
         $err = $child.StandardError.ReadToEndAsync()
-        if (!$child.WaitForExit(90000)) { $child.Kill(); throw 'Timeout, no retry' }
+        if (!$child.WaitForExit(90000)) { $child.Kill($true); throw 'Timeout, no retry' }
+        Assert-CleanImages
         if ($err.GetAwaiter().GetResult().Length) { throw 'Unexpected stderr' }
         $json = ConvertFrom-Json -InputObject $out.GetAwaiter().GetResult()
         if ($json -isnot [pscustomobject]) { throw 'Expected a JSON object' }
         [pscustomobject]@{ code=$child.ExitCode; body=$json }
     } finally { $child.Dispose() }
+}
+
+function Assert-BusyCheck($Check) {
+    if ($Check.scope -cne 'sameSession' -or $Check.eventBefore -cne 'notPresent' -or
+        $Check.eventHeld -cne 'busy' -or $Check.eventAfterRelease -cne 'notBusy' -or
+        $Check.eventAfterDrop -cne 'notPresent' -or $Check.profileBlocked -isnot [bool] -or
+        !$Check.profileBlocked -or $Check.privilegesUnchanged -isnot [bool] -or
+        !$Check.privilegesUnchanged -or $Check.cases -isnot [array] -or $Check.cases.Length -ne 2) {
+        throw 'Unexpected production cleanup lock state'
+    }
+    $names = 'memreduct-rs.exe','memreduct-rs-gui.exe'
+    $expected = '{"command":"clean","success":false,"exitCode":1,"error":"cleanup_busy","message":"Cleanup skipped: another cleanup owns the global cleanup lock or its state could not be checked.","regions":[]}'
+    for ($i=0; $i -lt $names.Length; $i++) {
+        $case = $Check.cases[$i]
+        if ($case.binary -cne $names[$i] -or $case.exitCode -isnot [long] -or $case.exitCode -ne 1 -or
+            $case.stderrEmpty -isnot [bool] -or !$case.stderrEmpty -or $case.eventAfter -cne 'busy' -or
+            (ConvertTo-Json -InputObject $case.result -Compress -Depth 5) -cne $expected) {
+            throw 'Unexpected busy refusal'
+        }
+    }
+    Write-Host 'PASS same-session Global lock, both EXEs returned cleanup_busy with exit 1 and zero regions'
 }
 
 function Get-ExpectedKeys([int]$Mask) {
@@ -79,6 +114,45 @@ function Get-ExpectedKeys([int]$Mask) {
         standbyList=8;standbyPriority0List=4;registryCache=64;combineMemoryLists=32
     }
     foreach ($entry in $regions.GetEnumerator()) { if ($Mask -band $entry.Value) { $entry.Key } }
+}
+
+function Assert-VolumeInventory($Inventory, $Backend) {
+    # No per-GUID events are available. An inference is valid only for a
+    # stable, complete inventory and a successful flush of every volume.
+    if ($Inventory.stable -isnot [bool] -or !$Inventory.stable -or
+        $Inventory.matchedBackend -isnot [bool] -or !$Inventory.matchedBackend -or
+        $Inventory.beforeCount -ne $Backend.seen -or $Inventory.afterCount -ne $Backend.seen -or
+        $Backend.seen -ne $Backend.opened -or $Backend.seen -ne $Backend.flushed -or
+        $Backend.openFailures -or $Backend.flushFailures -or $Backend.enumerationError -or
+        $Backend.firstError -cne '0x00000000' -or $Backend.status -cne '0x00000000') {
+        throw 'Cannot attribute aggregate results to a stable volume inventory'
+    }
+    $types = @()
+    foreach ($row in $Inventory.byType) {
+        if ($row.type -cnotin 'unknown','noRoot','removable','fixed','remote','cdrom','ramdisk' -or
+            $row.type -cin $types -or $row.withLetter -lt 0 -or $row.withoutLetter -lt 0 -or
+            ($row.withLetter + $row.withoutLetter) -le 0) { throw 'Invalid drive type counts' }
+        $types += $row.type
+    }
+    $total = 0
+    foreach ($column in 'withLetter','withoutLetter') {
+        $group = $Inventory.$column
+        $count = ($Inventory.byType | Measure-Object -Property $column -Sum).Sum
+        $kinds = @($Inventory.byType | Where-Object { $_.$column -gt 0 }).Count
+        if ($group.count -ne $count -or $group.driveTypes -ne $kinds) {
+            throw 'Drive type totals do not match the letter classification'
+        }
+        if ($count -gt 0) {
+            if ($group.inferredOpened -ne $count -or $group.inferredFlushed -ne $count) {
+                throw 'Incomplete volume coverage'
+            }
+        } elseif ($null -ne $group.inferredOpened -or $null -ne $group.inferredFlushed) {
+            throw 'Cannot claim coverage of an absent volume class'
+        }
+        $total += $count
+        Write-Host "0x80 $column volumes=$count driveTypes=$kinds (inferred from stable snapshots and aggregate success)"
+    }
+    if ($total -ne $Backend.seen) { throw 'Inventory total does not match the backend' }
 }
 
 function Assert-Outcome($Result, [int]$Mask) {
@@ -119,6 +193,8 @@ function Assert-Outcome($Result, [int]$Mask) {
             ($r.before | ConvertTo-Json -Compress) -cne ($r.after | ConvertTo-Json -Compress)) {
             throw 'Probe did not verify privilege restoration'
         }
+        Assert-BusyCheck $r.busyCheck
+        Assert-VolumeInventory $r.volumeInventory $r.volumeFlush
     } elseif ($r.command -cne 'clean' -or $r.statsUpdated -or $r.PSObject.Properties['memoryReadings'] -or
         $r.bytesBefore -lt 0 -or $r.bytesAfter -lt 0 -or
         $r.bytesReleased -ne [Math]::Max([long]0,([long]$r.bytesBefore - [long]$r.bytesAfter))) {
@@ -128,11 +204,13 @@ function Assert-Outcome($Result, [int]$Mask) {
 
 $profileFile = Join-Path $work 'memreduct-rs-preview.ini'
 [IO.File]::WriteAllText((Join-Path $work 'portable.dat'),'MemReduct.RustPreview.Profile.v1',[Text.Encoding]::ASCII)
-$status = Invoke-CheckedProcess $cli @('--status','--json')
-if ($status.code -or $status.body.elevated -ne $true) { throw 'No existing elevation' }
+foreach ($binary in $cli,$gui) {
+    $status = Invoke-CheckedProcess $binary @('--status','--json')
+    if ($status.code -or $status.body.elevated -isnot [bool] -or !$status.body.elevated) { throw 'No existing elevation' }
+}
 $report = [ordered]@{
     commit=$head; os=[Environment]::OSVersion.Version.ToString(); arch=$arch
-    cli=(Get-MrSha256 $cli); probe=(Get-MrSha256 $probe)
+    cli=$cliHash; gui=$guiHash; probe=$probeHash
     cases=[Collections.Generic.List[object]]::new()
     passed=$false
 }
