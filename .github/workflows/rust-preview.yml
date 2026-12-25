@@ -88,7 +88,7 @@ jobs:
           }
           ./scripts/ci-rust.ps1 @paths -Offline -UseInheritedToolchain
       - name: Check that a restricted administrator cannot run cleanup
-        if: github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == '7c00095f2f95394225682a85825195b908947176'
+        if: github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == '81d9e17d276fda5762f25bbe273f306f746083aa'
         shell: pwsh
         timeout-minutes: 3
         env:
@@ -98,7 +98,7 @@ jobs:
           TMP: ${{ runner.temp }}
         run: ./scripts/test-hosted-restricted.ps1
       - name: Reproduce native C reference and test C core
-        if: github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == '7c00095f2f95394225682a85825195b908947176'
+        if: github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == '81d9e17d276fda5762f25bbe273f306f746083aa'
         shell: pwsh
         env:
           MR_HOST_TYPE: ${{ runner.environment }}
@@ -107,7 +107,7 @@ jobs:
           TMP: ${{ runner.temp }}
         run: ./scripts/build-hosted-reference.ps1 -Architecture $env:MR_ARCH
       - name: Check desktop, C and Rust CLI, MSI installation and removal under a temporary standard user
-        if: github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == '7c00095f2f95394225682a85825195b908947176'
+        if: github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == '81d9e17d276fda5762f25bbe273f306f746083aa'
         shell: pwsh
         timeout-minutes: 12
         env:
@@ -142,37 +142,5 @@ jobs:
         with:
           name: memreduct-rs-symbols-${{ matrix.arch }}
           path: ${{ runner.temp }}/memreduct-rs-preview-package/symbols/*.pdb
-          if-no-files-found: error
-          retention-days: 7
-      - name: One-time native cleanup on the disposable VM
-        id: cleanup
-        if: >-
-          success() &&
-          github.repository == 'MrRazull/memreduct' && github.event_name == 'push' &&
-          github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 &&
-          github.event.before == '7c00095f2f95394225682a85825195b908947176' &&
-          runner.environment == 'github-hosted' && runner.os == 'Windows' && runner.arch == matrix.arch
-        shell: pwsh
-        timeout-minutes: 10
-        env:
-          MR_HOST_TYPE: ${{ runner.environment }}
-          MR_PUSH_BASE: ${{ github.event.before }}
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-        run: |
-          ./scripts/test-hosted-cleanup.ps1
-          $argsForReport = @{
-            Path = Join-Path $env:RUNNER_TEMP 'memreduct-hosted-once/cleanup.json'
-            PeReportPath = Join-Path $env:RUNNER_TEMP 'memreduct-rs-preview-package/pe-report.json'
-            ExpectedCommit = $env:GITHUB_SHA
-            Architecture = $env:RUNNER_ARCH.ToLowerInvariant()
-          }
-          ./scripts/verify-hosted-cleanup.ps1 @argsForReport | Select-Object arch,cases,regions,probeFlushed,bothClassesObserved
-      - name: Keep the native cleanup evidence
-        if: "!cancelled() && (steps.cleanup.outcome == 'success' || steps.cleanup.outcome == 'failure')"
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: memreduct-native-cleanup-${{ matrix.arch }}
-          path: ${{ runner.temp }}/memreduct-hosted-once/cleanup.json
           if-no-files-found: error
           retention-days: 7

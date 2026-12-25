@@ -116,7 +116,7 @@ if ($Worker) {
     exit 0
 }
 
-$base = '7c00095f2f95394225682a85825195b908947176'
+$base = '81d9e17d276fda5762f25bbe273f306f746083aa'
 $push = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
 $head = git rev-parse HEAD
 $parents = @((git cat-file -p HEAD) -cmatch '^parent [0-9a-f]{40}$')

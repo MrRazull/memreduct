@@ -84,6 +84,86 @@ function Test-PreviewBuildInputs {
     }
 }
 
+function Write-PreviewFixtureManifest([string]$Root, $Metadata) {
+    # -InputObject preserves a one-element root array for malformed fixtures.
+    $path = Join-Path $Root 'manifest.json'
+    ConvertTo-Json -InputObject $Metadata -Depth 20 | Set-Content -LiteralPath $path -Encoding utf8NoBOM
+    $sums = @($Metadata.files | ForEach-Object { "$($_.sha256) *$($_.path)" })
+    $sums += "$(Get-MrSha256 $path) *manifest.json"
+    Set-Content -LiteralPath (Join-Path $Root 'SHA256SUMS.txt') -Value $sums -Encoding ascii
+}
+
+function Test-PreviewManifestShape([string]$Stage) {
+    $candidate = Join-Path $work 'shape'
+    Copy-Item -LiteralPath $Stage -Destination $candidate -Recurse
+    $original = Get-Content -LiteralPath (Join-Path $Stage 'manifest.json') -Raw
+    # Only the manifest and its digest change. Preserve the known-good
+    # payload checksum lines even while deliberately breaking files[].
+    $sums = @(Get-Content -LiteralPath (Join-Path $Stage 'SHA256SUMS.txt') |
+        Where-Object { $_ -notmatch ' \*manifest\.json$' })
+    $path = Join-Path $candidate 'manifest.json'
+    foreach ($case in 'wrapped-manifest','string-schema','string-signed','numeric-autoUpdate',
+        'numeric-manualInstallOnly','string-productionReady','numeric-gitDirty','missing-gitDirty',
+        'array-channel','scalar-files','array-file-path','string-file-size','scalar-sources','array-source-path',
+        'array-sourceArchive','array-buildInfo','scalar-gui-features','nested-gui-features',
+        'null-cli-features','blank-cli-feature','bench-gui-features') {
+        $m = $original | ConvertFrom-Json
+        $expected = switch ($case) {
+            'wrapped-manifest' { $m = @($m); 'Invalid manifest object or schema' }
+            'string-schema' { $m.schema = '2'; 'Invalid manifest object or schema' }
+            'string-signed' { $m.signed = 'false'; 'Expected boolean signed' }
+            'numeric-autoUpdate' { $m.autoUpdate = 0; 'Expected boolean autoUpdate' }
+            'numeric-manualInstallOnly' { $m.manualInstallOnly = 1; 'Expected boolean manualInstallOnly' }
+            'string-productionReady' { $m.productionReady = 'false'; 'Expected boolean productionReady' }
+            'numeric-gitDirty' { $m.gitDirty = 0; 'Expected boolean gitDirty' }
+            'missing-gitDirty' { $m.PSObject.Properties.Remove('gitDirty'); 'Expected boolean gitDirty' }
+            'array-channel' { $m.channel = @($m.channel); 'Expected string channel' }
+            'scalar-files' { $m.files = $m.files[0]; 'Invalid manifest buildInfo or files' }
+            'array-file-path' { $m.files[0].path = @($m.files[0].path); 'Invalid manifest file entry' }
+            'string-file-size' { $m.files[0].size = [string]$m.files[0].size; 'Invalid manifest file entry' }
+            'scalar-sources' { $m.sources = $m.sources[0]; 'Invalid manifest source inventory' }
+            'array-source-path' { $m.sources[0].path = @($m.sources[0].path); 'Invalid manifest source entry' }
+            'array-sourceArchive' { $m.sourceArchive = @($m.sourceArchive); 'Invalid manifest sourceArchive object' }
+            'array-buildInfo' { $m.buildInfo = @($m.buildInfo); 'Invalid manifest buildInfo or files' }
+            'scalar-gui-features' { $m.buildInfo.gui.features = 'gui'; 'unexpected binary/features' }
+            'nested-gui-features' { $m.buildInfo.gui.features = ,@('gui'); 'unexpected binary/features' }
+            'null-cli-features' { $m.buildInfo.cli.features = $null; 'unexpected binary/features' }
+            'blank-cli-feature' { $m.buildInfo.cli.features = @(''); 'unexpected binary/features' }
+            'bench-gui-features' { $m.buildInfo.gui.features = @('gui','bench'); 'unexpected binary/features' }
+        }
+        ConvertTo-Json -InputObject $m -Depth 20 | Set-Content -LiteralPath $path -Encoding utf8NoBOM
+        $sums + "$(Get-MrSha256 $path) *manifest.json" |
+            Set-Content -LiteralPath (Join-Path $candidate 'SHA256SUMS.txt') -Encoding ascii
+        Invoke-Package -Arguments @('-VerifyOnly', '-PackagePath', $candidate, '-SourcePath', "$Stage-source.zip") -ExpectedError $expected
+        Write-Host "PASS rejected $case with updated manifest hash"
+    }
+
+    foreach ($schema in 1,2) {
+        $legacy = Join-Path $work "legacy-$schema"
+        Copy-Item -LiteralPath $Stage -Destination $legacy -Recurse
+        $m = $original | ConvertFrom-Json
+        $m.PSObject.Properties.Remove('profileMode')
+        $marker = Join-Path $legacy 'app/portable.dat'
+        if ($schema -eq 1) {
+            $m.schema = 1
+            foreach ($component in 'cli','gui') {
+                $m.buildInfo.$component.PSObject.Properties.Remove('binary')
+                $m.buildInfo.$component.PSObject.Properties.Remove('features')
+            }
+            $m.files = @($m.files | Where-Object path -CNE 'app/portable.dat')
+            [IO.File]::Delete($marker)
+        } else {
+            [IO.File]::WriteAllBytes($marker,[byte[]]@())
+            $record = $m.files | Where-Object path -CEQ 'app/portable.dat'
+            $record.size = 0
+            $record.sha256 = Get-MrSha256 $marker
+        }
+        Write-PreviewFixtureManifest $legacy $m
+        Invoke-Package -Arguments @('-VerifyOnly', '-PackagePath', $legacy, '-Architecture', $Architecture)
+        Write-Host "PASS legacy schema $schema staging verify"
+    }
+}
+
 $result = $false
 try {
     if ($PackagePath) {
@@ -157,10 +237,7 @@ try {
             $manifest.buildInfo.$component.artifactSha256 = $entry.sha256
             $manifest.buildInfo.$component.artifactSizeBytes = $entry.size
         }
-        $manifest | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $manifestPath -Encoding utf8NoBOM
-        $sums = @($manifest.files | ForEach-Object { "$($_.sha256) *$($_.path)" })
-        $sums += "$(Get-MrSha256 $manifestPath) *manifest.json"
-        Set-Content -LiteralPath (Join-Path $candidate 'SHA256SUMS.txt') -Value $sums -Encoding ascii
+        Write-PreviewFixtureManifest $candidate $manifest
         Invoke-Package -Arguments @('-VerifyOnly', '-PackagePath', $candidate, '-SourcePath', "$stage-source.zip") -ExpectedError $expected
         Write-Host "PASS rejected $case with updated checksums"
     }
@@ -178,22 +255,7 @@ try {
         Write-Host "PASS rejected $case"
     }
 
-    # Semantic manifest gate: rewrite both manifest and its SHA256SUMS entry so
-    # the rejection must come from the buildInfo feature check, not checksums.
-    $candidate = Join-Path $work 'bad-manifest-features'
-    Copy-Item -LiteralPath $stage -Destination $candidate -Recurse
-    $manifestPath = Join-Path $candidate 'manifest.json'
-    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-    $manifest.buildInfo.gui.features = @('gui', 'bench')
-    $manifest | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $manifestPath -Encoding utf8NoBOM
-    $newManifestHash = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    $sumsPath = Join-Path $candidate 'SHA256SUMS.txt'
-    $sumLines = @(Get-Content -LiteralPath $sumsPath | ForEach-Object {
-        if ($_ -match ' \*manifest\.json$') { "$newManifestHash *manifest.json" } else { $_ }
-    })
-    Set-Content -LiteralPath $sumsPath -Value $sumLines -Encoding utf8NoBOM
-    Invoke-Package -Arguments @('-VerifyOnly', '-PackagePath', $candidate) -ExpectedError 'unexpected binary/features'
-    Write-Host 'PASS rejected bad-manifest-features'
+    Test-PreviewManifestShape $stage
 
     if (-not $PackagePath) { Test-PreviewBuildInputs }
 

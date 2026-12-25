@@ -51,16 +51,21 @@ function Test-PreviewVersion([string]$Text) {
 
 function Assert-PreviewBinary($Info, [string]$Component, [string]$Target, [switch]$Legacy) {
     $expectedBinary = if ($Component -eq 'gui') { $guiName } else { $cliName }
-    $expectedFeatures = if ($Component -eq 'gui') { 'gui' } else { '' }
+    if ($Info -isnot [System.Management.Automation.PSCustomObject]) { throw "Invalid $Component buildInfo object" }
     $hasIdentity = $null -ne $Info.PSObject.Properties['binary'] -or $null -ne $Info.PSObject.Properties['features']
     if ($Legacy -and -not $hasIdentity) {
         Write-Warning "Legacy $Component metadata has no recorded binary/features."
     }
-    elseif ($Info.binary -cne $expectedBinary -or (@($Info.features) -join ',') -cne $expectedFeatures) {
+    elseif ($Info.binary -isnot [string] -or $Info.binary -cne $expectedBinary -or
+        $Info.features -isnot [array] -or
+        ($Component -eq 'cli' -and $Info.features.Length -ne 0) -or
+        ($Component -eq 'gui' -and ($Info.features.Length -ne 1 -or
+            $Info.features[0] -isnot [string] -or $Info.features[0] -cne 'gui'))) {
         throw "$Component build has unexpected binary/features (the bench GUI is excluded)"
     }
-    if ($Info.target -cne $Target) { throw "$Component build target must be $Target" }
-    if ($Info.cargoProfile -cne 'release' -or $Info.locked -isnot [bool] -or -not $Info.locked) {
+    if ($Info.target -isnot [string] -or $Info.target -cne $Target) { throw "$Component build target must be $Target" }
+    if ($Info.cargoProfile -isnot [string] -or $Info.cargoProfile -cne 'release' -or
+        $Info.locked -isnot [bool] -or -not $Info.locked) {
         throw "$Component build must be a locked Release"
     }
 }
@@ -100,7 +105,7 @@ function Get-PackageBuildInfo([string]$ExePath, [string]$Component, [string]$Tar
     if (-not (Test-Path -LiteralPath $infoPath -PathType Leaf)) {
         throw "build-info.json not found next to $Component exe: $infoPath"
     }
-    $info = Get-Content -LiteralPath $infoPath -Raw | ConvertFrom-Json
+    $info = Get-Content -LiteralPath $infoPath -Raw | ConvertFrom-Json -NoEnumerate
     if ($info.schema -cne 'memreduct-rust-build/2' -or $info.success -isnot [bool] -or
         -not $info.success -or $info.component -cne $Component) {
         throw "build-info.json does not describe a successful current $Component build: $infoPath"
@@ -173,6 +178,45 @@ function Assert-PreviewFileSet([string]$Root, [string[]]$Expected) {
     }
 }
 
+function Assert-PreviewManifestShape($Manifest) {
+    # PowerShell coerces comparisons to the left-hand type. A JSON string
+    # "false" can compare equal to $false yet be truthy in a later check.
+    if ($Manifest -isnot [System.Management.Automation.PSCustomObject] -or
+        ($Manifest.schema -isnot [long] -and $Manifest.schema -isnot [int]) -or $Manifest.schema -notin 1,2) {
+        throw 'Invalid manifest object or schema'
+    }
+    foreach ($field in 'signed','autoUpdate','manualInstallOnly','productionReady','gitDirty') {
+        $value = $Manifest.PSObject.Properties[$field]
+        if ($field -eq 'gitDirty' -and $Manifest.schema -eq 1 -and $null -eq $value) { continue }
+        if ($null -eq $value -or $value.Value -isnot [bool]) { throw "Expected boolean $field" }
+    }
+    foreach ($field in 'kind','channel','version','architecture','gitHead','cliSha256','guiSha256') {
+        if ($Manifest.$field -isnot [string]) { throw "Expected string $field" }
+    }
+    if ($Manifest.buildInfo -isnot [System.Management.Automation.PSCustomObject] -or $Manifest.files -isnot [array]) {
+        throw 'Invalid manifest buildInfo or files'
+    }
+    foreach ($item in $Manifest.files) {
+        if ($item -isnot [System.Management.Automation.PSCustomObject] -or
+            $item.path -isnot [string] -or $item.sha256 -isnot [string] -or
+            ($item.size -isnot [long] -and $item.size -isnot [int])) { throw 'Invalid manifest file entry' }
+    }
+    if ($Manifest.schema -eq 2) {
+        if ($Manifest.sources -isnot [array] -or $Manifest.sourceSha256 -isnot [string]) {
+            throw 'Invalid manifest source inventory'
+        }
+        foreach ($item in $Manifest.sources) {
+            if ($item -isnot [System.Management.Automation.PSCustomObject] -or
+                $item.path -isnot [string] -or $item.sha256 -isnot [string]) { throw 'Invalid manifest source entry' }
+        }
+        if ($null -ne $Manifest.sourceArchive -and
+            ($Manifest.sourceArchive -isnot [System.Management.Automation.PSCustomObject] -or
+             $Manifest.sourceArchive.name -isnot [string] -or $Manifest.sourceArchive.sha256 -isnot [string])) {
+            throw 'Invalid manifest sourceArchive object'
+        }
+    }
+}
+
 function Verify-PreviewRoot([string]$Root) {
     $marker = Join-Path $Root 'app/portable.dat'
     $portable = Test-Path -LiteralPath $marker -PathType Leaf
@@ -185,8 +229,9 @@ function Verify-PreviewRoot([string]$Root) {
             throw "checksum mismatch: $relative"
         }
     }
-    $manifest = Get-Content -LiteralPath (Join-Path $Root 'manifest.json') -Raw | ConvertFrom-Json
-    if ($manifest.schema -notin @(1, 2) -or $manifest.kind -cne 'memreduct-rs-preview-package' -or
+    $manifest = Get-Content -LiteralPath (Join-Path $Root 'manifest.json') -Raw | ConvertFrom-Json -NoEnumerate
+    Assert-PreviewManifestShape $manifest
+    if ($manifest.kind -cne 'memreduct-rs-preview-package' -or
         $manifest.channel -cne 'preview-unsigned' -or $manifest.signed -ne $false -or
         $manifest.autoUpdate -ne $false -or $manifest.manualInstallOnly -ne $true -or
         $manifest.productionReady -ne $false) {
@@ -198,7 +243,7 @@ function Verify-PreviewRoot([string]$Root) {
         $profileMode = $manifest.PSObject.Properties['profileMode']
         if ($profileMode) {
             $markerText = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($marker))
-            if ($profileMode.Value -cne 'isolated-portable' -or
+            if ($profileMode.Value -isnot [string] -or $profileMode.Value -cne 'isolated-portable' -or
                 -not [string]::Equals($markerText, $previewMarker, [StringComparison]::Ordinal)) {
                 throw 'Preview portable.dat does not match the isolated profile declared in the manifest'
             }
@@ -209,7 +254,7 @@ function Verify-PreviewRoot([string]$Root) {
     }
     if ($manifest.architecture -cnotin @('x64', 'arm64')) { throw 'manifest.json has invalid architecture' }
     if ($manifest.gitHead -cnotmatch '^(?:[0-9a-f]{40}|unknown)$') { throw 'manifest.json has invalid gitHead' }
-    if (@($manifest.files).Count -ne $expectedPayload.Count) { throw 'manifest.json has an incomplete file set' }
+    if ($manifest.files.Length -ne $expectedPayload.Count) { throw 'manifest.json has an incomplete file set' }
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($entry in $manifest.files) {
         $relative = [string]$entry.path
@@ -228,14 +273,18 @@ function Verify-PreviewRoot([string]$Root) {
         $relative = "app/$binary"
         $image = Join-Path $Root $relative
         $shaProperty = $component + 'Sha256'
-        if ($manifest.$shaProperty -cne $sums[$relative] -or
+        if ($info.artifactSha256 -isnot [string] -or
+            ($info.artifactSizeBytes -isnot [long] -and $info.artifactSizeBytes -isnot [int]) -or
+            $manifest.$shaProperty -cne $sums[$relative] -or
             $info.artifactSha256 -cne $sums[$relative] -or
             $info.artifactSizeBytes -ne (Get-Item -LiteralPath $image).Length) {
             throw "$component buildInfo does not match the packaged exe"
         }
         if ($manifest.schema -eq 2) {
             Assert-PreviewImage $image $manifest.architecture $manifest.version $binary
-            if ($info.sourceSha256 -cne $manifest.sourceSha256) { throw "$component source hash mismatch" }
+            if ($info.sourceSha256 -isnot [string] -or $info.sourceSha256 -cne $manifest.sourceSha256) {
+                throw "$component source hash mismatch"
+            }
         }
         elseif ((Get-MrPeHeader $image).architecture -cne $manifest.architecture) {
             throw "Legacy package machine does not match $($manifest.architecture)"
