@@ -1,0 +1,93 @@
+name: Rust preview
+
+# Produces unsigned inspection artifacts on native Windows runners.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'rust/**'
+      - 'scripts/**'
+      - 'bin/memreduct.lng'
+      - 'LICENSE'
+      - '.github/workflows/rust-preview.yml'
+  push:
+    paths:
+      - 'rust/**'
+      - 'scripts/**'
+      - 'bin/memreduct.lng'
+      - 'LICENSE'
+      - '.github/workflows/rust-preview.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    name: Windows ${{ matrix.arch }} preview
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        # Source ZIPs and manifests must hash the exact committed bytes on both runners.
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Install pinned native Rust toolchain
+        shell: pwsh
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          $pin = [regex]::Match((Get-Content 'rust/rust-toolchain.toml' -Raw), '(?m)^channel\s*=\s*"([0-9.]+)"')
+          if (-not $pin.Success) { throw 'Cannot read Rust toolchain pin' }
+          $toolchain = "$($pin.Groups[1].Value)-$env:RUST_TARGET"
+          Write-Host "OS $([Environment]::OSVersion.Version), native $([Runtime.InteropServices.RuntimeInformation]::OSArchitecture), pwsh $([Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)"
+          rustup toolchain install $toolchain --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV
+      - name: Test, inspect and package
+        shell: pwsh
+        env:
+          MR_ARCH: ${{ matrix.arch }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          $paths = @{
+            Architecture = $env:MR_ARCH
+            BuildDirectory = Join-Path $env:RUNNER_TEMP 'memreduct-rs-build'
+            PackageDirectory = Join-Path $env:RUNNER_TEMP 'memreduct-rs-preview-package'
+          }
+          ./scripts/ci-rust.ps1 @paths -Offline -UseInheritedToolchain
+      - name: Upload preview and corresponding source
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: memreduct-rs-preview-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/memreduct-rs-preview-package/*.zip
+            ${{ runner.temp }}/memreduct-rs-preview-package/pe-report.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/desktop-locales-*.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/desktop-uia-*.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload debug symbols separately
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: memreduct-rs-symbols-${{ matrix.arch }}
+          path: ${{ runner.temp }}/memreduct-rs-preview-package/symbols/*.pdb
+          if-no-files-found: error
+          retention-days: 7

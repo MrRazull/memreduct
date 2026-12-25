@@ -1,0 +1,61 @@
+// Mem Reduct — resource script for the Rust G1 CLI preview.
+//
+// Adapted from src/resource.rc. This minimal copy embeds only:
+//   * IDI_MAIN (100) ICON from res\100.ico
+//   * resource 1 RT_MANIFEST from res\manifest.xml (asInvoker)
+//   * resource 1 VERSIONINFO (the same field layout as the C build)
+// Accelerators, menus, dialogs and the string table of the C build are not
+// embedded in the CLI pilot. See reports/g1-resources.md.
+//
+// Copyright (c) 2011-2026 Henry++
+
+#include <windows.h>
+
+#include "resource.h"
+#include "rconfig.h"
+#include "app.h"
+
+LANGUAGE LANG_ENGLISH, SUBLANG_DEFAULT
+
+//
+// Icon resources
+//
+IDI_MAIN		ICON		"res\\100.ico"
+
+//
+// Manifest resource
+//
+1			RT_MANIFEST		"res\\manifest.xml"
+
+//
+// Version Information resources
+//
+1 VERSIONINFO
+FILEVERSION		APP_VERSION_RES
+PRODUCTVERSION	APP_VERSION_RES
+FILEOS			VOS__WINDOWS32
+FILETYPE		VFT_APP
+FILESUBTYPE		VFT2_UNKNOWN
+FILEFLAGSMASK	0x00000000
+FILEFLAGS		VS_FF_PATCHED | VS_FF_PRERELEASE
+{
+	BLOCK "StringFileInfo"
+	{
+		BLOCK "040904E4"
+		{
+			VALUE "Comments", APP_COMMENT
+			VALUE "CompanyName", APP_AUTHOR
+			VALUE "FileDescription", APP_NAME
+			VALUE "FileVersion", APP_VERSION
+			VALUE "InternalName", APP_NAME_SHORT
+			VALUE "LegalCopyright", APP_COPYRIGHT
+			VALUE "OriginalFilename", APP_NAME_SHORT ".exe"
+			VALUE "ProductName", APP_NAME
+			VALUE "ProductVersion", APP_VERSION
+		}
+	}
+	BLOCK "VarFileInfo"
+	{
+		VALUE "Translation", 0x0409, 1252
+	}
+}

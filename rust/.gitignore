@@ -1,0 +1,3 @@
+/target/
+
+# Cargo.lock is intentionally tracked (a binary crate must ship it).

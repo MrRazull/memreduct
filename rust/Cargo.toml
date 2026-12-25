@@ -1,0 +1,45 @@
+[package]
+name = "memreduct-rs"
+version = "3.5.3-preview.1"
+edition = "2024"
+description = "Mem Reduct Rust preview for Windows"
+license = "GPL-3.0-only"
+publish = false
+build = "build.rs"
+
+[lib]
+name = "memreduct_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "memreduct-rs"
+path = "src/main.rs"
+
+[[bin]]
+name = "memreduct-rs-gui"
+path = "src/main_gui.rs"
+# The GUI host (g2_host) and its GDI/menu/tray usage are compiled only when the
+# feature is requested. The default `cargo build` keeps producing only the CLI
+# binary, so the G1 CLI target does not depend on the G2 work.
+required-features = ["gui"]
+
+[features]
+# Empty by default: the base CLI build and tests do not need any GUI code.
+default = []
+# Enables the native desktop preview and its smoke modes.
+gui = []
+# Enables benchmark-only instrumentation (Local ready event + self-log). It is
+# used only by scripts/build-rust.ps1 -Bench with features "gui,bench"; the
+# normal GUI build and the package never include these hooks.
+bench = []
+
+[dependencies]
+# Intentionally empty: the G1 win layer uses a small local `extern "system"`
+# surface (Win32 + NtSetSystemInformation, which windows-sys does not expose)
+# and stays dependency-free. See src/win.rs and reports/g1-win-abi.md.
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
