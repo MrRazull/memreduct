@@ -474,6 +474,15 @@ impl AdaptiveTimer {
         self.request_refresh(RefreshReason::TaskbarCreated);
     }
 
+    /// Showing the window because the tray is unavailable is part of tray
+    /// recovery. Keep the visible cadence without adding a WindowShown auto
+    /// decision, even if the failed ADD came from the refresh itself.
+    pub fn on_tray_fallback_shown(&mut self, now_ms: MonoMillis) {
+        if self.set_mode(TimerMode::WindowVisible, now_ms) {
+            self.on_taskbar_created();
+        }
+    }
+
     /// Deliver the next due cycle at `now_ms`, or `None` if nothing is due yet.
     ///
     /// * A pending refresh is delivered first as [`SnapshotKind::Heavy`] with
@@ -803,6 +812,35 @@ mod tests {
         );
         assert_eq!(timer.periodic_ticks(), 1);
         assert_eq!(timer.next_base_due_ms(), 62_500);
+    }
+
+    #[test]
+    fn taskbar_fallback_shows_fresh_data_without_an_extra_auto_decision() {
+        for mode in [TimerMode::TrayAutoOn, TimerMode::TrayAutoOff] {
+            let mut timer = AdaptiveTimer::new(mode, 0);
+            timer.on_taskbar_created();
+            timer.on_tray_fallback_shown(100);
+            timer.on_tray_fallback_shown(110);
+            let refresh = timer.on_timer(150).unwrap();
+            assert_eq!(refresh.mode, TimerMode::WindowVisible);
+            assert_eq!(refresh.snapshot, SnapshotKind::Heavy);
+            assert!(!refresh.auto_decision);
+            timer.on_tray_fallback_shown(150);
+            assert!(timer.on_timer(200).is_none());
+            assert_eq!(timer.next_base_due_ms(), 1_100);
+            assert!(timer.on_timer(1_100).unwrap().auto_decision);
+        }
+    }
+
+    #[test]
+    fn taskbar_fallback_does_not_cancel_or_replay_a_pending_resume() {
+        let mut timer = AdaptiveTimer::new(TimerMode::TrayAutoOn, 0);
+        timer.on_resume();
+        timer.on_taskbar_created();
+        timer.on_tray_fallback_shown(500);
+        assert_eq!(timer.pending_refresh(), Some(RefreshReason::Resume));
+        assert!(timer.on_timer(550).unwrap().auto_decision);
+        assert!(timer.on_timer(550).is_none());
     }
 
     #[test]

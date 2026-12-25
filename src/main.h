@@ -77,7 +77,35 @@ typedef enum _CLEANUP_SOURCE_ENUM
 	SOURCE_AUTO,
 	SOURCE_MANUAL,
 	SOURCE_HOTKEY,
-	SOURCE_CMDLINE
+	SOURCE_CMDLINE,
+	SOURCE_CLI
 } CLEANUP_SOURCE_ENUM, *PCLEANUP_SOURCE_ENUM;
 
+#define CLEANUP_MAX_REGIONS 8
+
+typedef struct _CLEANUP_REGION_RESULT
+{
+	ULONG mask_bit;
+	NTSTATUS status;
+	BOOLEAN attempted;
+	BOOLEAN succeeded;
+	ULONGLONG duration_ms;
+} CLEANUP_REGION_RESULT, *PCLEANUP_REGION_RESULT;
+
+typedef struct _CLEANUP_RESULT
+{
+	CLEANUP_REGION_RESULT regions[CLEANUP_MAX_REGIONS];
+	ULONG region_count;
+	ULONG succeeded_count;
+	ULONG failed_count;
+	ULONG skipped_count;
+	ULONG64 bytes_before;
+	ULONG64 bytes_after;
+	ULONG64 bytes_released;
+	NTSTATUS privileges_status;
+	NTSTATUS first_error;
+	BOOLEAN elevation_required;
+	BOOLEAN completed;
+	BOOLEAN stats_updated;
+} CLEANUP_RESULT, *PCLEANUP_RESULT;
 

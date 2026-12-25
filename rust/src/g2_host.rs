@@ -3,7 +3,7 @@
 //! backend and Global lock as the CLI. Explicit smoke modes run FakeBackend
 //! through the same message loop and may write only to an opted-in TEMP copy.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -51,6 +51,9 @@ pub const TRAY_CALLBACK_MSG: u32 = WM_APP + 1;
 /// `WM_APP + 2`: posted by the worker; `wParam` = window generation,
 /// `lParam` = job id.
 pub const WM_APP_JOB_DONE: u32 = WM_APP + 2;
+/// Restore the tray after returning from Explorer's TaskbarCreated broadcast.
+/// WM_APP + 3 belongs to g2_desktop::ACTIVATE_MESSAGE.
+const WM_APP_RESTORE_TRAY: u32 = WM_APP + 4;
 /// `WM_APP + 150`: smoke-only internal driver that exercises the settings tab
 /// selection after the queued Settings command has opened the scaffold.
 const WM_APP_SMOKE_SETTINGS: u32 = WM_APP + 150;
@@ -659,6 +662,20 @@ impl RealTraySink {
     }
 }
 
+/// Explorer may retain the registration across a taskbar DPI change. Only
+/// accept a refused ADD if a single full MODIFY confirms that it survived.
+fn send_tray_update(
+    change: TrayChange,
+    mut notify: impl FnMut(NotifyIconAction) -> bool,
+) -> Option<NotifyIconAction> {
+    use NotifyIconAction::{Add, Modify};
+    match change {
+        TrayChange::Add if notify(Add) => Some(Add),
+        TrayChange::Add | TrayChange::Modify if notify(Modify) => Some(Modify),
+        _ => None,
+    }
+}
+
 impl TraySink for RealTraySink {
     fn create_icon(&mut self, key: &IconKey) -> Option<IconToken> {
         self.next_token = self.next_token.wrapping_add(1);
@@ -705,22 +722,14 @@ impl TraySink for RealTraySink {
                     .with_callback_message(TRAY_CALLBACK_MSG)
                     .with_icon(hicon)
                     .with_tooltip_units(tooltip);
-                let action = match change {
-                    TrayChange::Add => NotifyIconAction::Add,
-                    TrayChange::Modify => NotifyIconAction::Modify,
-                    _ => unreachable!(),
-                };
-                let added = g2_win_gui::shell_notify_icon(action, &data);
-                // TaskbarCreated can arrive while a registered icon is still
-                // present, for example after a taskbar DPI change.
-                let reused = !added && change == TrayChange::Add
-                    && g2_win_gui::shell_notify_icon(NotifyIconAction::Modify, &data);
-                let ok = added || reused;
-                if ok {
+                let accepted = send_tray_update(change, |action| {
+                    g2_win_gui::shell_notify_icon(action, &data)
+                });
+                if let Some(action) = accepted {
                     self.shell_present = true;
-                    match change {
-                        TrayChange::Add => self.stats.add_ok += 1,
-                        TrayChange::Modify => self.stats.modify_ok += 1,
+                    match action {
+                        NotifyIconAction::Add => self.stats.add_ok += 1,
+                        NotifyIconAction::Modify => self.stats.modify_ok += 1,
                         _ => {}
                     }
                     if change == TrayChange::Add {
@@ -730,6 +739,7 @@ impl TraySink for RealTraySink {
                             NotifyIconAction::SetVersion,
                             &version,
                         );
+                        let reused = action == NotifyIconAction::Modify;
                         let method = if reused { "NIM_MODIFY reused icon" } else { "NIM_ADD ok" };
                         self.log.line(&format!(
                             "tray: {method}; NIM_SETVERSION({}) ok={version_ok}",
@@ -742,7 +752,7 @@ impl TraySink for RealTraySink {
                     self.stats.failures += 1;
                     self.log.line(&format!("tray: {change:?} failed (Shell_NotifyIconW=false)"));
                 }
-                ok
+                accepted.is_some()
             }
             TrayChange::Delete => {
                 let data = NotifyIconDataW::new(self.hwnd, TRAY_ICON_ID);
@@ -1402,6 +1412,29 @@ fn desktop_settings_title(labels: &Labels) -> String {
 
 thread_local! {
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
+    // Explorer can synchronously broadcast while a Win32 call holds HOST.
+    // Keep the receiver and its one pending request accessible in that case.
+    static TASKBAR_TARGET: Cell<Option<(Hwnd, u32)>> = const { Cell::new(None) };
+    static TRAY_RESTORE_PENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+fn replace_host(host: Option<Host>) -> Option<Host> {
+    let target = host.as_ref().and_then(|host| Some((host.main_hwnd()?, host.taskbar_message)));
+    TASKBAR_TARGET.set(target.filter(|&(_, message)| message != 0));
+    TRAY_RESTORE_PENDING.set(false);
+    HOST.with(|cell| cell.replace(host))
+}
+
+fn queue_tray_restore(hwnd: Hwnd, message: u32, wake: impl FnOnce()) -> bool {
+    if TASKBAR_TARGET.get() != Some((hwnd, message)) {
+        return false;
+    }
+    // Mark first. A failed post or a nested dispatch that cannot borrow
+    // HOST leaves the request for the existing timer, without a repost loop.
+    if !TRAY_RESTORE_PENDING.replace(true) {
+        wake();
+    }
+    true
 }
 
 fn with_host<R>(action: impl FnOnce(&mut Host) -> R) -> Option<R> {
@@ -1601,6 +1634,14 @@ extern "system" fn window_proc(
         }
         WM_APP_JOB_DONE => {
             with_host(|host| host.on_job_done(hwnd, wparam, lparam));
+            0
+        }
+        WM_APP_RESTORE_TRAY => {
+            with_host(|host| {
+                if host.main_hwnd() == Some(hwnd) && !host.exiting && TRAY_RESTORE_PENDING.replace(false) {
+                    host.on_taskbar_created();
+                }
+            });
             0
         }
         #[cfg(feature = "bench")]
@@ -1823,18 +1864,9 @@ extern "system" fn window_proc(
             1
         }
         _ => {
-            let taskbar = with_host(|host| {
-                if host.taskbar_message != 0 && message == host.taskbar_message
-                    && host.main_hwnd() == Some(hwnd)
-                {
-                    host.on_taskbar_created();
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false);
-            if taskbar {
+            if queue_tray_restore(hwnd, message, || {
+                let _ = g2_win_gui::post_message(hwnd, WM_APP_RESTORE_TRAY, 0, 0);
+            }) {
                 0
             } else {
                 // SAFETY: all message parameters come from this WndProc call.
@@ -5045,8 +5077,13 @@ impl Host {
             }
             if matches!(flush, FlushOutcome::Failed { change: TrayChange::Add, .. }) {
                 desktop.tray_available = false;
-                if let Some(hwnd) = self.main_hwnd() && !g2_win_gui::is_window_visible(hwnd) {
-                    self.show_window_from_tray(hwnd);
+                if let Some(window) = self.window.as_ref()
+                    && !g2_win_gui::is_window_visible(window.hwnd())
+                    && g2_win_gui::show_window_activate(window)
+                {
+                    // This is a recovery path, not a user request to show the
+                    // window. Its refresh must never initiate auto cleanup.
+                    self.timer.on_tray_fallback_shown(self.now_ms());
                 }
             }
         }
@@ -5210,21 +5247,31 @@ impl Host {
     }
 
     fn on_taskbar_created(&mut self) {
-        if self.exiting {
-            return;
+        // Keep the normal coalesced heavy refresh, but deliver the cached
+        // HICON and tooltip before waiting for WM_TIMER or sampling memory.
+        // Before the initial snapshot, Start still owns the first ADD.
+        let needs_wakeup = self.timer.pending_refresh().is_none();
+        self.prepare_taskbar_refresh();
+        if self.last_snapshot.is_some() {
+            self.flush_tray(self.now_ms());
         }
+        // Repeated signals must not keep pushing an armed refresh back.
+        if needs_wakeup {
+            let _ = self.arm_timer(self.now_ms());
+        }
+    }
+
+    fn prepare_taskbar_refresh(&mut self) {
         self.timer.on_taskbar_created();
         self.tray.taskbar_created();
-        if let Some(desktop) = self.desktop.as_mut() {
+        if let Some(desktop) = self.desktop.as_ref() {
             let mut icon = icon_settings_for_profile(g2_desktop::taskbar_dpi(), &desktop.settings);
-            icon.dark = desktop.dark;
+            icon.dark = desktop.dark && !g2_win_gui::high_contrast_enabled();
             let _ = self.tray.set_settings(icon);
         }
         self.log.line(
             "TaskbarCreated: tray resync (full NIM_ADD) + heavy refresh queued; no auto decision",
         );
-        let now = self.now_ms();
-        let _ = self.arm_timer(now);
     }
 
     fn on_power_broadcast(&mut self, event: Wparam) {
@@ -5266,6 +5313,11 @@ impl Host {
             return;
         }
 
+        // A dropped or nested WM_APP_RESTORE_TRAY cannot lose the broadcast.
+        // This tick already performs the snapshot and flush, so do both once.
+        if TRAY_RESTORE_PENDING.replace(false) {
+            self.prepare_taskbar_refresh();
+        }
         let auto_due = self.auto_timer_deadline.take().is_some_and(|due| now >= due);
         if let Some(cycle) = self.timer.on_timer(now) {
             self.handle_cycle(cycle, now);
@@ -5706,7 +5758,7 @@ fn run_desktop(options: DesktopOptions) -> i32 {
     let Some(main_window) = host.main_hwnd() else {
         return desktop_error("The preview window is unavailable.");
     };
-    HOST.with(|cell| *cell.borrow_mut() = Some(host));
+    replace_host(Some(host));
     let started = with_host(|host| {
         host.initialize_desktop();
         host.arm_timer(host.now_ms())
@@ -5868,9 +5920,7 @@ fn run_smoke(mut options: SmokeOptions) -> i32 {
     };
     host.smoke_lock = smoke_lock;
     host.drop_job_done = drop_job_done;
-    HOST.with(|cell| {
-        *cell.borrow_mut() = Some(host);
-    });
+    replace_host(Some(host));
 
     // on_start() queued Refresh(Start): next_delay_ms is 50 ms, so the first
     // WM_TIMER arrives through the real message loop and the real timer.
@@ -5915,7 +5965,7 @@ fn run_smoke(mut options: SmokeOptions) -> i32 {
     }
 
     let loop_result = g2_win_gui::run_message_loop();
-    let mut host = HOST.with(|cell| cell.borrow_mut().take());
+    let mut host = replace_host(None);
     if let Some(host) = host.as_mut() {
         host.ensure_stopped("message loop returned");
     }
@@ -5963,7 +6013,7 @@ fn run_smoke(mut options: SmokeOptions) -> i32 {
 /// host out, stop its resources (tray/timer) and drop it so an early failure
 /// cannot leave a tray icon behind.
 fn drop_host_with_cleanup(log: &Logger, reason: &str) {
-    let mut host = HOST.with(|cell| cell.borrow_mut().take());
+    let mut host = replace_host(None);
     if let Some(host) = host.as_mut() {
         host.ensure_stopped(reason);
     }
@@ -6043,6 +6093,51 @@ mod tests {
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn taskbar_update_confirms_an_existing_icon_or_fails_after_one_modify() {
+        use NotifyIconAction::{Add, Modify};
+        for (change, succeeds, expected) in [
+            (TrayChange::Add, Some(Add), &[Add][..]),
+            (TrayChange::Add, Some(Modify), &[Add, Modify][..]),
+            (TrayChange::Add, None, &[Add, Modify][..]),
+            (TrayChange::Modify, None, &[Modify][..]),
+        ] {
+            let mut calls = Vec::new();
+            let accepted = send_tray_update(change, |action| {
+                calls.push(action);
+                Some(action) == succeeds
+            });
+            assert_eq!(calls, expected);
+            assert_eq!(accepted, succeeds);
+        }
+    }
+
+    #[test]
+    fn taskbar_broadcast_survives_nested_dispatch_and_a_dropped_wakeup() {
+        let hwnd = Hwnd::from_raw(1usize as _);
+        let message = 0xc123;
+        TASKBAR_TARGET.set(Some((hwnd, message)));
+        assert!(!queue_tray_restore(Hwnd::null(), message, || unreachable!()));
+        assert!(!queue_tray_restore(hwnd, message + 1, || unreachable!()));
+        assert!(!TRAY_RESTORE_PENDING.get());
+
+        HOST.with(|host| {
+            let _guard = host.borrow_mut();
+            assert!(queue_tray_restore(hwnd, message, || {
+                // A nested message pump cannot enter a busy host.
+                assert_eq!(window_proc(hwnd, WM_APP_RESTORE_TRAY, 0, 0), 0);
+            }));
+            assert!(queue_tray_restore(hwnd, message, || unreachable!("no repost loop")));
+        });
+        assert!(TRAY_RESTORE_PENDING.replace(false), "timer can still consume the request");
+        assert!(!TRAY_RESTORE_PENDING.replace(false));
+        assert!(queue_tray_restore(hwnd, message, || {})); // simulate PostMessage failure
+        assert!(TRAY_RESTORE_PENDING.get());
+        replace_host(None);
+        assert!(!TRAY_RESTORE_PENDING.get());
+        assert!(!queue_tray_restore(hwnd, message, || unreachable!()));
     }
 
     #[test]

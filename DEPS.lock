@@ -1,0 +1,6 @@
+# Pinned Mem Reduct C dependencies
+# build-msvc.ps1 applies patches/routine-winsdk-28000.patch to staged routine sources.
+routine=https://github.com/henrypp/routine.git@f768aeaaf69b63819fe0500ed64f456b60ba02f7
+builder=https://github.com/henrypp/builder.git@f1c1debc2e372d3a7b09a1feca8047ce8355f524
+# memreduct records the source base commit. G0 records the observed HEAD and snapshot hashes.
+memreduct=80531d8d381ac45831f178fd30ac4f286cec652d

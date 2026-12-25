@@ -71,10 +71,36 @@ if ($Worker) {
             $report.suites += @{ binary=(Split-Path -Leaf $binary); exitCode=$code; refusals=$refusals }
             if ($code -or $refusals -ne 3) { throw 'CLI refusal test failed' }
         }
+        $report.stage = 'C reference'
+        $native = Join-Path $root 'native-reference'
+        $ref = Get-Content -Raw -LiteralPath "$native/reference.json" | ConvertFrom-Json
+        $cExe = Join-Path $native 'memreduct.exe'
+        $timer = Join-Path $native 'cli_pairs.exe'
+        if ($ref.arch -ine $report.os -or $ref.cBuilds.Count -ne 2 -or $ref.cBuilds[0] -cne $ref.cBuilds[1] -or
+            $ref.cBuilds[0] -ine (Get-FileHash $cExe).Hash -or $ref.timer -ine (Get-FileHash $timer).Hash) {
+            throw 'Mismatched C reference or native timer'
+        }
+        $contract = (& "$root/tests/cli-contract.ps1" -Exe $cExe) -join "`n" | ConvertFrom-Json
+        if ($LASTEXITCODE -or $contract.failedChecks -or $contract.failedCases -or $contract.cases -ne 17 -or
+            $contract.checks -ne 263 -or $contract.exeSha256 -ine $ref.cBuilds[0]) { throw 'C CLI contract failed' }
+        $report.cChecks=$contract.checks
+        $report.cSha256=$ref.cBuilds[0]
+        $report.stage = 'CLI pairs'
+        & "$PSScriptRoot/test-native-cli-pairs.ps1" -CExe $cExe -RustExe $cli -Harness $timer -OutputDirectory "$package/pairs"
+        $report.stage = 'MSI'
+        $msiArgs = @{
+            Architecture=$report.os.ToLowerInvariant()
+            PackagePath=(Join-Path $package $env:MR_APP_ZIP)
+            PackageSha256=$env:MR_APP_SHA
+            SourceSha256=$env:MR_SOURCE_SHA
+            MsiPath=(Join-Path $package $env:MR_MSI_FILE)
+            MsiSha256=$env:MR_MSI_SHA
+        }
+        & "$PSScriptRoot/test-rust-msi-hosted.ps1" @msiArgs
         $report.stage = 'finished'
         $report.passed = $true
     } catch {
-        $report.error = $_.Exception.Message
+        $report.error = "$($_.InvocationInfo.ScriptName | Split-Path -Leaf):$($_.InvocationInfo.ScriptLineNumber) $($_.Exception.Message)"
         throw
     } finally {
         $report | ConvertTo-Json | Set-Content -LiteralPath "$result.tmp" -Encoding utf8NoBOM
@@ -83,7 +109,7 @@ if ($Worker) {
     exit 0
 }
 
-$base = 'dee5fdf910b57ae16c98e6b3e307c459a6772f23'
+$base = 'e276cafb87ad9557cd7dad73be021dc172acae08'
 $push = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
 $head = git rev-parse HEAD
 $parents = @((git cat-file -p HEAD) -cmatch '^parent [0-9a-f]{40}$')
@@ -95,19 +121,43 @@ if ($LASTEXITCODE -or $head -cne $env:GITHUB_SHA -or $push.after -cne $head -or
     $env:RUNNER_ARCH -ine [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()) {
     throw 'Unexpected revision or runner'
 }
+. "$PSScriptRoot/rust-preview-artifacts.ps1"
+$zip = @(Get-ChildItem -LiteralPath $package -File -Filter '*.zip' | Where-Object Name -NotLike '*-source.zip')
+if ($zip.Count -ne 1) {throw 'Expected one native preview archive'}
+$app = $zip[0]
+$source = Get-Item -LiteralPath ($app.FullName -creplace '\.zip$','-source.zip')
+$arch = $env:RUNNER_ARCH.ToLowerInvariant()
+$pins = @{
+    Architecture=$arch; PackagePath=$app.FullName; PackageSha256=(Get-FileHash $app.FullName).Hash
+    SourceSha256=(Get-FileHash $source.FullName).Hash
+}
+$built = & "$PSScriptRoot/package-rust-msi.ps1" @pins -OutputDirectory "$root/native-msi" -PassThru
+if (!$built.msiSha256 -or $built.gitDirty -or $built.gitHead -cne $head) {throw 'Unexpected MSI source'}
+$msi = Get-Item -LiteralPath $built.msiPath
 $nonce = [Guid]::NewGuid().ToString('N')
 $name = 'mrtest' + $nonce.Substring(0,10)
 $homeDir = Join-Path $root "mr-user-$nonce"
 $scratch = Join-Path $homeDir 'memreduct-rs-preview-package'
-foreach ($dir in 'scripts','bin','rust','local','roaming','memreduct-rs-build/gui','memreduct-rs-build/cli','memreduct-rs-preview-package') {
+foreach ($dir in 'scripts','bin','rust','tests','native-reference','packaging/rust-msi','memreduct-rs-build/gui','memreduct-rs-build/cli','memreduct-rs-preview-package') {
     $null = New-Item -ItemType Directory -Path (Join-Path $homeDir $dir)
 }
 foreach ($script in 'test-hosted-basic-user.ps1','test-rust-desktop-locales.ps1','test-rust-cli.ps1',
-    'test-rust-uia-isolated.ps1','test-rust-uia.ps1','gui-desktop-probes.ps1','memreduct-paths.ps1') {
+    'test-rust-uia-isolated.ps1','test-rust-uia.ps1','gui-desktop-probes.ps1','memreduct-paths.ps1',
+    'test-native-cli-pairs.ps1','package-rust-msi.ps1','test-rust-msi-hosted.ps1') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination (Join-Path $homeDir 'scripts')
 }
-foreach ($file in 'bin/memreduct.lng','rust/Cargo.toml') {
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "../$file") -Destination (Join-Path $homeDir $file)
+$checkout = Split-Path -Parent $PSScriptRoot
+$files = @((Get-MrRustSources $checkout).path) + @('tests/cli-contract.ps1','packaging/rust-msi/Database.cs','packaging/rust-msi/Layout.ps1')
+foreach ($file in $files) {
+    $target = Join-Path $homeDir $file
+    $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $target))
+    Copy-Item -LiteralPath (Join-Path $checkout $file) -Destination $target
+}
+foreach ($file in 'first/memreduct.exe','reference.json','cli_pairs.exe') {
+    Copy-Item -LiteralPath "$root/native-reference/$file" -Destination "$homeDir/native-reference"
+}
+foreach ($f in $app,$source,$msi) {
+    Copy-Item -LiteralPath $f.FullName -Destination $scratch
 }
 foreach ($file in 'gui/memreduct-rs-gui.exe','gui/build-info.json','cli/memreduct-rs.exe') {
     $rel = "memreduct-rs-build/$file"
@@ -142,23 +192,26 @@ try {
     $start.UserName = $name
     $start.Domain = '.'
     $start.Password = $password
-    $start.LoadUserProfile = $false
+    $start.LoadUserProfile = $true
     foreach ($arg in '-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $homeDir 'scripts/test-hosted-basic-user.ps1'),'-Worker') {
         $start.ArgumentList.Add($arg)
     }
     $start.Environment.Clear()
     foreach ($key in 'SystemRoot','windir','ComSpec','SystemDrive','ProgramData','ProgramFiles','OS','PROCESSOR_ARCHITECTURE',
         'GITHUB_ACTIONS','MR_HOST_TYPE','MR_STANDARD_USER_TEST','GITHUB_REPOSITORY','GITHUB_REF','GITHUB_EVENT_NAME','GITHUB_RUN_ATTEMPT',
-        'RUNNER_TRACKING_ID') {
+        'RUNNER_TRACKING_ID','RUNNER_ARCH','RUNNER_OS') {
         $start.Environment[$key] = [Environment]::GetEnvironmentVariable($key)
     }
     $start.Environment['PATH'] = "$PSHOME;$([Environment]::SystemDirectory);$env:SystemRoot"
     $start.Environment['MR_TEST_SID'] = $user.SID.Value
-    foreach ($key in 'TEMP','TMP','RUNNER_TEMP','USERPROFILE') { $start.Environment[$key] = $homeDir }
-    $start.Environment['LOCALAPPDATA'] = Join-Path $homeDir 'local'
-    $start.Environment['APPDATA'] = Join-Path $homeDir 'roaming'
+    foreach ($key in 'TEMP','TMP','RUNNER_TEMP') { $start.Environment[$key] = $homeDir }
+    $start.Environment['MR_APP_ZIP'] = $app.Name
+    $start.Environment['MR_MSI_FILE'] = $msi.Name
+    $start.Environment['MR_APP_SHA'] = $pins.PackageSha256
+    $start.Environment['MR_SOURCE_SHA'] = $pins.SourceSha256
+    $start.Environment['MR_MSI_SHA'] = $built.msiSha256
     $child = [Diagnostics.Process]::Start($start)
-    if (!$child.WaitForExit(210000)) {
+    if (!$child.WaitForExit(570000)) {
         $child.Kill($true)
         if (!$child.WaitForExit(10000)) { throw 'Timed-out test worker did not exit' }
         throw 'Standard user tests timed out'
@@ -191,6 +244,25 @@ if ($exitCode -or !$check.passed -or !$check.expectedIdentity -or $check.stage -
 foreach ($file in $locales,$uia,$result) {
     Copy-Item -LiteralPath (Join-Path $scratch (Split-Path -Leaf $file)) -Destination $file
 }
+$install = Get-Content -Raw -LiteralPath "$scratch/msi-basic.json" | ConvertFrom-Json
+if (!$install.passed -or !$install.installed -or !$install.removed -or $install.stage -cne 'finished' -or
+    $install.architecture -ine $arch -or $install.statuses.Count -ne 2 -or $install.msiSha256 -ine $built.msiSha256 -or
+    $install.packageSha256 -ine $pins.PackageSha256 -or $install.sourceSha256 -ine $pins.SourceSha256) {
+    throw 'Missing MSI installation, status or removal evidence'
+}
+Copy-Item -LiteralPath "$scratch/msi-basic.json","$root/native-reference/reference.json",$msi.FullName -Destination $package
+$pairs = Join-Path $package 'pairs'
+$null = New-Item -ItemType Directory -Path $pairs
+foreach ($file in 'manifest','stand-noise-v1','thresholds-v1','c-rust') {
+    Copy-Item -LiteralPath "$scratch/pairs/$file.json" -Destination $pairs
+}
+$trial = Get-Content -Raw -LiteralPath "$pairs/c-rust.json" | ConvertFrom-Json
+$pairInfo = Get-Content -Raw -LiteralPath "$pairs/manifest.json" | ConvertFrom-Json
+if ($trial.count -ne 80 -or $pairInfo.rust -ine $check.cliSha256 -or $pairInfo.c -ine $check.cSha256 -or
+    $check.cChecks -ne 263 -or $trial.thresholdsSha256 -ine (Get-FileHash "$pairs/thresholds-v1.json").Hash) {
+    throw 'Incomplete native measurements'
+}
+Write-Host "C p95 $($trial.aP95Ms) ms, Rust p95 $($trial.bP95Ms) ms. MSI installed and removed."
 $language = Get-Content -Raw -LiteralPath $locales | ConvertFrom-Json
 $fields = Get-Content -Raw -LiteralPath $uia | ConvertFrom-Json
 if ($language.elevated -ne $false -or !$language.passed -or $language.cases.Count -ne 33 -or

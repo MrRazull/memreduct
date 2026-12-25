@@ -1,0 +1,27 @@
+diff --git a/src/ntapi.h b/src/ntapi.h
+index f7583ae..0c1488b 100644
+--- a/src/ntapi.h
++++ b/src/ntapi.h
+@@ -2837,15 +2837,17 @@ C_ASSERT (FIELD_OFFSET (KUSER_SHARED_DATA, QpcReserved) == 0x3C7);
+ C_ASSERT (FIELD_OFFSET (KUSER_SHARED_DATA, TimeZoneBiasEffectiveStart) == 0x3C8);
+ C_ASSERT (FIELD_OFFSET (KUSER_SHARED_DATA, TimeZoneBiasEffectiveEnd) == 0x3D0);
+ C_ASSERT (FIELD_OFFSET (KUSER_SHARED_DATA, XState) == 0x3D8);
+-C_ASSERT (FIELD_OFFSET (KUSER_SHARED_DATA, FeatureConfigurationChangeStamp) == 0x720);
+-C_ASSERT (FIELD_OFFSET (KUSER_SHARED_DATA, UserPointerAuthMask) == 0x730);
++// Windows SDK 10.0.28000 extended XSTATE_CONFIGURATION by 16 bytes.
++// Accept the older and newer layouts instead of pinning the build to one SDK.
++C_ASSERT (FIELD_OFFSET (KUSER_SHARED_DATA, FeatureConfigurationChangeStamp) == 0x720 || FIELD_OFFSET (KUSER_SHARED_DATA, FeatureConfigurationChangeStamp) == 0x730);
++C_ASSERT (FIELD_OFFSET (KUSER_SHARED_DATA, UserPointerAuthMask) == 0x730 || FIELD_OFFSET (KUSER_SHARED_DATA, UserPointerAuthMask) == 0x740);
+ #if defined(_ARM64_)
+-C_ASSERT (FIELD_OFFSET (KUSER_SHARED_DATA, XStateArm64) == 0x738);
++C_ASSERT (FIELD_OFFSET (KUSER_SHARED_DATA, XStateArm64) == 0x738 || FIELD_OFFSET (KUSER_SHARED_DATA, XStateArm64) == 0x748);
+ #else
+-C_ASSERT (FIELD_OFFSET (KUSER_SHARED_DATA, Reserved10) == 0x738);
++C_ASSERT (FIELD_OFFSET (KUSER_SHARED_DATA, Reserved10) == 0x738 || FIELD_OFFSET (KUSER_SHARED_DATA, Reserved10) == 0x748);
+ #endif // _ARM64_
+ 
+-C_ASSERT (sizeof (KUSER_SHARED_DATA) == 0xA80);
++C_ASSERT (sizeof (KUSER_SHARED_DATA) == 0xA80 || sizeof (KUSER_SHARED_DATA) == 0xA90 || sizeof (KUSER_SHARED_DATA) == 0xAA0);
+ 
+ #define USER_SHARED_DATA ((PKUSER_SHARED_DATA const)0x7FFE0000)
+ 

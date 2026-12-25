@@ -450,6 +450,8 @@ pub const TOKEN_ELEVATION_CLASS: u32 = 20;
 pub const TOKEN_PRIVILEGES_CLASS: u32 = 3;
 pub const TOKEN_QUERY: u32 = 0x0008;
 pub const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+const WIN_BUILTIN_ADMINISTRATORS_SID: i32 = 26;
+const SECURITY_MAX_SID_SIZE: usize = 68;
 
 pub const ERROR_SUCCESS: u32 = 0;
 pub const ERROR_ACCESS_DENIED: u32 = 5;
@@ -457,6 +459,7 @@ pub const ERROR_INVALID_HANDLE: u32 = 6;
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 pub const ERROR_NO_MORE_FILES: u32 = 18;
 pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_NO_TOKEN: u32 = 1008;
 pub const ERROR_NOT_ALL_ASSIGNED: u32 = 1300;
 
 // CreateFileW / FindFirstVolumeW arguments exactly as in `_app_flushvolumecache`.
@@ -601,6 +604,7 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
     fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
     fn GetCurrentProcess() -> Handle;
+    fn GetCurrentThread() -> Handle;
     fn CreateFileW(
         file_name: *const u16,
         desired_access: u32,
@@ -644,6 +648,19 @@ unsafe extern "system" {
         desired_access: u32,
         token_handle: *mut Handle,
     ) -> i32;
+    fn OpenThreadToken(
+        thread_handle: Handle,
+        desired_access: u32,
+        open_as_self: i32,
+        token_handle: *mut Handle,
+    ) -> i32;
+    fn CreateWellKnownSid(
+        sid_type: i32,
+        domain_sid: *const c_void,
+        sid: *mut c_void,
+        size: *mut u32,
+    ) -> i32;
+    fn CheckTokenMembership(token: Handle, sid: *const c_void, member: *mut i32) -> i32;
     fn GetTokenInformation(
         token_handle: Handle,
         token_information_class: u32,
@@ -736,12 +753,7 @@ fn last_error() -> Win32Error {
 // 1. Elevation.
 // ---------------------------------------------------------------------------
 
-/// Queries `TokenElevation` on the current process token.
-///
-/// Equivalent to `_r_sys_iselevated` in intent (C reads `is_elevated` from
-/// its cached token), but implemented with the documented
-/// `OpenProcessToken`/`GetTokenInformation(TokenElevation)` pair.
-pub fn try_is_elevated() -> Result<bool, Win32Error> {
+fn process_token_elevation() -> Result<bool, Win32Error> {
     let mut raw_token: Handle = ptr::null_mut();
     // SAFETY: GetCurrentProcess returns the pseudo-handle of this process;
     // raw_token is a valid out pointer and TOKEN_QUERY is sufficient here.
@@ -772,7 +784,75 @@ pub fn try_is_elevated() -> Result<bool, Win32Error> {
     Ok(elevation.token_is_elevated != 0)
 }
 
-/// Returns whether the current process token is elevated. A failed query is
+fn administrator_membership() -> Result<bool, Win32Error> {
+    // CheckTokenMembership(NULL, ...) uses the thread token when present.
+    // Never combine an impersonated identity with the process elevation bit.
+    let mut thread_token = ptr::null_mut();
+    // SAFETY: the current thread pseudo-handle and output pointer are valid.
+    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 0, &mut thread_token) } != 0 {
+        let _token = OwnedHandle::new(thread_token);
+        return Err(Win32Error(ERROR_ACCESS_DENIED));
+    }
+    let error = last_error();
+    if error.code() != ERROR_NO_TOKEN {
+        return Err(error);
+    }
+
+    // DWORD alignment and room for the largest SID. S-1-5-32-544 is local
+    // Administrators in every locale, including on domain-joined machines.
+    let mut sid = [0u32; SECURITY_MAX_SID_SIZE / size_of::<u32>()];
+    let mut size = SECURITY_MAX_SID_SIZE as u32;
+    // SAFETY: this well-known SID takes a null domain and the buffer has size bytes.
+    if unsafe {
+        CreateWellKnownSid(
+            WIN_BUILTIN_ADMINISTRATORS_SID,
+            ptr::null(),
+            sid.as_mut_ptr().cast(),
+            &mut size,
+        )
+    } == 0 {
+        return Err(last_error());
+    }
+    let mut member = 0;
+    // SAFETY: NULL selects the current process in this non-impersonating
+    // thread. The SID is initialized above and member is a writable BOOL.
+    if unsafe { CheckTokenMembership(ptr::null_mut(), sid.as_ptr().cast(), &mut member) } == 0 {
+        return Err(last_error());
+    }
+    Ok(member != 0)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TokenAccess {
+    Ordinary,
+    Elevated,
+    Restricted,
+}
+
+fn token_access(
+    elevation: Result<bool, Win32Error>,
+    administrator: Result<bool, Win32Error>,
+) -> Result<TokenAccess, Win32Error> {
+    Ok(match (elevation?, administrator?) {
+        (false, false) => TokenAccess::Ordinary,
+        (true, true) => TokenAccess::Elevated,
+        _ => TokenAccess::Restricted,
+    })
+}
+
+/// Cleanup requires both process elevation and enabled Administrators membership.
+/// A restricted Basic User token can retain TokenElevation after losing that group.
+pub fn try_is_elevated() -> Result<bool, Win32Error> {
+    Ok(token_access(process_token_elevation(), administrator_membership())? == TokenAccess::Elevated)
+}
+
+/// Lock probes require independent evidence that neither signal is present.
+#[cfg(test)]
+pub(crate) fn try_is_ordinary_token() -> Result<bool, Win32Error> {
+    Ok(token_access(process_token_elevation(), administrator_membership())? == TokenAccess::Ordinary)
+}
+
+/// Returns whether the current process has elevated administrator access. A failed query is
 /// reported as `false`; callers that must distinguish failure use
 /// [`try_is_elevated`]. The user name is never consulted.
 pub fn is_elevated() -> bool {
@@ -3050,11 +3130,34 @@ mod tests {
     }
 
     #[test]
+    fn elevation_requires_both_signals_and_restricted_is_not_ordinary() {
+        use TokenAccess::*;
+        for (elevated, administrator, access) in [
+            (false, false, Ordinary),
+            (true, false, Restricted), // Windows Basic User
+            (false, true, Restricted),
+            (true, true, Elevated),
+        ] {
+            assert_eq!(token_access(Ok(elevated), Ok(administrator)), Ok(access));
+        }
+    }
+
+    #[test]
+    fn elevation_query_errors_never_become_an_access_decision() {
+        let error = Win32Error(ERROR_ACCESS_DENIED);
+        for signal in [false, true] {
+            assert_eq!(token_access(Err(error), Ok(signal)), Err(error));
+            assert_eq!(token_access(Ok(signal), Err(error)), Err(error));
+        }
+    }
+
+    #[test]
     fn elevation_query_is_read_only() {
-        // Token query only: OpenProcessToken(TOKEN_QUERY) + GetTokenInformation.
-        let result = try_is_elevated();
-        assert!(result.is_ok(), "elevation query failed: {result:?}");
-        let _ = is_elevated();
+        let elevation = process_token_elevation().unwrap();
+        let administrator = administrator_membership().unwrap();
+        assert_eq!(try_is_elevated(), Ok(elevation && administrator));
+        assert_eq!(try_is_ordinary_token(), Ok(!elevation && !administrator));
+        assert_eq!(is_elevated(), elevation && administrator);
     }
 
     #[test]

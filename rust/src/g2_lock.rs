@@ -1420,7 +1420,7 @@ mod tests {
 
     fn require_ordinary_token() {
         assert!(
-            matches!(crate::win::try_is_elevated(), Ok(false)),
+            matches!(crate::win::try_is_ordinary_token(), Ok(true)),
             "an ordinary token must be verified before running a lock probe"
         );
     }

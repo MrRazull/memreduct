@@ -2191,6 +2191,42 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn taskbar_cached_add_failures_keep_backoff_across_snapshot_refreshes() {
+        let mut presenter = TrayPresenter::default();
+        let mut sink = FakeSink::new();
+        let _ = presenter.observe(&full(42));
+        assert_eq!(presenter.flush(0, &mut sink), FlushOutcome::Applied(TrayChange::Add));
+        let old = sink.creates()[0].0;
+
+        sink.registered = false;
+        presenter.taskbar_created();
+        sink.fail_next(5);
+        let mut now = 100;
+        for (index, delay) in [1_000, 2_000, 5_000, 30_000, 30_000].into_iter().enumerate() {
+            let retry_at_ms = now + delay;
+            assert_eq!(presenter.flush(now, &mut sink), FlushOutcome::Failed {
+                change: TrayChange::Add, failures: index as u32 + 1, retry_at_ms,
+            });
+            // The first attempt used the cached icon. The separately queued
+            // heavy snapshot can change the desired key, but cannot retry early.
+            let _ = presenter.observe(&full(43));
+            for early in [now + 50, retry_at_ms - 1] {
+                assert_eq!(presenter.flush(early, &mut sink), FlushOutcome::Waiting { retry_at_ms });
+            }
+            assert_eq!(sink.sends().len(), index + 2);
+            assert!(sink.live.contains(&old));
+            now = retry_at_ms;
+        }
+        assert_eq!(sink.sends()[1].1, Some(old));
+        assert_eq!(presenter.flush(now, &mut sink), FlushOutcome::Applied(TrayChange::Add));
+        assert_eq!(presenter.flush(now + 50, &mut sink), FlushOutcome::Unchanged);
+        assert_eq!(sink.creates().len(), 2);
+        assert_eq!(sink.destroys(), vec![old]);
+        assert_eq!(sink.live.len(), 1);
+        assert_eq!(presenter.next_attempt_at_ms(), None);
+    }
+
+    #[test]
     fn m12_twenty_taskbar_cycles_readd_without_rebuild_or_destroy() {
         let mut presenter = TrayPresenter::default();
         let mut sink = FakeSink::new();

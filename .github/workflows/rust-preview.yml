@@ -44,6 +44,8 @@ jobs:
           GIT_CONFIG_KEY_0: core.autocrlf
           GIT_CONFIG_VALUE_0: 'false'
         with:
+          # verify-pins also checks ancestry against the original C snapshot.
+          fetch-depth: 0
           persist-credentials: false
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         with:
@@ -83,10 +85,29 @@ jobs:
             PackageDirectory = Join-Path $env:RUNNER_TEMP 'memreduct-rs-preview-package'
           }
           ./scripts/ci-rust.ps1 @paths -Offline -UseInheritedToolchain
-      - name: Check native UI and CLI refusal as a temporary standard user
-        if: github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == 'dee5fdf910b57ae16c98e6b3e307c459a6772f23'
+      - name: Check that a restricted administrator cannot run cleanup
+        if: github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == 'e276cafb87ad9557cd7dad73be021dc172acae08'
         shell: pwsh
-        timeout-minutes: 5
+        timeout-minutes: 3
+        env:
+          MR_HOST_TYPE: ${{ runner.environment }}
+          MR_STANDARD_USER_TEST: once
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: ./scripts/test-hosted-restricted.ps1
+      - name: Reproduce native C reference and test C core
+        if: github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == 'e276cafb87ad9557cd7dad73be021dc172acae08'
+        shell: pwsh
+        env:
+          MR_HOST_TYPE: ${{ runner.environment }}
+          MR_ARCH: ${{ matrix.arch }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: ./scripts/build-hosted-reference.ps1 -Architecture $env:MR_ARCH
+      - name: Check desktop, C and Rust CLI, MSI installation and removal under a temporary standard user
+        if: github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == 'e276cafb87ad9557cd7dad73be021dc172acae08'
+        shell: pwsh
+        timeout-minutes: 12
         env:
           MR_HOST_TYPE: ${{ runner.environment }}
           MR_STANDARD_USER_TEST: once
@@ -103,6 +124,11 @@ jobs:
             ${{ runner.temp }}/memreduct-rs-preview-package/desktop-locales-*.json
             ${{ runner.temp }}/memreduct-rs-preview-package/desktop-uia-*.json
             ${{ runner.temp }}/memreduct-rs-preview-package/desktop-basic.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/desktop-restricted.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/reference.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/pairs/*.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/msi-basic.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/*.msi
           if-no-files-found: error
           retention-days: 7
       - name: Upload debug symbols separately
