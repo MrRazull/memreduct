@@ -73,7 +73,14 @@ function Assert-PreviewImage([string]$Path, [string]$ExpectedArchitecture, [stri
     if ($pe.subsystem -cne 'WindowsGui' -or -not ($pe.resources -and $pe.aslr -and $pe.dep -and $pe.cfg)) {
         throw "Preview PE requires WindowsGui, .rsrc, ASLR, DEP and CFG: $Path"
     }
-    $versionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    # GetFileVersionInfoW can silently return empty metadata at MAX_PATH.
+    # Extend only this already-canonical path, never a package entry name.
+    $versionPath = $Path
+    if ($IsWindows -and $Path.Length -ge 260) {
+        if ($Path -match '^[A-Za-z]:\\') { $versionPath = '\\?\' + $Path }
+        elseif ($Path -match '^\\\\(?![?.]\\)') { $versionPath = '\\?\UNC\' + $Path.Substring(2) }
+    }
+    $versionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($versionPath)
     $internalName = [IO.Path]::GetFileNameWithoutExtension($ExpectedBinary)
     if (-not [string]::Equals($versionInfo.InternalName, $internalName, [StringComparison]::Ordinal) -or
         -not [string]::Equals($versionInfo.OriginalFilename, $ExpectedBinary, [StringComparison]::Ordinal) -or

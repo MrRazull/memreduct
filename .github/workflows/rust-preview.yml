@@ -60,20 +60,16 @@ jobs:
           rustup toolchain install $toolchain --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "RUSTUP_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV
-      - name: Ensure the hosted Windows desktop has a taskbar
+      - name: Check the hosted taskbar with the Windows SDK
         shell: pwsh
         env:
           MR_HOST_TYPE: ${{ runner.environment }}
-        run: ./scripts/prepare-hosted-desktop.ps1
-      - name: Compare notification-area calls with the Windows SDK
-        shell: pwsh
         run: |
           $exe = Join-Path $env:RUNNER_TEMP 'native-tray-probe.exe'
           $obj = Join-Path $env:RUNNER_TEMP 'native-tray-probe.obj'
           cl.exe /nologo /W4 /O2 /MT "/Fo$obj" "/Fe$exe" tests/hosted_tray.c user32.lib shell32.lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & $exe
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/prepare-hosted-desktop.ps1
       - name: Test, inspect and package
         shell: pwsh
         env:

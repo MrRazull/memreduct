@@ -3,7 +3,8 @@
     Checks localized accessible names on live, visible controls. All input is
     directed to HWNDs of the child process. No SendKeys or system-wide input.
     -Keyboard adds focus, navigation and cancellation checks in English,
-    Russian and Arabic. Use an ordinary interactive desktop with the preview
+    Russian and Arabic. -SnapshotDirectory captures only the owned windows
+    using PrintWindow. Use an ordinary interactive desktop with the preview
     slot free. No admin action, autostart button or cleanup command is used.
 #>
 [CmdletBinding()]
@@ -12,6 +13,7 @@ param(
     [string]$Repo = (Split-Path -Parent $PSScriptRoot),
     [switch]$SwitchLanguage,
     [switch]$Keyboard,
+    [string]$SnapshotDirectory,
     [string]$ReportPath
 )
 Set-StrictMode -Version Latest
@@ -240,10 +242,133 @@ function Test-Navigation([string]$Language) {
     $null = Wait-For 'return focus to Settings button' { [PreviewInput]::Focus($main, $process.Id) -eq $button }
     Open-Settings -Tray
     Assert-Equal ([PreviewInput]::Focus($settings, $process.Id)) $tab 'Tray Settings focus'
-    Write-Host "PASS $Language Settings keyboard, focus, arrows, Tab, Space and Escape"
+    # The warning concerns a draft setting only. Auto cleanup is disabled.
+    # Never choose OK. Check the dialog's real default is Cancel before Enter.
+    Select-Page 4
+    $allow = Get-Control 'Button' 2334
+    Assert-Equal ([MemReductDesktopTest]::Send($allow, 0xf0, 0, $process.Id)) 0 'Initial standby permission'
+    $saved = (Get-FileHash -LiteralPath $profileFile).Hash
+    $null = [MemReductDesktopTest]::Send($allow, 0xf1, 1, $process.Id)
+    foreach ($key in 0x1b,0x0d) {
+        $focused = [PreviewInput]::Focus($settings, $process.Id)
+        Assert-Equal $focused $tab 'Tab focus before default Apply'
+        [PreviewInput]::Key($tab, $process.Id, 0x0d)
+        $warning = Wait-For 'warning for draft standby permission' {
+            $dialog = [MemReductDesktopTest]::FindOwnedDialog($process.Id, $settings)
+            if ([MemReductDesktopTest]::IsWindowVisible($dialog)) { $dialog }
+        }
+        $cancel = Wait-For 'Cancel as the safe default' {
+            $focusedButton = [PreviewInput]::Focus($warning, $process.Id)
+            if ($focusedButton -and [PreviewInput]::GetDlgCtrlID($focusedButton) -eq 2) { $focusedButton }
+        }
+        [PreviewInput]::Key($cancel, $process.Id, $key)
+        $null = Wait-For 'dismissed warning' {
+            ![MemReductDesktopTest]::IsWindowVisible($warning)
+        }
+        $null = Wait-For 'focus after Cancel' { [PreviewInput]::Focus($settings,$process.Id) -eq $tab }
+        Assert-Equal (Get-FileHash -LiteralPath $profileFile).Hash $saved 'Cancelled draft left profile intact'
+    }
+    $null = [MemReductDesktopTest]::Send($allow, 0xf1, 0, $process.Id)
+    $state.cancelledWarningWithEscapeAndEnter = $true
+    Select-Page 0
+    Write-Host "PASS $Language Settings focus, arrows, Tab, Space, default Apply and warning Escape/Enter"
 }
 
 $temp = Get-MrCanonicalPath ([IO.Path]::GetTempPath())
+function Save-PreviewWindows([string]$Prefix) {
+    if (!$SnapshotDirectory) { return }
+    Close-Settings
+    Save-PreviewWindow $main "$Prefix-main"
+    if ($Prefix -eq 'ru') {
+        $initial = [PreviewCapture]::ResizeOwned($main, $process.Id, 510, 452)
+        try { Save-PreviewWindow $main "$Prefix-main-min" }
+        finally { $null = [PreviewCapture]::ResizeOwned($main, $process.Id, $initial[0], $initial[1]) }
+    }
+    Open-Settings
+    foreach ($index in 0..4) {
+        Select-Page $index
+        Save-PreviewWindow $settings "$Prefix-page-$index"
+        if ($index -eq 2 -and $Prefix -eq 'ru') {
+            $background = Get-Control 'Edit' 2324
+            $original = [PreviewInput]::Text($background, $process.Id)
+            $hash = (Get-FileHash -LiteralPath $profileFile).Hash
+            [PreviewInput]::SetEdit($background,$process.Id,'#9127E0')
+            Save-PreviewWindow $settings 'ru-color-draft'
+            [PreviewInput]::SetEdit($background,$process.Id,$original)
+            Assert-Equal (Get-FileHash -LiteralPath $profileFile).Hash $hash 'Unapplied swatch'
+        }
+    }
+    $initial = [PreviewCapture]::ResizeOwned($settings, $process.Id, 570, 458)
+    try {
+        foreach ($index in 0..4) {
+            Select-Page $index
+            Save-PreviewWindow $settings "$Prefix-min-$index"
+        }
+    } finally { $null = [PreviewCapture]::ResizeOwned($settings, $process.Id, $initial[0], $initial[1]) }
+    Select-Page 0
+}
+function Save-PreviewWindow([IntPtr]$Window, [string]$Name) {
+    Start-Sleep -Milliseconds 180
+    $previous = [PreviewCapture]::SetThreadDpiAwarenessContext([IntPtr](-4))
+    try {
+        $rect = [int[]]::new(4)
+        if ($process.HasExited -or ![PreviewCapture]::GetWindowRect($Window, $rect) -or
+            ![MemReductDesktopTest]::IsWindowVisible($Window)) { throw "Invalid target $Name" }
+        $width = $rect[2] - $rect[0]
+        $height = $rect[3] - $rect[1]
+        if ($width -notin 1..4096 -or $height -notin 1..4096) { throw 'Invalid window size' }
+        $bitmap = [Drawing.Bitmap]::new($width, $height, [Drawing.Imaging.PixelFormat]::Format24bppRgb)
+        try {
+            $graphics = [Drawing.Graphics]::FromImage($bitmap)
+            try {
+                $dc = $graphics.GetHdc()
+                try {
+                    $ownerPid = 0
+                    if (![PreviewCapture]::GetWindowThreadProcessId($Window, [ref]$ownerPid) -or
+                        $ownerPid -ne $process.Id -or ![PreviewCapture]::PrintWindow($Window, $dc, 2)) {
+                        throw "Failed to render owned window $Name"
+                    }
+                } finally { $graphics.ReleaseHdc($dc) }
+            } finally { $graphics.Dispose() }
+            # PrintWindow emits the entire RTL device surface in reverse order,
+            # including the system caption. Normalize the capture's scan direction.
+            if ([PreviewInput]::Rtl($Window)) { $bitmap.RotateFlip([Drawing.RotateFlipType]::RotateNoneFlipX) }
+            $bitmap.Save((Join-Path $SnapshotDirectory "$Name.png"), [Drawing.Imaging.ImageFormat]::Png)
+        } finally { $bitmap.Dispose() }
+    } finally { $null = [PreviewCapture]::SetThreadDpiAwarenessContext($previous) }
+}
+if ($SnapshotDirectory) {
+    $SnapshotDirectory = Get-MrCanonicalPath $SnapshotDirectory
+    if (!(Test-MrChildPath $SnapshotDirectory $temp) -or (Test-Path -LiteralPath $SnapshotDirectory)) {
+        throw 'Snapshots require a fresh directory under TEMP'
+    }
+    $null = New-Item -ItemType Directory -Path $SnapshotDirectory
+    Add-Type -AssemblyName System.Drawing
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class PreviewCapture {
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
+    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr window);
+    public static int[] ResizeOwned(IntPtr window, int pid, int width, int height) {
+        IntPtr prev = SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try {
+            var rect = new int[4];
+            var dpi = GetDpiForWindow(window);
+            if (dpi == 0 || !GetWindowRect(window,rect) ||
+                GetWindowThreadProcessId(window, out int actual) == 0 || actual != pid ||
+                !SetWindowPos(window,IntPtr.Zero,0,0,(int)Math.Round(width*dpi/96.0),
+                    (int)Math.Round(height*dpi/96.0),0x16)) throw new InvalidOperationException("Resize failed");
+            return new int[]{(int)Math.Round((rect[2]-rect[0])*96.0/dpi),(int)Math.Round((rect[3]-rect[1])*96.0/dpi)};
+        } finally { SetThreadDpiAwarenessContext(prev); }
+    }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, [Out] int[] rect);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr window, IntPtr target, uint flags);
+}
+'@
+}
 $root = Join-Path $temp ('memreduct-uia-' + [guid]::NewGuid().ToString('N'))
 if (!$ReportPath) { $ReportPath = Join-Path $root 'uia.json' }
 $ReportPath = Get-MrCanonicalPath $ReportPath
@@ -292,10 +417,13 @@ try {
     }
     Open-Settings
     Test-Names 'initial' 'English'
+    Save-PreviewWindows 'en'
     if ($Keyboard) { Test-Navigation 'English' }
     if ($SwitchLanguage -or $Keyboard) {
         Set-Language 'Русский'
         Test-Names 'applied' 'Русский'
+        Save-PreviewWindows 'ru'
+        Select-Page 1
         $edit = Get-Control 'Edit' 2313
         [PreviewInput]::SetEdit($edit, $process.Id, '85')
         Test-Names 'edited' 'Русский' '85'
@@ -309,8 +437,15 @@ try {
             Test-Navigation 'Русский'
             Set-Language 'العربية'
             Test-Names 'rtl' 'العربية'
+            Save-PreviewWindows 'ar'
             Test-Navigation 'العربية'
         }
+    }
+    if ($SnapshotDirectory -and $SwitchLanguage) {
+        Set-Language 'Română'
+        Save-PreviewWindows 'ro'
+        Set-Language 'Türkçe'
+        Save-PreviewWindows 'tr'
     }
     $report.descendants = $element.FindAll([Windows.Automation.TreeScope]::Descendants,
         [Windows.Automation.Condition]::TrueCondition).Count

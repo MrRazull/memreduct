@@ -103,6 +103,15 @@ try {
 
     Invoke-Package -Arguments @('-VerifyOnly', '-PackagePath', $stage)
     Write-Host 'PASS baseline staging verify'
+    # Exercise both VERSIONINFO reads beyond MAX_PATH, including rejection
+    # of a role swap with regenerated hashes in the same deep directory.
+    $longRoot = Join-Path $work 'long-path'
+    while ($longRoot.Length -lt 240) { $longRoot = Join-Path $longRoot ('x' * 48) }
+    New-Item -ItemType Directory -Path $longRoot -Force | Out-Null
+    $longStage = Join-Path $longRoot 'valid'
+    Copy-Item -LiteralPath $stage -Destination $longStage -Recurse
+    Invoke-Package -Arguments @('-VerifyOnly', '-PackagePath', $longStage, '-Architecture', $Architecture)
+    Write-Host 'PASS long-path staging verify'
     $version = Get-MrRustVersion (Split-Path -Parent $PSScriptRoot)
     $otherArchitecture = if ($Architecture -eq 'x64') { 'arm64' } else { 'x64' }
     Invoke-Package -Arguments @('-VerifyOnly', '-PackagePath', $stage, '-Architecture', $Architecture, '-Version', $version)
@@ -113,7 +122,7 @@ try {
     # Recompute the entire payload metadata chain. Each failure must come from
     # a semantic check, even with a valid and unchanged corresponding source ZIP.
     foreach ($case in @('trailing-nul', 'utf8-bom', 'cli-as-gui', 'gui-as-cli', 'changed-locale', 'changed-license')) {
-        $candidate = Join-Path $work $case
+        $candidate = if ($case -eq 'cli-as-gui') { Join-Path $longRoot $case } else { Join-Path $work $case }
         Copy-Item -LiteralPath $stage -Destination $candidate -Recurse
         $manifestPath = Join-Path $candidate 'manifest.json'
         $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json

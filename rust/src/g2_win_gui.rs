@@ -193,6 +193,17 @@ pub struct WindowClassParams {
     pub background: Option<Hbrush>,
 }
 
+/// IDI_MAIN in resources/resource.h. The returned icon belongs to the
+/// executable module. With hIconSm unset, USER32 selects the matching small
+/// image from the same resource for the caption of each desktop window.
+#[cfg(feature = "gui")]
+pub(crate) fn application_icon(instance: Hinstance) -> Option<Hicon> {
+    // SAFETY: MAKEINTRESOURCEW(100) is an integer ID, not a string pointer.
+    // LoadIconW returns a shared handle that callers must not destroy.
+    let icon = unsafe { LoadIconW(instance, 100usize as *const u16) };
+    (!icon.is_null()).then_some(icon)
+}
+
 /// A registered window class (one `RegisterClassExW` atom).
 ///
 /// The class name is kept alive for the whole registration, and
@@ -683,7 +694,7 @@ pub fn show_window_activate(window: &Window) -> bool {
 /// Keep keyboard navigation inside the active window of our UI thread.
 /// A background activation refused by Windows must not redirect user input.
 #[cfg(feature = "gui")]
-pub(crate) fn focus_child(parent: Hwnd, control: Hwnd) {
+pub(crate) fn focus_child(parent: Hwnd, control: Hwnd) -> bool {
     // SAFETY: the USER32 predicates validate the relationship and visibility
     // before setting focus. The caller owns both controls on this thread.
     unsafe {
@@ -693,8 +704,17 @@ pub(crate) fn focus_child(parent: Hwnd, control: Hwnd) {
             && IsWindowEnabled(control.as_raw()) != 0
         {
             SetFocus(control.as_raw());
+            return GetFocus() == control.as_raw();
         }
     }
+    false
+}
+
+#[cfg(feature = "gui")]
+pub(crate) fn focused_window() -> Hwnd {
+    // SAFETY: GetFocus reads the current thread's input queue. A null result
+    // is a valid handle value and fails focus_child's IsChild check.
+    Hwnd::from_raw(unsafe { GetFocus() })
 }
 
 /// Activate the visible owner before hiding the active modeless settings
@@ -836,6 +856,25 @@ pub(crate) fn color_memory_bar(bar: Hwnd, fill: ColorRef, track: ColorRef) {
     send_message(bar, 0x2001, 0, track as Lparam); // PBM_SETBKCOLOR
 }
 
+/// Keep the common control (and its range/value provider). Clip only the
+/// classic renderer's two-pixel inset and the outside corners of its track.
+#[cfg(feature = "gui")]
+pub(crate) fn place_memory_bar(
+    bar: Hwnd, left: i32, top: i32, width: i32, height: i32,
+) -> Result<(), Win32Error> {
+    const INSET: i32 = 2;
+    place_child(bar, left - INSET, top - INSET, width + 2 * INSET, height + 2 * INSET)?;
+    // SAFETY: the region is in window coordinates. On success Windows owns
+    // it and releases the previous one. On failure release our copy here.
+    unsafe {
+        let region = CreateRoundRectRgn(INSET, INSET, INSET + width + 1, INSET + height + 1, height, height);
+        if !region.is_null() && SetWindowRgn(bar.as_raw(), region, 0) == 0 {
+            DeleteObject(region);
+        }
+    }
+    Ok(())
+}
+
 /// Creates a `SysTabControl32` child for the settings scaffold.
 pub fn create_tab_control(
     parent: Hwnd,
@@ -922,6 +961,24 @@ pub fn update_settings_tabs(hwnd: Hwnd, titles: &[&str]) -> Result<(), Win32Erro
         }
     }
     Ok(())
+}
+
+/// Read a tab's live, localized label while painting its native item rectangle.
+#[cfg(feature = "gui")]
+pub(crate) fn tab_title(hwnd: Hwnd, index: usize, buffer: &mut [u16]) -> bool {
+    if buffer.is_empty() {
+        return false;
+    }
+    let mut item = TcItemW {
+        mask: TCIF_TEXT,
+        state: 0,
+        state_mask: 0,
+        psz_text: buffer.as_mut_ptr(),
+        cch_text: buffer.len().min(i32::MAX as usize) as i32,
+        i_image: -1,
+        l_param: 0,
+    };
+    send_message(hwnd, TCM_FIRST + 60, index, (&mut item as *mut TcItemW) as Lparam) != 0
 }
 
 /// `TabCtrl_GetItemCount` for smoke evidence.
@@ -1040,6 +1097,144 @@ pub(crate) unsafe fn notification_header(lparam: Lparam) -> Option<NmHdr> {
     // SAFETY: a non-null WM_NOTIFY lParam points to an NMHDR valid for the
     // duration of the window procedure; read_unaligned tolerates any alignment.
     Some(unsafe { ptr::read_unaligned(lparam as *const NmHdr) })
+}
+
+// NMCUSTOMDRAW, commctrl.h. Only the prepaint fields and item state are read.
+#[cfg(feature = "gui")]
+#[repr(C)]
+struct CustomDraw {
+    header: NmHdr,
+    stage: u32,
+    dc: Hdc,
+    bounds: Rect,
+    item: usize,
+    state: u32,
+    data: Lparam,
+}
+
+#[cfg(feature = "gui")]
+pub(crate) struct ButtonStyle {
+    pub surface: ColorRef,
+    pub normal: ColorRef,
+    pub hot: ColorRef,
+    pub pressed: ColorRef,
+    pub edge: ColorRef,
+    pub text: ColorRef,
+    pub focus: ColorRef,
+    pub shield: bool,
+}
+
+/// Paint a native push button during NM_CUSTOMDRAW. Leave split buttons,
+/// disabled controls, high contrast and all input behavior to comctl32.
+///
+/// # Safety
+/// `lparam` must be the current WM_NOTIFY payload from the window procedure.
+/// The callback must return a style only for known push buttons.
+#[cfg(feature = "gui")]
+pub(crate) unsafe fn draw_action_button(
+    lparam: Lparam, style_for: impl FnOnce(Hwnd) -> Option<ButtonStyle>,
+) -> Option<Lresult> {
+    const NM_CUSTOMDRAW: u32 = (-12i32) as u32;
+    const CDDS_PREPAINT: u32 = 1;
+    const CDRF_SKIPDEFAULT: Lresult = 4;
+    const DT_CALCRECT: u32 = 0x0400;
+    const DT_HIDEPREFIX: u32 = 0x0010_0000;
+    const DT_END_ELLIPSIS: u32 = 0x0000_8000;
+    // SAFETY: the synchronous header is readable by the caller's contract.
+    let header = unsafe { notification_header(lparam)? };
+    if header.code != NM_CUSTOMDRAW {
+        return None;
+    }
+    let button = header.hwnd_from;
+    let style = style_for(button)?;
+    // SAFETY: NM_CUSTOMDRAW from this push button contains NMCUSTOMDRAW
+    // until we return. Read only the fields defined for CDDS_PREPAINT.
+    let draw = unsafe { &*(lparam as *const CustomDraw) };
+    if draw.stage != CDDS_PREPAINT || draw.dc.is_null() || draw.state & 0x0004 != 0 {
+        return None; // CDIS_DISABLED
+    }
+    let dc = draw.dc;
+    let bounds = draw.bounds;
+    let dpi = get_dpi_for_window(button);
+    let px = |value| scale_for_dpi(value, dpi);
+    let mut title = [0u16; 256];
+    // SAFETY: a live child and a writable UTF-16 array of the stated length.
+    let len = unsafe { GetWindowTextW(button.as_raw(), title.as_mut_ptr(), title.len() as i32) };
+    if len <= 0 || len as usize >= title.len() - 1 {
+        return None;
+    }
+    let shield = if style.shield {
+        // SAFETY: IDI_SHIELD is an integer resource ID, not a dereferenced
+        // pointer. Windows owns the shared system icon returned by LoadIconW.
+        let icon = unsafe { LoadIconW(ptr::null_mut(), 32518usize as *const u16) };
+        if icon.is_null() {
+            return None;
+        }
+        Some(icon)
+    } else {
+        None
+    };
+    let state = send_message(button, 0x00F2, 0, 0); // BM_GETSTATE
+    let cues = send_message(button, 0x0129, 0, 0); // WM_QUERYUISTATE
+    let font = send_message(button, 0x0031, 0, 0) as Hfont; // WM_GETFONT
+    let fill = if state & 4 != 0 || draw.state & 1 != 0 { // BST_PUSHED, CDIS_SELECTED
+        style.pressed
+    } else if state & 0x0200 != 0 || draw.state & 0x0040 != 0 { // BST_HOT, CDIS_HOT
+        style.hot
+    } else {
+        style.normal
+    };
+    let focused = state & 8 != 0 || draw.state & 0x0010 != 0; // BST_FOCUS, CDIS_FOCUS
+    let mut flags = DT_SINGLELINE | DT_VCENTER | DT_CENTER;
+    if cues & 2 != 0 {
+        flags |= DT_HIDEPREFIX;
+    }
+    let inset = |gap| Rect {
+        left: bounds.left + gap, top: bounds.top + gap,
+        right: bounds.right - gap, bottom: bounds.bottom - gap,
+    };
+    // SAFETY: dc is borrowed until this notification returns, the font is
+    // owned by the host, and title remains live throughout both DrawTextW
+    // calls. Always restore the DC before returning to the native control.
+    unsafe {
+        let saved = SaveDC(dc);
+        if saved == 0 {
+            return None;
+        }
+        fill_color(dc, &bounds, style.surface);
+        if focused {
+            round_panel(dc, &bounds, px(6), style.surface, style.focus);
+        }
+        round_panel(dc, &inset(px(2)), px(4), fill, style.edge);
+        if !font.is_null() {
+            SelectObject(dc, font);
+        }
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, style.text);
+        let mut text = inset(px(4));
+        if let Some(icon) = shield {
+            let size = px(16);
+            let advance = size + px(4);
+            let mut measure = text;
+            DrawTextW(dc, title.as_ptr(), len, &mut measure, flags | DT_CALCRECT);
+            let group = (measure.right - measure.left) + advance;
+            let margin = ((text.right - text.left - group) / 2).max(0);
+            let x = text.left + margin;
+            let y = (text.top + text.bottom - size) / 2;
+            // DI_NORMAL | DI_NOMIRROR. Fall back to the real, shielded
+            // button if the system could not draw its privilege indicator.
+            if DrawIconEx(dc, x, y, icon, size, size, 0, ptr::null_mut(), 0x13) == 0 {
+                RestoreDC(dc, saved);
+                return None;
+            }
+            text.left = x + advance;
+            text.right -= margin;
+            flags &= !DT_CENTER;
+        }
+        DrawTextW(dc, title.as_ptr(), len, &mut text, flags | DT_END_ELLIPSIS);
+        RestoreDC(dc, saved);
+    }
+    Some(CDRF_SKIPDEFAULT)
 }
 
 // Only typed control and smoke helpers in this module call this function.
@@ -1702,6 +1897,14 @@ pub(crate) fn repaint_controls(hwnd: Hwnd) {
     unsafe { RedrawWindow(hwnd.as_raw(), ptr::null(), ptr::null_mut(), FLAGS) };
 }
 
+/// Schedule a small background decoration for repaint without invalidating
+/// the surrounding controls or forcing a synchronous WM_PAINT.
+#[cfg(feature = "gui")]
+pub(crate) fn repaint_decoration(hwnd: Hwnd, area: &Rect) {
+    // SAFETY: the live rectangle is in client coordinates, no HRGN is used.
+    unsafe { RedrawWindow(hwnd.as_raw(), area, ptr::null_mut(), 0x0045) }; // INVALIDATE | ERASE | NOCHILDREN
+}
+
 /// Paint a solid rectangle in a DC supplied by the owning window's procedure.
 #[cfg(feature = "gui")]
 pub(crate) fn fill_color(dc: Hdc, rect: &Rect, color: ColorRef) {
@@ -1711,6 +1914,30 @@ pub(crate) fn fill_color(dc: Hdc, rect: &Rect, color: ColorRef) {
         let brush = GetStockObject(DC_BRUSH);
         SetDCBrushColor(dc, color);
         FillRect(dc, rect, brush);
+    }
+}
+
+/// Draw using shared GDI objects. The caller retains its original DC state,
+/// including the selected pen, brush and both stock-object colors.
+#[cfg(feature = "gui")]
+pub(crate) fn round_panel(dc: Hdc, rect: &Rect, radius: i32, fill: ColorRef, outline: ColorRef) {
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
+    }
+    // SAFETY: dc is live during the paint message. SaveDC/RestoreDC brackets
+    // all changes and stock objects must never be deleted by the caller.
+    unsafe {
+        let saved = SaveDC(dc);
+        if saved == 0 {
+            return;
+        }
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        SelectObject(dc, GetStockObject(DC_PEN));
+        SetDCBrushColor(dc, fill);
+        SetDCPenColor(dc, outline);
+        let diameter = 2 * radius;
+        RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, diameter, diameter);
+        RestoreDC(dc, saved);
     }
 }
 
@@ -2652,11 +2879,24 @@ pub fn get_window_rect(hwnd: Hwnd) -> Result<Rect, Win32Error> {
 
 /// Resizes/moves a window or child control (`MoveWindow` with repaint).
 pub fn move_window(hwnd: Hwnd, x: i32, y: i32, width: i32, height: i32) -> Result<(), Win32Error> {
+    move_window_impl(hwnd, x, y, width, height, true)
+}
+
+/// Batch a child layout. The caller must invalidate the parent and all of
+/// its children once after the last move, including after a partial failure.
+#[cfg(feature = "gui")]
+pub(crate) fn place_child(hwnd: Hwnd, x: i32, y: i32, width: i32, height: i32) -> Result<(), Win32Error> {
+    move_window_impl(hwnd, x, y, width, height, false)
+}
+
+fn move_window_impl(
+    hwnd: Hwnd, x: i32, y: i32, width: i32, height: i32, redraw: bool,
+) -> Result<(), Win32Error> {
     if width < 0 || height < 0 {
         return Err(invalid_parameter());
     }
     // SAFETY: hwnd is a plain handle; only integer geometry crosses the call.
-    if unsafe { MoveWindow(hwnd.as_raw(), x, y, width, height, 1) } == 0 {
+    if unsafe { MoveWindow(hwnd.as_raw(), x, y, width, height, i32::from(redraw)) } == 0 {
         Err(last_error())
     } else {
         Ok(())
@@ -3541,6 +3781,8 @@ unsafe extern "system" {
     fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MonitorInfo) -> i32;
     fn GetWindowLongW(hwnd: HwndRaw, index: i32) -> i32;
     fn SetWindowLongW(hwnd: HwndRaw, index: i32, value: i32) -> i32;
+    #[cfg(feature = "gui")]
+    fn SetWindowRgn(hwnd: HwndRaw, region: HgdiObj, redraw: i32) -> i32;
     fn IsDialogMessageW(dialog: HwndRaw, msg: *mut Msg) -> i32;
     fn MessageBoxW(hwnd: HwndRaw, text: *const u16, title: *const u16, style: u32) -> i32;
     fn SetWindowPos(
@@ -3554,6 +3796,15 @@ unsafe extern "system" {
     ) -> i32;
     fn IsWindowVisible(hwnd: HwndRaw) -> i32;
     fn SetWindowTextW(hwnd: HwndRaw, text: *const u16) -> i32;
+    #[cfg(feature = "gui")]
+    fn GetWindowTextW(hwnd: HwndRaw, text: *mut u16, count: i32) -> i32;
+    #[cfg(feature = "gui")]
+    fn LoadIconW(instance: Hinstance, name: *const u16) -> Hicon;
+    #[cfg(feature = "gui")]
+    fn DrawIconEx(
+        dc: Hdc, x: i32, y: i32, icon: Hicon, width: i32, height: i32,
+        step: u32, brush: Hbrush, flags: u32,
+    ) -> i32;
     fn SendMessageW(
         hwnd: HwndRaw,
         message: u32,
@@ -3616,6 +3867,8 @@ unsafe extern "system" {
     fn SetActiveWindow(hwnd: HwndRaw) -> HwndRaw;
     #[cfg(feature = "gui")]
     fn SetFocus(hwnd: HwndRaw) -> HwndRaw;
+    #[cfg(feature = "gui")]
+    fn GetFocus() -> HwndRaw;
     #[cfg(feature = "gui")]
     fn IsChild(parent: HwndRaw, child: HwndRaw) -> i32;
     #[cfg(feature = "gui")]
@@ -3708,6 +3961,12 @@ unsafe extern "system" {
         bits: *const c_void,
     ) -> Hbitmap;
     fn GetStockObject(index: i32) -> HgdiObj;
+    #[cfg(feature = "gui")]
+    fn CreateRoundRectRgn(left: i32, top: i32, right: i32, bottom: i32, w: i32, h: i32) -> HgdiObj;
+    #[cfg(feature = "gui")]
+    fn SaveDC(hdc: Hdc) -> i32;
+    #[cfg(feature = "gui")]
+    fn RestoreDC(hdc: Hdc, level: i32) -> i32;
     fn SetDCBrushColor(hdc: Hdc, color: ColorRef) -> ColorRef;
     fn SetDCPenColor(hdc: Hdc, color: ColorRef) -> ColorRef;
     fn SetTextColor(hdc: Hdc, color: ColorRef) -> ColorRef;
@@ -3746,6 +4005,15 @@ const _: () = {
     assert!(offset_of!(WndClassExW, instance) == 24);
     assert!(offset_of!(WndClassExW, class_name) == 64);
     assert!(offset_of!(WndClassExW, small_icon) == 72);
+
+    #[cfg(feature = "gui")]
+    {
+        assert!(size_of::<CustomDraw>() == 80);
+        assert!(offset_of!(CustomDraw, stage) == 24);
+        assert!(offset_of!(CustomDraw, dc) == 32);
+        assert!(offset_of!(CustomDraw, bounds) == 40);
+        assert!(offset_of!(CustomDraw, state) == 64);
+    }
 
     assert!(size_of::<Msg>() == 48);
     assert!(offset_of!(Msg, message) == 8);

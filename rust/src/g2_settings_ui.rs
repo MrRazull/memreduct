@@ -3,10 +3,12 @@
 
 use crate::config::{KEY_ALLOW_STANDBY_LIST_CLEANUP, KEY_REDUCT_MASK2};
 use crate::g2_locale::{ENGLISH, G2Settings, LANGUAGE_ALIASES, Labels, PreviewText, TrayAction, TrayFont, ids};
-use crate::g2_win_gui::{self as win, Font, Hwnd};
+use crate::g2_win_gui::{self as win, Font, Hwnd, Rect};
 use crate::mask;
 use std::marker::PhantomData;
 use std::rc::Rc;
+
+pub(crate) use native::style_navigation;
 
 pub fn page_titles(labels: &Labels) -> [&str; 5] {
     [
@@ -68,16 +70,77 @@ struct Description {
 }
 
 impl Description {
+    // Keep format hints in UIA names. Visually the colour format is shared
+    // by the four fields and an empty font field shows an example.
     fn text(self, labels: &Labels) -> String {
         let text = labels.text(self.label);
         match self.field {
             Field::TextColor | Field::BackgroundColor | Field::WarningColor | Field::DangerColor => {
                 format!("{text} (#RRGGBB)")
             }
-            Field::Font => format!("{text} name; pt; weight"),
+            Field::Font if labels.language() == "Русский" => format!("{text} имя;размер;вес"),
+            Field::Font => format!("{text} name;pt;weight"),
             _ => text.to_owned(),
         }
     }
+
+    fn caption(self, labels: &Labels) -> String {
+        let text = labels.text(self.label);
+        match (self.field, labels.language(), text) {
+            (Field::AutoThresholdEnabled | Field::AutoIntervalEnabled
+                | Field::WarningLevel | Field::DangerLevel, _, _) => {
+                split_unit(text, self.field == Field::AutoIntervalEnabled).0.to_owned()
+            }
+            // Correct only the shipped wording. Respect a customized catalog.
+            (Field::HotkeyEnabled, "Русский", "Очистка памяти:") => "Очистка по горячей клавише".to_owned(),
+            (Field::HotkeyEnabled, ENGLISH, "Clean memory:") => "Clean memory with a hotkey".to_owned(),
+            (Field::AllowFreeze, "Русский",
+                "Разрешить очищать \"Standby lists\" и \"Modified page list\" при автоочистке") =>
+                "Разрешить автоочистку списка ожидания и изменённых страниц".to_owned(),
+            (Field::Font, _, _) => self.text(labels),
+            _ => text.to_owned(),
+        }
+    }
+
+    fn unit_source(self) -> Option<u16> {
+        match self.field {
+            Field::AutoThreshold => Some(ids::IDS_AUTOREDUCTENABLE_CHK),
+            Field::AutoInterval => Some(ids::IDS_AUTOREDUCTINTERVALENABLE_CHK),
+            Field::WarningLevel | Field::DangerLevel => Some(self.label),
+            _ => None,
+        }
+    }
+
+    fn swatch_index(self) -> Option<usize> {
+        match self.field {
+            Field::TextColor => Some(0),
+            Field::BackgroundColor => Some(1),
+            Field::WarningColor => Some(2),
+            Field::DangerColor => Some(3),
+            _ => None,
+        }
+    }
+}
+
+// Relocate only a trailing unit. Keep other grammar (e.g. Hebrew's leading
+// percent or Turkish's embedded minutes) and all original UIA labels intact.
+fn split_unit(caption: &str, interval: bool) -> (&str, &str) {
+    let trimmed = caption.trim_end();
+    let parts = trimmed.strip_suffix(')').and_then(|s| s.rsplit_once('('))
+        .or_else(|| trimmed.strip_suffix('）').and_then(|s| s.rsplit_once('（')));
+    if let Some((label, unit)) = parts {
+        let label = label.trim_end().trim_end_matches([':', '：']).trim_end();
+        let unit = unit.trim();
+        let recognized = if interval {
+            !unit.is_empty() && unit.chars().count() <= 8 && unit.chars().all(|c| c.is_alphabetic() || c == '.')
+        } else {
+            matches!(unit, "%" | "٪" | "％")
+        };
+        if !label.is_empty() && recognized {
+            return (label, unit);
+        }
+    }
+    (caption, "")
 }
 
 const fn check(field: Field, label: u16) -> Description {
@@ -153,16 +216,94 @@ const PAGES: [&[&[Description]]; 5] = [
 const ACTIONS: [TrayAction; 3] = [TrayAction::ShowHide, TrayAction::Clean, TrayAction::TaskManager];
 const DEFAULT_LANGUAGE: &str = "Default (English)";
 
+// First row and title of each visual group. Headings are ordinary STATICs,
+// never tab stops. The order and IDs of every interactive control stay fixed.
+const GROUPS: [&[(usize, u16)]; 5] = [
+    &[(0, ids::IDS_TITLE_1), (3, ids::IDS_TITLE_2)],
+    &[(0, ids::IDS_TITLE_3), (4, ids::IDS_TITLE_4)],
+    &[(0, ids::IDS_TITLE_6), (3, ids::IDS_TITLE_7)],
+    &[(0, ids::IDS_TITLE_7), (2, ids::IDS_TITLE_8), (4, ids::IDS_TITLE_9)],
+    &[(0, ids::IDS_TITLE_4)],
+];
+
+fn group_title(page: usize, title: u16, labels: &Labels) -> String {
+    match (page, title) {
+        (1, id) if matches!(labels.language(), ENGLISH | "Русский") => {
+            let heading = if id == ids::IDS_TITLE_3 { PreviewText::MemoryAreas } else { PreviewText::CleanupRules };
+            heading.get(labels).to_owned()
+        }
+        (3, ids::IDS_TITLE_9) if labels.language() == "Русский" && labels.text(title) == "Всплывающие подсказки" =>
+            "Уведомления".to_owned(),
+        (3, ids::IDS_TITLE_9) if labels.language() == ENGLISH => "Notifications".to_owned(),
+        _ => labels.text(title).to_owned(),
+    }
+}
+
 struct Control {
     description: Description,
     hwnd: Hwnd,
     label: Option<Hwnd>,
+    unit: Option<Hwnd>,
 }
 
 struct Page {
     hwnd: Hwnd,
-    headings: Option<[Hwnd; 2]>,
+    headings: Vec<Hwnd>,
+    hint: Option<Hwnd>,
     rows: Vec<Vec<Control>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PagePaint {
+    panels: [Rect; 3],
+    swatches: [Option<(Hwnd, Rect)>; 4],
+    hint: Option<Hwnd>,
+    radius: i32,
+}
+
+struct Grid {
+    top: i32,
+    gap: i32,
+    pad: i32,
+    heading: i32,
+    row: i32,
+    hint: i32,
+    left: i32,
+    right: i32,
+    split: i32,
+    field: i32,
+}
+
+impl Grid {
+    fn for_page(index: usize, width: i32, height: i32, dpi: u32) -> Self {
+        let px = |n| win::scale_for_dpi(n, dpi);
+        let groups = GROUPS[index].len() as i32;
+        let rows = PAGES[index].len() as i32;
+        let compact = height < px(300);
+        let top = px(if compact { 4 } else { 8 });
+        let gap = px(if compact { 5 } else { 8 });
+        let pad = px(if compact { 3 } else { 6 });
+        let hint = if index == 4 { px(42).min(height / 4) } else { 0 };
+        let available = (height - top - (groups - 1) * gap - 2 * pad * groups - hint).max(0);
+        // On very short pages (including multiline tabs), preserve edit
+        // space before decorative headings. Checkboxes keep their full row.
+        let mut heading = px(if compact { 22 } else { 24 });
+        if available < rows * px(25) + groups * heading {
+            heading = 0;
+        }
+        let row = ((available - groups * heading) / rows).min(px(if index == 4 { 40 } else { 44 }));
+        let left = px(if width < px(520) { 12 } else { 16 }).min(width / 2);
+        let right = width - left;
+        // Priority-zero is the longest region name. Give it more room on a
+        // narrow page without shrinking rule labels or the adjacent inputs.
+        let split = if index == 1 && width < px(564) {
+            (width / 2 - px(14)).max(left).min(right)
+        } else {
+            (width / 2 + px(6)).min(right)
+        };
+        let field = (width / 2 + px(14)).max(right - px(252)).min(right);
+        Self { top, gap, pad, heading, row, hint, left, right, split, field }
+    }
 }
 
 pub struct SettingsControls {
@@ -182,13 +323,17 @@ impl SettingsControls {
             let page = native::create_page(parent)?;
             let mut controls = Vec::with_capacity(rows.len());
             let mut headings = Vec::new();
+            let mut hint = None;
             for (row_index, row) in rows.iter().enumerate() {
-                if page_index == 1 && matches!(row_index, 0 | 4) {
+                if GROUPS[page_index].iter().any(|&(first, _)| first == row_index) {
                     headings.push(native::create_label(page, "")?);
+                    if headings.len() == 2 && matches!(page_index, 1 | 2) {
+                        hint = Some(native::create_label(page, "")?);
+                    }
                 }
                 let mut columns = Vec::with_capacity(row.len());
                 for &description in *row {
-                    let text = description.text(labels);
+                    let text = description.caption(labels);
                     let (hwnd, label) = match description.kind {
                         Kind::Check => (native::create_check(page, next_id, &text)?, None),
                         kind => {
@@ -198,15 +343,22 @@ impl SettingsControls {
                                 Some(native::create_label(page, &text)?)
                             };
                             let hwnd = native::create_input(page, next_id, kind)?;
+                            if description.field == Field::Font {
+                                native::set_font_example(hwnd);
+                            }
                             (hwnd, label)
                         }
                     };
+                    if description.field == Field::AllowFreeze {
+                        hint = Some(native::create_hint(page)?);
+                    }
+                    let unit = description.unit_source().map(|_| native::create_label(page, "")).transpose()?;
                     next_id += 1;
-                    columns.push(Control { description, hwnd, label });
+                    columns.push(Control { description, hwnd, label, unit });
                 }
                 controls.push(columns);
             }
-            pages.push(Page { hwnd: page, headings: headings.try_into().ok(), rows: controls });
+            pages.push(Page { hwnd: page, headings, hint, rows: controls });
         }
         let mut controls = Self { pages, labels: labels.clone(), heading_font: None, _ui_thread: PhantomData };
         controls.set_languages(LANGUAGE_ALIASES.iter().map(|alias| alias.native))?;
@@ -231,20 +383,34 @@ impl SettingsControls {
     }
 
     pub fn set_labels(&mut self, labels: &Labels) -> Result<(), String> {
-        for [areas, rules] in self.pages.iter().filter_map(|page| page.headings) {
-            win::set_window_text(areas, PreviewText::MemoryAreas.get(labels)).map_err(|error| error.to_string())?;
-            win::set_window_text(rules, PreviewText::CleanupRules.get(labels)).map_err(|error| error.to_string())?;
-        }
-        for page in &self.pages {
+        for (page_index, page) in self.pages.iter().enumerate() {
+            for (&heading, &(_, title)) in page.headings.iter().zip(GROUPS[page_index]) {
+                win::set_window_text(heading, &group_title(page_index, title, labels)).map_err(|error| error.to_string())?;
+            }
+            if let Some(hint) = page.hint {
+                let message = match (page_index, labels.language()) {
+                    (1, "Русский") => "Отметьте нужные правила",
+                    (1, ENGLISH) => "Select the rules to enable",
+                    (2, _) => "#RRGGBB",
+                    (4, _) => PreviewText::CleanupPause.get(labels),
+                    _ => "",
+                };
+                win::set_window_text(hint, message).map_err(|error| error.to_string())?;
+            }
             for row in &page.rows {
                 for (index, control) in row.iter().enumerate() {
                     let description = control.description;
                     if let Some(label) = control.label {
-                        win::set_window_text(label, &description.text(labels))
+                        win::set_window_text(label, &description.caption(labels))
                             .map_err(|error| error.to_string())?;
                     }
+                    if let (Some(unit), Some(id)) = (control.unit, description.unit_source()) {
+                        let suffix = split_unit(labels.text(id), description.field == Field::AutoInterval).1;
+                        win::set_window_text(unit, suffix).map_err(|error| error.to_string())?;
+                        win::set_control_visible(unit, !suffix.is_empty());
+                    }
                     if matches!(description.kind, Kind::Check) {
-                        win::set_window_text(control.hwnd, &description.text(labels))
+                        win::set_window_text(control.hwnd, &description.caption(labels))
                             .map_err(|error| error.to_string())?;
                     } else {
                         // Native edit/combo/hotkey controls otherwise publish
@@ -299,13 +465,21 @@ impl SettingsControls {
     }
 
     pub fn set_font(&mut self, font: &Font, dpi: u32) {
-        let heading = Font::create("Segoe UI", -win::scale_for_dpi(14, dpi), 600, false).ok();
-        for hwnd in self.pages.iter().filter_map(|page| page.headings).flatten() {
-            win::set_control_font(hwnd, heading.as_ref().unwrap_or(font));
+        let heading = Font::create("Segoe UI", -win::scale_for_dpi(15, dpi), 600, false).ok();
+        for page in &self.pages {
+            for &hwnd in &page.headings {
+                win::set_control_font(hwnd, heading.as_ref().unwrap_or(font));
+            }
+            if let Some(hint) = page.hint {
+                win::set_control_font(hint, font);
+            }
         }
         for control in self.controls() {
             win::set_control_font(control.hwnd, font);
-            if let Some(label) = control.label {
+            if matches!(control.description.kind, Kind::Check) {
+                native::check_margin(control.hwnd, win::scale_for_dpi(5, dpi));
+            }
+            for label in control.label.into_iter().chain(control.unit) {
                 win::set_control_font(label, font);
             }
         }
@@ -315,84 +489,117 @@ impl SettingsControls {
     pub fn set_rtl(&self, rtl: bool) {
         for page in &self.pages {
             win::set_rtl_layout(page.hwnd, rtl);
-            for heading in page.headings.into_iter().flatten() {
+            for heading in page.headings.iter().copied().chain(page.hint) {
                 win::set_rtl_layout(heading, rtl);
             }
         }
         for control in self.controls() {
-            win::set_rtl_layout(control.hwnd, rtl);
-            if let Some(label) = control.label {
+            // Mirror each row via the page, but keep technical values in
+            // logical order. With RTL reading, "#FFFFFF" becomes "FFFFFF#".
+            let technical = matches!(control.description.kind, Kind::Value | Kind::Hotkey);
+            win::set_rtl_layout(control.hwnd, rtl && !technical);
+            for label in control.label.into_iter().chain(control.unit) {
                 win::set_rtl_layout(label, rtl);
             }
         }
     }
 
     pub fn layout(&self, x: i32, y: i32, width: i32, height: i32, dpi: u32) -> Result<(), String> {
-        let gap = win::scale_for_dpi(12, dpi);
-        let compact = height < win::scale_for_dpi(250, dpi);
-        let show_headings = height >= win::scale_for_dpi(195, dpi);
-        let offset = win::scale_for_dpi(if compact { 7 } else { 15 }, dpi);
-        let content_width = (width - 2 * offset).max(0);
-        for page in &self.pages {
-            move_control(page.hwnd, x, y, width, height)?;
-            // On a very short tab page, give the editable rows the available
-            // height. Their own captions identify each option.
-            for heading in page.headings.into_iter().flatten() {
-                win::set_control_visible(heading, show_headings);
-            }
-            let heading_height = if page.headings.is_some() && show_headings {
-                win::scale_for_dpi(if compact { 21 } else { 29 }, dpi)
-            } else {
-                0
-            };
-            let row_height = win::scale_for_dpi(39, dpi)
-                .min((height - 2 * offset - 2 * heading_height) / page.rows.len() as i32).max(0);
-            let mut top = offset;
-            for (index, row) in page.rows.iter().enumerate() {
-                if show_headings && let Some([areas, rules]) = page.headings {
-                    match index {
-                        0 | 4 => {
-                            let heading = if index == 0 { areas } else { rules };
-                            move_control(heading, offset, top, content_width, heading_height)?;
-                            top += heading_height;
-                        }
-                        _ => {}
+        let px = |n| win::scale_for_dpi(n, dpi);
+        let page_width = width.min(px(736));
+        let page_x = x + (width - page_width) / 2;
+        for (page_index, page) in self.pages.iter().enumerate() {
+            move_control(page.hwnd, page_x, y, page_width, height)?;
+            let grid = Grid::for_page(page_index, page_width, height, dpi);
+            let mut paint = PagePaint { hint: page.hint, radius: px(6), ..PagePaint::default() };
+            let mut top = grid.top;
+            for (group, &(first, _)) in GROUPS[page_index].iter().enumerate() {
+                let end = GROUPS[page_index].get(group + 1).map_or(page.rows.len(), |&(next, _)| next);
+                let panel_top = top;
+                top += grid.pad;
+                let title = page.headings[group];
+                win::set_control_visible(title, grid.heading != 0);
+                let mut title_end = grid.right;
+                if group == 1 && let Some(hint) = page.hint {
+                    if grid.heading == 0 && page_index == 2 {
+                        // Keep the format next to the first swatch even when
+                        // a second tab row leaves no room for section titles.
+                        let left = grid.field + px(158);
+                        move_control(hint, left, top, grid.right - left, grid.row)?;
+                    } else {
+                        move_control(hint, grid.field, top, grid.right - grid.field, grid.heading)?;
                     }
+                    title_end = grid.field - px(8);
                 }
-                let count = row.len() as i32;
-                let col_width = ((content_width - (count - 1) * gap) / count).max(0);
-                for (column, control) in row.iter().enumerate() {
-                    let left = offset + column as i32 * (col_width + gap);
-                    let input_height = win::scale_for_dpi(30, dpi).min(row_height);
-                    let input_y = top + (row_height - input_height) / 2;
-                    if let Some(label) = control.label {
-                        let label_width = col_width * 11 / 20;
-                        move_control(label, left, top, label_width, row_height)?;
-                        let input_x = left + label_width + gap;
-                        let combo = matches!(control.description.kind, Kind::Language | Kind::Action);
-                        let max_width = match control.description.field {
-                            Field::WarningLevel | Field::DangerLevel => 96,
-                            Field::TextColor | Field::BackgroundColor | Field::WarningColor | Field::DangerColor => 130,
-                            _ => 248,
+                move_control(title, grid.left, top, title_end - grid.left, grid.heading)?;
+                top += grid.heading;
+                for row in &page.rows[first..end] {
+                    let paired_checks = row.len() == 2 && matches!(row[1].description.kind, Kind::Check);
+                    for (column, control) in row.iter().enumerate() {
+                        let description = control.description;
+                        if matches!(description.kind, Kind::Check) {
+                            let (left, right) = if column != 0 {
+                                (grid.split, grid.right)
+                            } else if paired_checks {
+                                (grid.left, grid.split - px(12))
+                            } else if row.len() == 2 {
+                                (grid.left, grid.field - px(12))
+                            } else {
+                                (grid.left, grid.right)
+                            };
+                            move_control(control.hwnd, left, top, right - left, grid.row)?;
+                            continue;
+                        }
+                        if let Some(label) = control.label {
+                            move_control(label, grid.left, top, grid.field - grid.left - px(12), grid.row)?;
+                        }
+                        let space = grid.right - grid.field;
+                        let max_width = match description.field {
+                            Field::AutoThreshold | Field::AutoInterval | Field::WarningLevel | Field::DangerLevel => px(92),
+                            Field::Hotkey => px(188),
+                            _ if description.swatch_index().is_some() => px(124),
+                            _ => space,
                         };
-                        let input_width = (col_width - label_width - gap).clamp(0, win::scale_for_dpi(max_width, dpi));
-                        let input_height = if combo {
+                        let input_width = space.min(max_width);
+                        let input_height = px(30).min((grid.row - px(3)).max(0));
+                        let input_y = top + (grid.row - input_height) / 2;
+                        let control_height = if matches!(description.kind, Kind::Language | Kind::Action) {
                             native::combo_field_height(control.hwnd, input_height);
-                            win::scale_for_dpi(180, dpi)
+                            px(180) // Win32 includes the collapsed list's drop-down area.
                         } else {
+                            if matches!(description.kind, Kind::Value) {
+                                native::edit_margins(control.hwnd, px(6));
+                            }
                             input_height
                         };
-                        move_control(control.hwnd, input_x, input_y, input_width, input_height)?;
-                    } else if matches!(control.description.kind, Kind::Check) {
-                        move_control(control.hwnd, left, top, col_width, row_height)?;
-                    } else {
-                        let max_width = if matches!(control.description.kind, Kind::Hotkey) { 160 } else { 96 };
-                        let input_width = win::scale_for_dpi(max_width, dpi).min(col_width);
-                        move_control(control.hwnd, left, input_y, input_width, input_height)?;
+                        move_control(control.hwnd, grid.field, input_y, input_width, control_height)?;
+                        if let Some(unit) = control.unit {
+                            let left = grid.field + input_width + px(8);
+                            move_control(unit, left, top, grid.right - left, grid.row)?;
+                        }
+                        if let Some(index) = description.swatch_index() {
+                            let side = px(20).min(input_height);
+                            let left = grid.field + input_width + px(10);
+                            let y = top + (grid.row - side) / 2;
+                            if side > 0 && left + side <= grid.right {
+                                paint.swatches[index] = Some((control.hwnd, Rect::new(left, y, left + side, y + side)));
+                            }
+                        }
+                    }
+                    top += grid.row;
+                    if let Some(hint) = page.hint
+                        && row[0].description.field == Field::AllowFreeze
+                    {
+                        let left = grid.left + px(22);
+                        move_control(hint, left, top, grid.right - left, grid.hint)?;
+                        top += grid.hint;
                     }
                 }
-                top += row_height;
+                top += grid.pad;
+                paint.panels[group] = Rect::new(0, panel_top, page_width, top);
+                top += grid.gap;
             }
+            native::set_page_paint(page.hwnd, paint);
         }
         Ok(())
     }
@@ -462,13 +669,16 @@ impl SettingsControls {
     pub fn read(&self, base: &G2Settings) -> Result<G2Settings, String> {
         let checked = |field| native::checked(self.field(field));
         let text = |field| native::text(self.field(field));
+        let russian = self.labels.language() == "Русский";
         let mut result = base.clone();
         let selected = mask::Region::ORDER
             .iter()
             .map(|region| region.bit())
             .filter(|&bit| checked(Field::Region(bit)))
             .fold(0, |selected, bit| selected | bit);
-        result.reduct_mask = edited_mask(base.reduct_mask, selected)?;
+        result.reduct_mask = edited_mask(base.reduct_mask, selected).map_err(|error| {
+            if russian && selected == 0 { "Выберите хотя бы одну область памяти.".to_owned() } else { error }
+        })?;
         result.language = self.language(base.language.as_deref())?;
         result.always_on_top = checked(Field::AlwaysOnTop);
         result.is_start_minimized = checked(Field::StartMinimized);
@@ -484,7 +694,11 @@ impl SettingsControls {
             || result.hotkey_clean_enable && (hotkey_changed || !base.hotkey_clean_enable))
             && !valid_hotkey(result.hotkey_clean_value)
         {
-            return Err(format!("{} Choose a valid key combination.", self.labels.text(ids::IDS_HOTKEY_CLEAN_CHK)));
+            return Err(if russian {
+                "Выберите допустимое сочетание клавиш для очистки памяти.".to_owned()
+            } else {
+                format!("{} Choose a valid key combination.", self.labels.text(ids::IDS_HOTKEY_CLEAN_CHK))
+            });
         }
         result.tray_use_transparency = checked(Field::Transparency);
         result.tray_show_border = checked(Field::Border);
@@ -500,7 +714,11 @@ impl SettingsControls {
             None
         } else {
             Some(TrayFont::from_profile(&font).ok_or_else(|| {
-                format!("{} Enter name;points;weight (1–99 points, 0–1000 weight).", self.labels.text(ids::IDS_FONT_HINT))
+                if russian {
+                    "Введите шрифт в формате имя;размер;вес (1–99 пт, вес 0–1000).".to_owned()
+                } else {
+                    format!("{} Enter name;points;weight (1–99 points, 0–1000 weight).", self.labels.text(ids::IDS_FONT_HINT))
+                }
             })?)
         };
         result.tray_level_warning = self.number(Field::WarningLevel, ids::IDS_TRAYLEVELWARNING_HINT, 0, 100)? as u8;
@@ -542,7 +760,11 @@ impl SettingsControls {
                 .and_then(|alias| native::combo_find(combo, alias.native))
         });
         let index = index.ok_or_else(|| {
-            format!("{} Choose an available language.", self.labels.text(ids::IDS_LANGUAGE_HINT))
+            if self.labels.language() == "Русский" {
+                "Выберите язык из списка.".to_owned()
+            } else {
+                format!("{} Choose an available language.", self.labels.text(ids::IDS_LANGUAGE_HINT))
+            }
         })?;
         native::combo_item_text(combo, index).map(Some)
     }
@@ -553,7 +775,14 @@ impl SettingsControls {
             .parse::<u16>()
             .ok()
             .filter(|number| (min..=max).contains(number))
-            .ok_or_else(|| format!("{} Enter a whole number from {min} to {max}.", self.labels.text(label)))
+            .ok_or_else(|| {
+                if self.labels.language() == "Русский" {
+                    let (name, unit) = split_unit(self.labels.text(label), label == ids::IDS_AUTOREDUCTINTERVALENABLE_CHK);
+                    format!("{name} — введите целое число от {min} до {max} {unit}")
+                } else {
+                    format!("{} Enter a whole number from {min} to {max}.", self.labels.text(label))
+                }
+            })
     }
 
     fn color(&self, field: Field, previous: u32) -> Result<u32, String> {
@@ -561,7 +790,12 @@ impl SettingsControls {
             .expect("all editable colors have a control");
         let text = native::text(control.hwnd)?;
         let parsed = parse_rgb(text.trim()).ok_or_else(|| {
-            format!("{} Enter a color as #RRGGBB.", self.labels.text(control.description.label))
+            let label = self.labels.text(control.description.label);
+            if self.labels.language() == "Русский" {
+                format!("{label} — введите цвет в формате #RRGGBB.")
+            } else {
+                format!("{label} Enter a color as #RRGGBB.")
+            }
         })?;
         Ok(if parsed == previous & 0x00FF_FFFF { previous } else { parsed })
     }
@@ -570,7 +804,13 @@ impl SettingsControls {
         native::combo_selected(self.field(field))
             .and_then(|index| ACTIONS.get(index))
             .copied()
-            .ok_or_else(|| "Select a tray action.".to_owned())
+            .ok_or_else(|| {
+                if self.labels.language() == "Русский" {
+                    "Выберите действие для значка в трее.".to_owned()
+                } else {
+                    "Select a tray action.".to_owned()
+                }
+            })
     }
 }
 
@@ -658,7 +898,8 @@ pub fn changes(before: &G2Settings, after: &G2Settings) -> Vec<(&'static str, St
 
 #[allow(unsafe_code)]
 mod native {
-    use super::{Hwnd, Kind, win};
+    use super::{Hwnd, Kind, PagePaint, Rect, parse_rgb, win};
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::io;
@@ -691,6 +932,54 @@ mod native {
     const HKM_SETHOTKEY: u32 = 0x0401;
     const HKM_GETHOTKEY: u32 = 0x0402;
     const ICC_HOTKEY_CLASS: u32 = 0x0000_0040;
+    const WM_PAINT: u32 = 0x000f;
+    const WM_ERASEBKGND: u32 = 0x0014;
+    const WM_PRINTCLIENT: u32 = 0x0318;
+    const WM_NCDESTROY: u32 = 0x0082;
+    const WM_COMMAND: u32 = 0x0111;
+    const EN_CHANGE: usize = 0x0300;
+    const TCM_GETITEMRECT: u32 = 0x130a;
+
+    const fn rgb(value: u32) -> u32 {
+        value.swap_bytes() >> 8
+    }
+
+    const CANVAS: u32 = rgb(0xF3F5F8);
+    const CARD: u32 = rgb(0xFFFFFF);
+    const EDGE: u32 = rgb(0xDFE4EA);
+    const TEXT: u32 = rgb(0x182536);
+    const SECONDARY: u32 = rgb(0x4B5E73);
+    const ACCENT: u32 = rgb(0x0067B9);
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct PaintStruct {
+        dc: win::Hdc,
+        erase: i32,
+        area: Rect,
+        restore: i32,
+        update: i32,
+        reserved: [u8; 32],
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn BeginPaint(hwnd: win::HwndRaw, paint: *mut PaintStruct) -> win::Hdc;
+        fn EndPaint(hwnd: win::HwndRaw, paint: *const PaintStruct) -> i32;
+        fn InvalidateRect(hwnd: win::HwndRaw, rect: *const Rect, erase: i32) -> i32;
+        fn GetFocus() -> win::HwndRaw;
+        fn DrawTextW(dc: win::Hdc, text: *const u16, count: i32, rect: *mut Rect, format: u32) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn SaveDC(dc: win::Hdc) -> i32;
+        fn RestoreDC(dc: win::Hdc, state: i32) -> i32;
+        fn SelectObject(dc: win::Hdc, object: win::HgdiObj) -> win::HgdiObj;
+        fn SetTextColor(dc: win::Hdc, color: u32) -> u32;
+        fn SetBkMode(dc: win::Hdc, mode: i32) -> i32;
+        fn ExcludeClipRect(dc: win::Hdc, left: i32, top: i32, right: i32, bottom: i32) -> i32;
+    }
 
     #[link(name = "comctl32")]
     unsafe extern "system" {
@@ -1185,12 +1474,166 @@ mod native {
         unsafe { DefSubclassProc(window, message, wparam, lparam) }
     }
 
-    extern "system" fn page_proc(
+    // The paint callbacks can re-enter while a control is moved or its text
+    // changes. Copy geometry out before calling USER32, never borrow the host.
+    thread_local! {
+        static SURFACES: RefCell<HashMap<Hwnd, PagePaint>> = RefCell::new(HashMap::new());
+    }
+
+    pub fn set_page_paint(hwnd: Hwnd, paint: PagePaint) {
+        SURFACES.with(|surfaces| surfaces.borrow_mut().insert(hwnd, paint));
+        win::repaint_controls(hwnd);
+    }
+
+    fn page_paint(hwnd: Hwnd) -> PagePaint {
+        SURFACES.try_with(|surfaces| surfaces.borrow().get(&hwnd).copied()).ok().flatten().unwrap_or_default()
+    }
+
+    fn paint_client(hwnd: Hwnd, message: u32, wparam: usize, draw: fn(Hwnd, win::Hdc)) -> isize {
+        let mut ps = PaintStruct::default();
+        // SAFETY: this is either WM_PAINT with a matching Begin/EndPaint pair,
+        // or WM_PRINTCLIENT with a borrowed DC. Never retain either DC.
+        unsafe {
+            let dc = if message == WM_PAINT { BeginPaint(hwnd.as_raw(), &mut ps) } else { wparam as win::Hdc };
+            if !dc.is_null() {
+                let saved = SaveDC(dc);
+                if saved != 0 {
+                    draw(hwnd, dc);
+                    RestoreDC(dc, saved);
+                }
+            }
+            if message == WM_PAINT {
+                EndPaint(hwnd.as_raw(), &ps);
+            }
+        }
+        0
+    }
+
+    fn draw_page(hwnd: Hwnd, dc: win::Hdc) {
+        let Ok(client) = win::get_client_rect(hwnd) else { return; };
+        let paint = page_paint(hwnd);
+        let (canvas, card, edge, swatch_edge) = if win::high_contrast_enabled() {
+            let background = win::system_color(5);
+            let text = win::system_color(8);
+            (background, background, text, text)
+        } else {
+            (CANVAS, CARD, EDGE, rgb(0x9CAABC))
+        };
+        win::fill_color(dc, &client, canvas);
+        for panel in &paint.panels {
+            win::round_panel(dc, panel, paint.radius, card, edge);
+        }
+        // A swatch has no separate HWND or focus stop. It follows the live
+        // edit, including paste, UIA and undo. Invalid input has no colour.
+        for (edit, rect) in paint.swatches.into_iter().flatten() {
+            if let Some(color) = text(edit).ok().and_then(|value| parse_rgb(value.trim())) {
+                win::round_panel(dc, &rect, paint.radius / 2, color, swatch_edge);
+            }
+        }
+    }
+
+    fn draw_navigation(hwnd: Hwnd, dc: win::Hdc) {
+        let Ok(client) = win::get_client_rect(hwnd) else { return; };
+        let dpi = win::get_dpi_for_window(hwnd);
+        let px = |n| win::scale_for_dpi(n, dpi);
+        let mut page = client;
+        // The native tab still owns hit testing, row wrapping and keyboard
+        // navigation. Its display rectangle is occupied by a sibling STATIC.
+        // SAFETY: all message buffers and the selected font remain live for
+        // this synchronous paint. paint_client restores the DC afterwards.
+        unsafe {
+            SendMessageW(hwnd.as_raw(), 0x1328, 0, (&mut page as *mut Rect) as isize); // TCM_ADJUSTRECT
+            let extra = (page.right - page.left - px(736)).max(0) / 2;
+            ExcludeClipRect(dc, page.left + extra, page.top, page.right - extra, page.bottom);
+            win::fill_color(dc, &client, CANVAS);
+            let font = SendMessageW(hwnd.as_raw(), 0x0031, 0, 0); // WM_GETFONT
+            if font != 0 {
+                SelectObject(dc, font as win::Hfont);
+            }
+            SetBkMode(dc, 1); // TRANSPARENT
+            let selected = win::tab_selected_index(hwnd).ok().flatten();
+            let focused = GetFocus() == hwnd.as_raw();
+            for index in 0..super::PAGES.len() {
+                let mut area = Rect::default();
+                let mut title = [0u16; 256];
+                if SendMessageW(hwnd.as_raw(), TCM_GETITEMRECT, index, (&mut area as *mut Rect) as isize) == 0
+                    || !win::tab_title(hwnd, index, &mut title)
+                {
+                    continue;
+                }
+                let active = Some(index as i32) == selected;
+                if active {
+                    win::round_panel(dc, &area, px(5), CARD, if focused { TEXT } else { EDGE });
+                    let middle = (area.left + area.right) / 2;
+                    let marker = Rect::new(middle - px(12), area.bottom - px(5), middle + px(12), area.bottom - px(2));
+                    win::round_panel(dc, &marker, px(2), ACCENT, ACCENT);
+                }
+                SetTextColor(dc, if active { ACCENT } else { SECONDARY });
+                let length = title.iter().position(|&c| c == 0).unwrap_or(title.len());
+                // DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
+                DrawTextW(dc, title.as_ptr(), length as i32, &mut area, 0x0825);
+            }
+        }
+    }
+
+    extern "system" fn navigation_proc(
         window: win::HwndRaw, message: u32, wparam: usize, lparam: isize, id: usize, _data: usize,
     ) -> isize {
         match message {
-            0x0135 | 0x0138 => return win::window_static_colors(wparam), // WM_CTLCOLORBTN, WM_CTLCOLORSTATIC
-            0x0082 => {
+            WM_PAINT | WM_PRINTCLIENT | WM_ERASEBKGND if !win::high_contrast_enabled() => {
+                if message == WM_ERASEBKGND { return 1; }
+                return paint_client(Hwnd::from_raw(window), message, wparam, draw_navigation);
+            }
+            WM_NCDESTROY => {
+                // SAFETY: the tab is still live during WM_NCDESTROY.
+                unsafe { RemoveWindowSubclass(window, navigation_proc, id) };
+            }
+            _ => {}
+        }
+        // SAFETY: pass all native interactions through unchanged, including
+        // accessibility and keyboard navigation. Refresh the focus outline.
+        unsafe {
+            let result = DefSubclassProc(window, message, wparam, lparam);
+            if matches!(message, 0x0007 | 0x0008 | win::TCM_SETCURSEL) {
+                InvalidateRect(window, ptr::null(), 0);
+            }
+            result
+        }
+    }
+
+    pub(crate) fn style_navigation(tab: Hwnd) -> Result<(), String> {
+        // SAFETY: this native tab is owned by the calling UI thread.
+        if unsafe { SetWindowSubclass(tab.as_raw(), navigation_proc, 3, 0) } == 0 {
+            return Err(format!("SetWindowSubclass (settings navigation): {}", io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    extern "system" fn page_proc(
+        window: win::HwndRaw, message: u32, wparam: usize, lparam: isize, id: usize, _data: usize,
+    ) -> isize {
+        let hwnd = Hwnd::from_raw(window);
+        match message {
+            WM_ERASEBKGND => return 1,
+            WM_PAINT | WM_PRINTCLIENT => return paint_client(hwnd, message, wparam, draw_page),
+            0x0135 | 0x0138 => { // WM_CTLCOLORBTN, WM_CTLCOLORSTATIC
+                if win::high_contrast_enabled() {
+                    return win::window_static_colors(wparam);
+                }
+                let secondary = page_paint(hwnd).hint == Some(Hwnd::from_raw(lparam as win::HwndRaw));
+                return win::static_colors(wparam as win::Hdc, if secondary { SECONDARY } else { TEXT }, CARD);
+            }
+            WM_COMMAND if wparam >> 16 == EN_CHANGE => {
+                for (edit, rect) in page_paint(hwnd).swatches.into_iter().flatten() {
+                    if edit.as_raw() == lparam as win::HwndRaw {
+                        // SAFETY: the current page owns this rectangle and
+                        // USER32 copies it before returning.
+                        unsafe { InvalidateRect(window, &rect, 0) };
+                    }
+                }
+            }
+            WM_NCDESTROY => {
+                let _ = SURFACES.try_with(|surfaces| surfaces.borrow_mut().remove(&hwnd));
                 // SAFETY: this is the live subclassed window during WM_NCDESTROY.
                 unsafe { RemoveWindowSubclass(window, page_proc, id) };
             }
@@ -1262,6 +1705,31 @@ mod native {
 
     pub fn create_label(parent: Hwnd, label: &str) -> Result<Hwnd, String> {
         create(parent, 0, "STATIC", label, win::WS_VISIBLE | SS_CENTERIMAGE, 0)
+    }
+
+    pub fn create_hint(parent: Hwnd) -> Result<Hwnd, String> {
+        create(parent, 0, "STATIC", "", win::WS_VISIBLE, 0)
+    }
+
+    pub fn set_font_example(edit: Hwnd) {
+        // EM_SETCUEBANNER never changes the edit's value. This is the tray
+        // font used when no custom font is present in the profile.
+        let example: Vec<_> = "Lucida Console;8;400".encode_utf16().chain([0]).collect();
+        // SAFETY: the edit copies the UTF-16 cue during this call.
+        unsafe { SendMessageW(edit.as_raw(), 0x1501, 0, example.as_ptr() as isize) };
+    }
+
+    pub fn edit_margins(hwnd: Hwnd, margin: i32) {
+        let both = (margin << 16) | margin;
+        // SAFETY: EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, packed pixels.
+        unsafe { SendMessageW(hwnd.as_raw(), 0x00d3, 3, both as isize) };
+    }
+
+    pub fn check_margin(hwnd: Hwnd, margin: i32) {
+        let bounds = Rect::new(margin, 0, 0, 0);
+        // SAFETY: BCM_SETTEXTMARGIN copies the RECT synchronously. A theme
+        // that ignores margins still retains its native glyph and caption.
+        unsafe { SendMessageW(hwnd.as_raw(), 0x1604, 0, (&bounds as *const Rect) as isize) };
     }
 
     pub fn create_input(parent: Hwnd, id: u32, kind: Kind) -> Result<Hwnd, String> {
@@ -1393,6 +1861,104 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn groups_leave_the_native_field_sequence_and_color_slots_intact() {
+        let fields = PAGES.iter().flat_map(|page| page.iter().flat_map(|row| row.iter())).collect::<Vec<_>>();
+        assert_eq!(fields.len(), 36);
+        for (id, field) in [
+            (2300, Field::AlwaysOnTop), (2303, Field::Language), (2304, Field::Region(mask::WORKING_SET)),
+            (2313, Field::AutoThreshold), (2315, Field::AutoInterval), (2317, Field::Hotkey),
+            (2318, Field::Transparency), (2327, Field::Font), (2328, Field::WarningLevel),
+            (2334, Field::AllowFreeze), (2335, Field::LogResults),
+        ] {
+            assert!(fields[id - 2300].field == field, "field changed for ID {id}");
+        }
+        let colors = fields.iter().enumerate()
+            .filter_map(|(i, description)| description.swatch_index().map(|slot| (2300 + i, slot)))
+            .collect::<Vec<_>>();
+        assert_eq!(colors, [(2323, 0), (2324, 1), (2325, 2), (2326, 3)]);
+        for (index, groups) in GROUPS.iter().enumerate() {
+            assert_eq!(groups[0].0, 0);
+            assert!(groups.len() <= PagePaint::default().panels.len());
+            assert!(groups.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            assert!(groups.iter().all(|&(first, _)| first < PAGES[index].len()));
+        }
+    }
+
+    #[test]
+    fn grid_fits_compact_and_full_pages_across_dpis() {
+        for dpi in [96, 120, 144, 168, 192, 240, 288] {
+            let px = |value| win::scale_for_dpi(value, dpi);
+            for (width, height) in [(504, 218), (516, 256), (588, 300), (588, 335), (736, 520)] {
+                for index in 0..PAGES.len() {
+                    let g = Grid::for_page(index, px(width), px(height), dpi);
+                    let groups = GROUPS[index].len() as i32;
+                    let bottom = g.top + (groups - 1) * g.gap + groups * (2 * g.pad + g.heading)
+                        + PAGES[index].len() as i32 * g.row + g.hint;
+                    assert!(bottom <= px(height));
+                    assert!(g.row >= px(23));
+                    assert!(g.field >= g.split && g.split - g.left >= px(224));
+                    assert!(g.field + px(124) + px(10) + px(20) <= g.right);
+                    if index == 1 && width < 564 {
+                        assert!(g.right - g.split >= px(252), "priority-zero region needs a wider column");
+                    }
+                    if index == 2 && g.heading == 0 {
+                        assert!(g.right - g.field - px(158) >= px(67));
+                    }
+                    if height >= 300 {
+                        assert!(g.heading >= px(22));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_units_move_only_when_the_catalog_uses_a_trailing_unit() {
+        assert_eq!(split_unit("Очистка при заполнении: (%)", false), ("Очистка при заполнении", "%"));
+        assert_eq!(split_unit("Clean every: (min.)", true), ("Clean every", "min."));
+        assert_eq!(split_unit("每隔指定时间清理（分钟）", true), ("每隔指定时间清理", "分钟"));
+        assert_eq!(split_unit("تنظيف عندما تكون أكبر من: (٪)", false), ("تنظيف عندما تكون أكبر من", "٪"));
+        for caption in ["Her (dk.) temizle", "(%) :נקה כאשר מלא", "custom", "(%)", "missing ("] {
+            assert_eq!(split_unit(caption, true), (caption, ""));
+            assert_eq!(split_unit(caption, false), (caption, ""));
+        }
+        let threshold = PAGES[1][4][0];
+        assert_eq!(threshold.caption(&Labels::english()), "Clean when above");
+        assert_eq!(threshold.text(&Labels::english()), "Clean when above: (%)");
+    }
+
+    #[test]
+    fn shipped_clarifications_respect_custom_wording() {
+        let catalog = crate::g2_locale::LocaleCatalog::parse(
+            "[Русский]\n037=Оповещения\n053=Моя клавиша\n089=Мои параметры автоочистки\n"
+        );
+        let labels = catalog.select(Some("Русский"));
+        assert_eq!(group_title(3, ids::IDS_TITLE_9, &labels), "Оповещения");
+        assert_eq!(PAGES[1][6][0].caption(&labels), "Моя клавиша");
+        assert_eq!(PAGES[4][0][0].caption(&labels), "Мои параметры автоочистки");
+    }
+
+    #[test]
+    fn navigation_and_headings_use_the_selected_catalog() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin/memreduct.lng");
+        let catalog = crate::g2_locale::LocaleCatalog::load(&path).unwrap();
+        assert_eq!(catalog.language_count(), 30);
+        for language in catalog.language_names().chain([ENGLISH]) {
+            let labels = catalog.select(Some(language));
+            for (page, title) in page_titles(&labels).into_iter().enumerate() {
+                assert!(!title.is_empty() && title.encode_utf16().count() < 256);
+                for &(_, id) in GROUPS[page] {
+                    let heading = group_title(page, id, &labels);
+                    assert!(!heading.is_empty());
+                    if !matches!(language, ENGLISH | "Русский") {
+                        assert!(heading.starts_with(labels.text(id)));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn changing_regions_preserves_unknown_mask_bits_and_default_alias() {

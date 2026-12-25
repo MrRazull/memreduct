@@ -1760,6 +1760,23 @@ extern "system" fn window_proc(
             0
         }
         WM_NOTIFY => {
+            // Only style the real desktop push buttons. The native split
+            // button retains its entire renderer, including its arrow hit area.
+            if matches!(wparam as u32, ELEVATE_COMMAND | SETTINGS_APPLY_COMMAND
+                | SETTINGS_CLOSE_COMMAND | SETTINGS_AUTOSTART_COMMAND)
+                || wparam == TrayCommand::Settings.id() as usize
+            {
+                // SAFETY: This is the synchronous WM_NOTIFY payload. The
+                // callback verifies the sender against desktop button HWNDs
+                // even while a nested paint occurs during a host operation.
+                #[allow(unsafe_code)]
+                let drawn = unsafe {
+                    g2_win_gui::draw_action_button(lparam, |button| g2_dashboard::button_style(hwnd, button))
+                };
+                if let Some(result) = drawn {
+                    return result;
+                }
+            }
             if wparam == TrayCommand::Clean.id() as usize && show_cleanup_dropdown(hwnd, lparam) {
                 return 0;
             }
@@ -2351,15 +2368,27 @@ fn run_apply_command(hwnd: Hwnd, control: Lparam) {
         }
     }).flatten();
     if let Some(question) = prompt {
+        let previous = g2_win_gui::focused_window();
         let accepted = g2_win_gui::confirm(hwnd, DESKTOP_WINDOW_TITLE, &question);
-        with_host(|host| {
+        let tab = with_host(|host| {
             if let Some(desktop) = host.desktop.as_mut() {
                 desktop.modal_action_open = false;
             }
             if accepted && !host.exiting {
                 host.apply_settings();
             }
-        });
+            if !host.exiting && host.settings_window.as_ref().map(Window::hwnd) == Some(hwnd) {
+                host.settings_tab
+            } else {
+                None
+            }
+        }).flatten();
+        // MessageBox can return focus to the modeless parent. Changes to
+        // settings can also hide the previous child. Never hold the host
+        // borrow across SetFocus and its synchronous notifications.
+        if let Some(tab) = tab && !g2_win_gui::focus_child(hwnd, previous) {
+            g2_win_gui::focus_child(hwnd, tab);
+        }
     }
 }
 
@@ -2563,6 +2592,7 @@ impl Host {
             )),
         }
         let class_params = WindowClassParams {
+            icon: if desktop_preview { g2_win_gui::application_icon(instance) } else { None },
             background: g2_win_gui::system_window_brush(),
             ..WindowClassParams::default()
         };
@@ -2656,7 +2686,7 @@ impl Host {
         if let Some(desktop) = desktop.as_ref() {
             place_desktop_window(hwnd, hwnd, false, g2_dashboard::DEFAULT_SIZE)
                 .map_err(|error| format!("Cannot place the main window: {error}"))?;
-            dashboard = Some(g2_dashboard::Dashboard::new(hwnd)
+            dashboard = Some(g2_dashboard::Dashboard::new(hwnd, desktop.elevated)
                 .map_err(|error| format!("Cannot create the memory dashboard: {error}"))?);
             let button = |id, text| {
                 g2_win_gui::create_button(hwnd, id, text, 0, 0, 0, 0)
@@ -3254,7 +3284,8 @@ impl Host {
         for hwnd in [self.main_hwnd(), self.settings_window.as_ref().map(Window::hwnd)]
             .into_iter().flatten()
         {
-            g2_win_gui::set_dark_caption(hwnd, dark);
+            // The settings editor hosts conventional light Win32 controls.
+            g2_win_gui::set_dark_caption(hwnd, dark && self.main_hwnd() == Some(hwnd));
             g2_win_gui::set_rtl_layout(hwnd, rtl);
         }
         for hwnd in [self.clean_button, self.settings_button, self.elevate_button, self.settings_tab,
@@ -3550,6 +3581,9 @@ impl Host {
             if let Err(error) = dashboard.layout(width, height, dpi, settings, primary) {
                 self.log.line(&format!("layout: dashboard update failed: {error}"));
             }
+            // Dashboard moves are batched without synchronous WM_PAINT.
+            // Repaint even if an individual child could not be positioned.
+            g2_win_gui::repaint_controls(hwnd);
             return;
         }
         let (list, label) = main_layout(width, height, dpi);
@@ -3596,12 +3630,14 @@ impl Host {
         if let Some(editor) = self.settings_editor.as_ref() {
             let px = |value| g2_win_gui::scale_for_dpi(value, dpi);
             let compact = height < px(400);
-            let margin = px(if compact { 12 } else { 21 });
+            let margin = px(if compact { 12 } else { 16 }).max((width - px(744)) / 2);
             let content_w = (width - 2 * margin).max(0);
-            let tab_top = px(if compact { 7 } else { 15 });
-            let buttons_y = (height - px(if compact { 39 } else { 48 })).max(0);
-            let buttons_h = px(if compact { 29 } else { 34 });
-            let tab_h = (buttons_y - px(if compact { 28 } else { 57 }) - tab_top).max(0);
+            let tab_top = px(if compact { 8 } else { 12 });
+            let buttons_y = (height - px(if compact { 42 } else { 50 })).max(0);
+            let buttons_h = px(if compact { 36 } else { 40 });
+            let general = self.active_settings_page == 0;
+            let footer = if general { px(70) } else { px(48) };
+            let tab_h = (buttons_y - footer - tab_top).max(0);
             if let Some(tab) = self.settings_tab {
                 let _ = g2_win_gui::move_window(tab, margin, tab_top, content_w, tab_h);
                 let display = g2_win_gui::tab_display_area(tab, content_w, tab_h, dpi);
@@ -3615,26 +3651,25 @@ impl Host {
                     self.set_settings_status(&error);
                 }
             }
-            let button_w = px(111).min(content_w / 3);
+            let button_w = px(124).min(content_w / 3);
             let close_x = width - margin - button_w;
             let apply_x = close_x - px(8) - button_w;
             let auto_w = (apply_x - margin - px(16)).clamp(0, px(234));
-            let (status_x, status_y, status_w, status_h) = if compact {
-                (apply_x, buttons_y - px(25), width - margin - apply_x, px(23))
-            } else {
-                (margin, buttons_y - px(53), content_w, px(30))
-            };
+            // Keep the entire width for two lines of status. Only General
+            // needs an additional line for the immediate-autostart hint.
+            let status_y = buttons_y - footer + px(4);
             for (control, x, y, w, h) in [
                 (self.settings_autostart_button, margin, buttons_y, auto_w, buttons_h),
-                (self.settings_autostart_hint, margin, buttons_y - px(24), auto_w, px(19)),
+                (self.settings_autostart_hint, margin + px(2), buttons_y - px(24), auto_w, px(22)),
                 (self.settings_apply_button, apply_x, buttons_y, button_w, buttons_h),
                 (self.settings_close_button, close_x, buttons_y, button_w, buttons_h),
-                (self.settings_status, status_x, status_y, status_w, status_h),
+                (self.settings_status, margin + px(2), status_y, (content_w - px(4)).max(0), px(40)),
             ] {
                 if let Some(control) = control {
-                    let _ = g2_win_gui::move_window(control, x, y, w, h);
+                    let _ = g2_win_gui::place_child(control, x, y, w, h);
                 }
             }
+            g2_win_gui::repaint_controls(hwnd);
             return;
         }
         let (tab, page, button) = settings_layout(width, height, dpi);
@@ -3873,6 +3908,7 @@ impl Host {
             .map_err(|error| error.to_string())?;
         g2_win_gui::init_settings_tabs(tab, &g2_settings_ui::page_titles(&desktop.labels))
             .map_err(|error| error.to_string())?;
+        g2_settings_ui::style_navigation(tab)?;
         let mut editor = g2_settings_ui::SettingsControls::create(hwnd, &desktop.labels)?;
         editor.set_languages(desktop.catalog.language_names())?;
         editor.load(&desktop.settings);
@@ -3898,6 +3934,7 @@ impl Host {
         self.settings_autostart_button = Some(autostart);
         self.settings_autostart_hint = Some(autostart_hint);
         self.settings_status = Some(status);
+        g2_dashboard::attach_settings(hwnd, apply, close, autostart);
         self.settings_dpi = g2_win_gui::get_dpi_for_window(hwnd);
         self.refresh_desktop_appearance();
         self.rebuild_ui_font(true);
@@ -4120,9 +4157,13 @@ impl Host {
         if let (Some(editor), Some(tab)) = (self.settings_editor.as_mut(), self.settings_tab) {
             g2_win_gui::set_tab_selected_index(tab, index as i32);
             editor.set_page(index);
+            let footer_changed = (self.active_settings_page == 0) != (index == 0);
             self.active_settings_page = index;
             for control in [self.settings_autostart_button, self.settings_autostart_hint].into_iter().flatten() {
                 g2_win_gui::set_control_visible(control, index == 0);
+            }
+            if footer_changed {
+                self.layout_settings("page");
             }
             return true;
         }
@@ -5065,7 +5106,10 @@ impl Host {
     /// recreated table (with `last_rows == None`) always receives a full refill.
     fn update_window_status(&mut self) {
         if let (Some(dashboard), Some(desktop)) = (self.dashboard.as_mut(), self.desktop.as_ref()) {
-            dashboard.show_readings(self.last_snapshot.as_ref(), &desktop.labels);
+            dashboard.show_readings(self.last_snapshot.as_ref(), &desktop.labels, [
+                u32::from(desktop.settings.tray_level_warning),
+                u32::from(desktop.settings.tray_level_danger),
+            ]);
             return;
         }
         self.update_commit_label();

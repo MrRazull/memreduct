@@ -54,18 +54,29 @@ public static class HostedShell {
 }
 '@
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
-if ($env:RUNNER_ARCH -ceq 'ARM64' -and $env:GITHUB_REPOSITORY -ceq 'MrRazull/memreduct' -and
+$probe = Join-Path $env:RUNNER_TEMP 'native-tray-probe.exe'
+& $probe
+$unavailable = $LASTEXITCODE -eq 1
+if ($LASTEXITCODE -notin 0,1) { throw 'SDK tray probe failed' }
+if ($unavailable -and $env:RUNNER_ARCH -ceq 'ARM64' -and $env:GITHUB_REPOSITORY -ceq 'MrRazull/memreduct' -and
     $env:GITHUB_EVENT_NAME -ceq 'push' -and $env:GITHUB_REF -ceq 'refs/heads/codex/rust-windows-preview') {
     $hosts = @(Get-Process -Name WWAHost -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session)
     Write-Host "ARM desktop setup check: hosts=$($hosts.Count) proxy=$([HostedShell]::FindWindowW('Shell_OOBEProxy',$null))"
     foreach ($candidate in $hosts) {
-        if ($candidate.Path -ine (Join-Path ([Environment]::SystemDirectory) 'WWAHost.exe')) { continue }
+        $systemImage = $candidate.Path -ieq (Join-Path ([Environment]::SystemDirectory) 'WWAHost.exe')
+        $account = $candidate.MainWindowTitle -eq 'Microsoft account'
+        Write-Host "ARM first-run host: Windows image=$systemImage account caption=$account"
+        if (!$systemImage -or $hosts.Count -ne 1) { continue }
         $window = [HostedShell]::SetupWindow($candidate.Id)
-        if ($window -eq [IntPtr]::Zero) { continue }
-        Write-Host 'Closing the full-screen setup prompt on the ephemeral Windows 11 ARM desktop'
-        $null = [HostedShell]::PostMessageW($window,0x10,[UIntPtr]::Zero,[IntPtr]::Zero)
-        if (!$candidate.WaitForExit(3000) -and [HostedShell]::SetupWindow($candidate.Id) -eq $window) {
-            Write-Host 'The same setup prompt is still blocking the test desktop'
+        # EnumWindows can omit UWP windows. On a freshly provisioned GitHub
+        # VM this is the only web app host, before any application tests.
+        if ($window -ne [IntPtr]::Zero) {
+            $null = [HostedShell]::PostMessageW($window,0x10,[UIntPtr]::Zero,[IntPtr]::Zero)
+        } else {
+            $null = $candidate.CloseMainWindow()
+        }
+        if (!$candidate.WaitForExit(3000)) {
+            Write-Host 'Closing the sole first-run web app host on the ephemeral ARM test desktop'
             $candidate.Kill()
             if (!$candidate.WaitForExit(5000)) { throw 'Setup window did not close' }
         }
@@ -92,3 +103,11 @@ if (!(Get-ShellReady)) {
     }
 }
 if (!(Get-ShellReady)) { Write-Warning 'No responsive taskbar. The GUI checks remain mandatory.' }
+if ($unavailable) {
+    foreach ($attempt in 1..3) {
+        Start-Sleep -Seconds 3
+        & $probe
+        if ($LASTEXITCODE -ne 1) { break }
+    }
+    if ($LASTEXITCODE) { throw 'Hosted shell refused native SDK tray icons' }
+}

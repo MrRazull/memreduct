@@ -18,6 +18,7 @@ int wmain(void) {
     printf("C tray probe: size=%zu iconOffset=%zu target=%d notifyChild=%d state=%d query=%08lX\n",
         sizeof(NOTIFYICONDATAW), offsetof(NOTIFYICONDATAW,hIcon), tray!=NULL,
         tray && FindWindowExW(tray,NULL,L"TrayNotifyWnd",NULL)!=NULL, (int)state, (ULONG)query);
+    UINT accepted = 0;
     for (UINT i=0; i<4; ++i) {
         NOTIFYICONDATAW icon = {0};
         icon.cbSize = i==2 ? NOTIFYICONDATAW_V2_SIZE : sizeof(icon);
@@ -31,6 +32,7 @@ int wmain(void) {
         SetLastError(0);
         BOOL added = Shell_NotifyIconW(NIM_ADD, &icon);
         DWORD last = GetLastError();
+        if (added) ++accepted;
         NOTIFYICONIDENTIFIER id = {0};
         id.cbSize = sizeof(id); id.hWnd = owner; id.uID = icon.uID;
         RECT rect = {0};
@@ -41,5 +43,5 @@ int wmain(void) {
         if (added && !deleted) { DestroyWindow(owner); return 3; }
     }
     DestroyWindow(owner);
-    return 0;
+    return accepted ? 0 : 1;
 }
