@@ -214,7 +214,9 @@ if (-not $CrossBuild) {
         & (Join-Path $PSScriptRoot 'test-rust-desktop-locales.ps1') -Exe $gui -ReportPath $localeReport
         Assert-LastExit 'Native desktop locale matrix'
         $uiaReport = Join-Path $pkgRoot ('desktop-uia-' + [guid]::NewGuid().ToString('N') + '.json')
-        & (Join-Path $PSScriptRoot 'test-rust-uia.ps1') -Exe $gui -SwitchLanguage -ReportPath $uiaReport
+        # A visible EDIT can receive physical input between the automation's
+        # SetValue and readback. Keep the fixture on its own input-free desktop.
+        & (Join-Path $PSScriptRoot 'test-rust-uia-isolated.ps1') -Exe $gui -ReportPath $uiaReport
         Assert-LastExit 'Native visible controls and accessible names'
     }
     else {

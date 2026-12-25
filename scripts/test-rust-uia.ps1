@@ -14,6 +14,7 @@ param(
     [switch]$SwitchLanguage,
     [switch]$Keyboard,
     [string]$SnapshotDirectory,
+    [ValidatePattern('^MemReductUIA-[a-f0-9]{32}$')][string]$ExpectedDesktop,
     [string]$ReportPath
 )
 Set-StrictMode -Version Latest
@@ -41,6 +42,14 @@ public static class PreviewInput {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint threadId);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern bool GetUserObjectInformationW(IntPtr handle, int index, StringBuilder value, uint bytes, out uint size);
+    public static bool OnDesktop(IntPtr hwnd, int pid, string expected) {
+        var buffer = new StringBuilder(128);
+        return GetUserObjectInformationW(GetThreadDesktop(Thread(hwnd,pid)),2,buffer,256,out _) &&
+            String.Equals(buffer.ToString(),expected,StringComparison.OrdinalIgnoreCase);
+    }
     [DllImport("user32.dll", EntryPoint="GetWindowLongW")]
     static extern int GetWindowLong(IntPtr hwnd, int index);
     [DllImport("user32.dll")] static extern uint MapVirtualKeyW(uint code, uint kind);
@@ -174,14 +183,15 @@ function Test-Names([string]$Phase, [string]$Language, [string]$Threshold = '90'
                  else { [PreviewInput]::Text($handle, $process.Id) }
         $pattern = $null
         $hasValue = $target.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)
+        $matchesFixture = $value -ceq $values[$i]
         $report.fields.Add([ordered]@{
-            phase=$Phase; id=$id; name=$name; value=$value; visible=$true
+            phase=$Phase; id=$id; name=$name; value=$(if ($matchesFixture) { $value } else { '<unexpected>' }); visible=$true
             uiaType=$current.ControlType.ProgrammaticName; uiaFocusable=$current.IsKeyboardFocusable
             valuePattern=$hasValue; offscreen=$current.IsOffscreen
         })
         Assert-Equal $current.ProcessId $process.Id "$Phase $id PID"
         Assert-Equal $name $labels[$i] "$Phase $id UIA Name"
-        Assert-Equal $value $values[$i] "$Phase $id native value"
+        if (!$matchesFixture) { throw "$Phase $id native value differs from fixture (length $($value.Length))" }
         $role = @('ComboBox','Edit','Edit','Custom')[$i]
         Assert-Equal $current.ControlType.ProgrammaticName "ControlType.$role" "$Phase $id role"
         Assert-Equal $current.IsKeyboardFocusable $true "$Phase $id focusable"
@@ -415,6 +425,10 @@ try {
         $window = [MemReductDesktopTest]::FindWindow($process.Id, [IntPtr]::Zero)
         if ([MemReductDesktopTest]::IsWindowVisible($window)) { $window }
     }
+    if ($ExpectedDesktop) {
+        $report.isolatedDesktop = [PreviewInput]::OnDesktop($main, $process.Id, $ExpectedDesktop)
+        if (!$report.isolatedDesktop) { throw 'Preview is not on the isolated test desktop' }
+    }
     Open-Settings
     Test-Names 'initial' 'English'
     Save-PreviewWindows 'en'
@@ -428,7 +442,12 @@ try {
         [PreviewInput]::SetEdit($edit, $process.Id, '85')
         Test-Names 'edited' 'Русский' '85'
         $field = [Windows.Automation.AutomationElement]::FromHandle($edit)
-        $field.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('84')
+        $pattern = $field.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+        $pattern.SetValue('84')
+        $native = [PreviewInput]::Text($edit, $process.Id)
+        $automation = $pattern.Current.Value
+        $report.immediateEdit = [ordered]@{ native=($native -ceq '84'); automation=($automation -ceq '84') }
+        if ($native -cne '84' -or $automation -cne '84') { throw 'Unexpected value immediately after UIA SetValue' }
         Test-Names 'edited-via-uia' 'Русский' '84'
         Close-Settings
         Open-Settings
