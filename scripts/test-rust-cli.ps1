@@ -277,6 +277,9 @@ else {
 }
 Add-MrCheck '--status --json: fields, integer types, ranges, used+available=total, elevated match' `
     ($jsonParsed -and $schemaProblems.Count -eq 0) ($schemaProblems -join '; ')
+if ($Clean -and -not ($jsonBaseOk -and $jsonParsed -and $schemaProblems.Count -eq 0)) {
+    throw 'Refusing clean-refusal cases without a successful non-elevated status probe.'
+}
 
 # ---- invalid command lines ------------------------------------------------
 foreach ($caseName in @('unknown option', '--status --json --quiet')) {
@@ -538,16 +541,25 @@ else {
         Add-MrCheck 'dry-run preserves both INI files' ($iniBefore -ceq $iniAfter)
     }
     finally {
-        Remove-Item -LiteralPath $planExe, $pilotIni, $previewIni -Force -ErrorAction SilentlyContinue
-        [IO.Directory]::Delete($planDirectory)
+        # Windows can hold the recently executed image briefly after exit.
+        # Retry only our three files. Unexpected files must still fail cleanup.
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            try {
+                foreach ($path in $planExe, $pilotIni, $previewIni) { [IO.File]::Delete($path) }
+                [IO.Directory]::Delete($planDirectory)
+                break
+            }
+            catch [IO.IOException], [UnauthorizedAccessException] {
+                if ($wait.ElapsedMilliseconds -ge 3000) { throw }
+                Start-Sleep -Milliseconds 50
+            }
+        } while ($true)
     }
 }
 
 # ---- non-elevated clean refusal (opt-in, guarded) --------------------------
 if ($Clean) {
-    if (-not ($jsonBaseOk -and $jsonParsed -and $schemaProblems.Count -eq 0)) {
-        throw 'Refusing clean-refusal cases without a successful non-elevated status probe.'
-    }
     foreach ($case in @(@('--clean'), @('-clean'), @('--clean:full'))) {
         if (Test-MrElevated) {
             throw 'Refusing clean smoke: the process became elevated. No clean command was started.'

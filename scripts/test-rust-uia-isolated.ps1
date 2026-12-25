@@ -68,8 +68,19 @@ public static class MrUiaTestDesktop {
                 ref start,out var p)) throw new Win32Exception();
             CloseHandle(p.thread);
             try {
-                if(WaitForSingleObject(p.process,120000)!=0 || !GetExitCodeProcess(p.process,out uint code))
-                    throw new Exception("UIA test did not exit within 120 seconds");
+                uint wait=WaitForSingleObject(p.process,120000);
+                if(wait==258) {
+                    // This is the child we just created. Keep its process
+                    // handle open until the timeout cleanup has finished.
+                    using(var worker=System.Diagnostics.Process.GetProcessById((int)p.pid)) {
+                        if(WaitForSingleObject(p.process,0)==258) worker.Kill(true);
+                        if(WaitForSingleObject(p.process,10000)!=0)
+                            throw new Exception("Timed-out UIA worker did not exit");
+                    }
+                    throw new TimeoutException("UIA test did not exit within 120 seconds");
+                }
+                if(wait!=0 || !GetExitCodeProcess(p.process,out uint code))
+                    throw new Win32Exception();
                 return (int)code;
             } finally { CloseHandle(p.process); }
         } finally { CloseDesktop(desk); }
