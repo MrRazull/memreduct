@@ -53,6 +53,8 @@ rustc --edition 2024 -D warnings -O (Join-Path $checkout 'tests/cli_pairs.rs') -
 if ($LASTEXITCODE) {throw 'Native CLI timer build failed'}
 $sources=[ordered]@{}
 foreach($file in 'src/main.c','src/main.h','src/core.c','src/core.h','src/resource.rc',
+    'src/resource.h','src/app.h','src/res/100.ico','src/res/manifest.xml',
+    'scripts/build-hosted-reference.ps1','scripts/test-core.ps1','scripts/verify-pins.ps1','tests/cli-contract.ps1',
     'DEPS.lock','scripts/build-msvc.ps1','patches/routine-winsdk-28000.patch',
     'tests/win_abi.c','tests/core_tests.c','tests/cli_pairs.rs','scripts/test-native-cli-pairs.ps1') {
     $sources[$file]=(Get-FileHash -LiteralPath (Join-Path $checkout $file)).Hash.ToLowerInvariant()

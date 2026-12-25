@@ -2,7 +2,9 @@
 if (-not ('MemReductDesktopTest' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -206,24 +208,64 @@ public static class MemReductDesktopTest {
         }
     }
 
-    public static bool HasTrayIcon(IntPtr window, int processId) {
+    private static NotifyIconIdentifier PreviewTrayId(IntPtr window, int processId) {
         RequirePreviewMainWindow(window, processId);
-        var data = new NotifyIconIdentifier {
+        return new NotifyIconIdentifier {
             Size = (uint)Marshal.SizeOf<NotifyIconIdentifier>(), Window = window, Id = PreviewTrayIconId
         };
-        Rect rect;
-        return Shell_NotifyIconGetRect(ref data, out rect) == 0;
     }
 
-    public static void RemoveTrayIcon(IntPtr window, int processId) {
-        RequirePreviewMainWindow(window, processId);
+    public static bool HasTrayIcon(IntPtr window, int processId) {
+        var id = PreviewTrayId(window, processId);
+        return Shell_NotifyIconGetRect(ref id, out _) == 0;
+    }
+
+    public sealed class TrayRectQuery {
+        public double StartMs, DurationMs;
+        public string HResult;
+    }
+
+    public sealed class TrayRemoval {
+        public bool DeleteAccepted, Absent;
+        public double DeleteMs, WaitMs, MaxQueryMs;
+        public string LastHResult;
+        public readonly List<TrayRectQuery> Queries = new List<TrayRectQuery>();
+    }
+
+    // Keep the first GetRect next to the single DELETE. Subsequent queries
+    // use the ordinary polling interval. Their origin is the return of DELETE.
+    public static TrayRemoval RemoveTrayIcon(IntPtr window, int processId, int pollMs, int timeoutMs) {
+        if (pollMs <= 0 || timeoutMs <= 0) throw new ArgumentOutOfRangeException();
+        var id = PreviewTrayId(window, processId);
         var data = new NotifyIconData {
             Size = (uint)Marshal.SizeOf<NotifyIconData>(), Window = window, Id = PreviewTrayIconId
         };
+        var trace = new TrayRemoval();
         const uint NIM_DELETE = 2;
-        if (!Shell_NotifyIcon(NIM_DELETE, ref data)) {
-            throw new InvalidOperationException("Shell did not remove the test process tray icon.");
-        }
+        var timer = Stopwatch.StartNew();
+        trace.DeleteAccepted = Shell_NotifyIcon(NIM_DELETE, ref data);
+        trace.DeleteMs = timer.Elapsed.TotalMilliseconds;
+        if (!trace.DeleteAccepted) return trace;
+        timer.Restart();
+        do {
+            RequirePreviewMainWindow(window, processId);
+            double start = timer.Elapsed.TotalMilliseconds;
+            int hr = Shell_NotifyIconGetRect(ref id, out _);
+            double end = timer.Elapsed.TotalMilliseconds;
+            trace.LastHResult = $"0x{hr:X8}";
+            trace.MaxQueryMs = Math.Max(trace.MaxQueryMs, end - start);
+            trace.Queries.Add(new TrayRectQuery {
+                StartMs = start, DurationMs = end - start, HResult = trace.LastHResult
+            });
+            if (end >= timeoutMs) break;
+            if (hr != 0) {
+                trace.Absent = true;
+                break;
+            }
+            Thread.Sleep(pollMs);
+        } while (timer.ElapsedMilliseconds < timeoutMs);
+        trace.WaitMs = timer.Elapsed.TotalMilliseconds;
+        return trace;
     }
 
     public static uint GetTaskbarCreatedMessage() {

@@ -76,7 +76,9 @@ public static class MrHostedMsi {
         int state = MsiQueryProductState(product);
         if (result == 259 && state == -1) return false;
         if (result != 0 || state != 5 || context != 2 || user.ToString() != sid || found.ToString() != product)
-            throw new InvalidOperationException("Unexpected product state, registration or user: " + result + "/" + state + "/" + context);
+            throw new InvalidOperationException("MSI registration result=" + result + ", state=" + state +
+                ", context=" + context + ", userMatch=" + (user.ToString() == sid) +
+                ", productMatch=" + (found.ToString() == product));
         return true;
     }
 }
@@ -106,6 +108,26 @@ $report = [ordered]@{
     schema='memreduct-hosted-msi/1'; stage='verify'; passed=$false; architecture=$Architecture.ToLowerInvariant()
     packageSha256=$PackageSha256; sourceSha256=$SourceSha256; msiSha256=$MsiSha256
     standardUser=$true; installed=$false; removed=$false; statuses=@()
+    cleanupErrors=@(); registrationAbsent=$false; directoryAbsent=$false
+}
+
+function Get-MrMsiFailure([string]$Log) {
+    # Keep paths, account names and property values out of the report.
+    # Only export numeric MSI error IDs and standard action identifiers.
+    if (!(Test-Path -LiteralPath $Log -PathType Leaf)) { return 'no MSI log' }
+    try {
+        $codes = @()
+        $failed = @()
+        $last = ''
+        foreach ($line in (Get-Content -LiteralPath $Log)) {
+            if ($line -match '\bError\s+([0-9]{4})\b') { $codes += $Matches[1] }
+            if ($line -match '^Action start [^ ]+:\s+([A-Za-z0-9_]{1,72})\.') { $last = $Matches[1] }
+            if ($line -match '^Action ended [^ ]+:\s+([A-Za-z0-9_]{1,72})\.\s+Return value 3\.') {
+                $failed += $Matches[1]
+            }
+        }
+        return "MSI errors=$($codes -join ','), failed=$($failed -join ','), last=$last"
+    } catch { return 'unreadable MSI log' }
 }
 
 function Invoke-MrHostedMsi([string]$Action, [string]$Target) {
@@ -114,19 +136,17 @@ function Invoke-MrHostedMsi([string]$Action, [string]$Target) {
     $start.UseShellExecute = $false
     $start.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
     $start.WorkingDirectory = $root
-    foreach ($arg in "/$Action",$Target,'/qn','/norestart','/Lwe',$log) { $start.ArgumentList.Add($arg) }
+    foreach ($arg in "/$Action",$Target,'/qn','/norestart','/Liwea!',$log) { $start.ArgumentList.Add($arg) }
     $process = [Diagnostics.Process]::Start($start)
     try {
-        if (!$process.WaitForExit(90000)) { $process.Kill(); throw "msiexec /$Action timed out" }
+        if (!$process.WaitForExit(90000)) {
+            $process.Kill()
+            $null = $process.WaitForExit(5000)
+            throw "msiexec /$Action timed out, $(Get-MrMsiFailure $log)"
+        }
         $report["exit_$Action"] = $process.ExitCode
         if ($process.ExitCode) {
-            # No raw MSI logs in the uploaded artifact.
-            $errors = @()
-            if (Test-Path -LiteralPath $log) {
-                $errors = @(Select-String -LiteralPath $log -Pattern '(?i)\berror (\d{4})\b' |
-                    ForEach-Object { $_.Matches[0].Groups[1].Value } | Select-Object -Unique)
-            }
-            throw "msiexec /$Action exited $($process.ExitCode), errors $($errors -join ',')"
+            throw "msiexec /$Action exited $($process.ExitCode), $(Get-MrMsiFailure $log)"
         }
     } finally { $process.Dispose() }
 }
@@ -180,28 +200,60 @@ try {
     $product = $receipt.productCode
     $report.productCode = $product
     $report.gitHead = $receipt.gitHead
+    $report.stage = 'preflight'
     $installDir = Join-Path $local $receipt.directory
     if ((Test-Path -LiteralPath $installDir) -or [MrHostedMsi]::Installed($product,$env:MR_TEST_SID)) {
         throw 'Expected a clean profile with no previous product'
     }
+    $failure = $null
     try {
         $report.stage = 'install'
         Invoke-MrHostedMsi 'i' $MsiPath
+        $report.stage = 'registration'
         if (![MrHostedMsi]::Installed($product,$env:MR_TEST_SID)) { throw 'No per-user product registration' }
+        $report.stage = 'files'
         Assert-MrInstalledFiles
         $report.installed = $true
-        $report.stage = 'status'
-        foreach ($binary in 'memreduct-rs.exe','memreduct-rs-gui.exe') { Test-MrInstalledStatus $binary }
+        foreach ($binary in 'memreduct-rs.exe','memreduct-rs-gui.exe') {
+            $report.stage = "status-$binary"
+            Test-MrInstalledStatus $binary
+        }
+        $report.stage = 'files-after-status'
         Assert-MrInstalledFiles
         $report.stage = 'uninstall'
+    } catch {
+        $failure = $_.Exception.Message
     } finally {
-        if ([MrHostedMsi]::Installed($product,$env:MR_TEST_SID)) { Invoke-MrHostedMsi 'x' $product }
-        if ([MrHostedMsi]::Installed($product,$env:MR_TEST_SID) -or (Test-Path -LiteralPath $installDir)) {
-            throw 'Unexpected product registration or preview directory after uninstall'
+        # A successful /i and the clean preflight establish ownership of this
+        # exact pinned ProductCode on the one-use VM. A failed post-install
+        # query must not bypass /x. A failed /i needs positive evidence first.
+        $remove = $report.Contains('exit_i') -and $report.exit_i -in 0,1641,3010
+        if (!$remove) {
+            try { $remove = [MrHostedMsi]::Installed($product,$env:MR_TEST_SID) }
+            catch { $report.cleanupErrors += "before /x $($_.Exception.Message)" }
         }
-        $report.removed = $report.installed -and $report.Contains('exit_x') -and $report.exit_x -eq 0
+        if ($remove) {
+            try { Invoke-MrHostedMsi 'x' $product }
+            catch { $report.cleanupErrors += $_.Exception.Message }
+        }
+        try {
+            $report.registrationAbsent = ![MrHostedMsi]::Installed($product,$env:MR_TEST_SID)
+            if (!$report.registrationAbsent) { $report.cleanupErrors += 'MSI registration remains' }
+        } catch { $report.cleanupErrors += "after /x $($_.Exception.Message)" }
+        try {
+            $report.directoryAbsent = !(Test-Path -LiteralPath $installDir)
+            if (!$report.directoryAbsent) { $report.cleanupErrors += 'Preview directory remains' }
+        } catch { $report.cleanupErrors += 'Cannot check preview directory' }
+        $report.removed = $report.Contains('exit_x') -and $report.exit_x -eq 0 -and
+            $report.registrationAbsent -and $report.directoryAbsent
     }
-    if (!$report.removed -or $report.statuses.Count -ne 2) { throw 'Incomplete MSI exercise' }
+    if ($failure -or $report.cleanupErrors.Count) {
+        $details = @($failure) + $report.cleanupErrors
+        throw "MSI stage=$($report.stage), removed=$($report.removed), $($details -join ' | ')"
+    }
+    if (!$report.installed -or !$report.removed -or $report.statuses.Count -ne 2) {
+        throw 'Incomplete MSI exercise'
+    }
     $report.stage = 'finished'
     $report.passed = $true
 } catch {

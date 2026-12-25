@@ -2430,6 +2430,31 @@ fn window_size(bytes: u64) -> String {
     g2_dashboard::memory_amount(bytes, false)
 }
 
+// Only a successful cleanup with a measured delta can use IDS_STATUS_CLEANED.
+// The .lng template is data. The locale formatter validates its single %s.
+fn desktop_cleanup_result(
+    labels: &Labels, report: Option<&CleanReport>, not_started: Option<StartFailure>,
+) -> (bool, String) {
+    let Some(report) = report else {
+        return (true, match not_started {
+            Some(StartFailure::LockBusy) => "Cleanup is busy in another process.".to_owned(),
+            Some(StartFailure::NotElevated) => labels.text(ids::IDS_STATUS_NOPRIVILEGES).to_owned(),
+            _ => "Cleanup could not start. Check the Windows token and cleanup lock.".to_owned(),
+        });
+    };
+    if !report.is_success() {
+        return (true, format!(
+            "Cleanup incomplete ({} succeeded, {} failed, {} skipped, NTSTATUS 0x{:08X}).",
+            report.succeeded_count, report.failed_count, report.skipped_count, report.first_error,
+        ));
+    }
+    let Some(bytes) = report.bytes_released else {
+        return (false, "Cleanup completed. Memory change is unavailable.".to_owned());
+    };
+    let value = g2_dashboard::memory_amount(bytes, labels.language() == "Русский");
+    (false, g2_locale::format_status(labels, &value))
+}
+
 /// Builds the nine Region/Value cells of the read-only table: for each group
 /// (physical, pagefile, system cache) a percent row, a free row and a total
 /// row, in the same order as C. Every cell is filled; unavailable/API-error
@@ -3250,6 +3275,12 @@ impl Host {
         if let Some(desktop) = self.desktop.as_mut() {
             desktop.cleanup_status = text;
             self.update_dashboard_status();
+        }
+    }
+
+    fn show_cleaning_status(&mut self) {
+        if let Some(desktop) = self.desktop.as_ref() {
+            self.set_cleanup_status(PreviewText::Cleaning.get(&desktop.labels).to_owned());
         }
     }
 
@@ -4447,7 +4478,7 @@ impl Host {
                     "clean: accepted one manual job id={} generation={} started_ms={} (tray command path)",
                     job.id, job.generation, job.started_ms
                 ));
-                self.set_cleanup_status("Cleaning memory…".to_owned());
+                self.show_cleaning_status();
                 if self.desktop.is_some() {
                     let _ = self.arm_timer(now);
                 }
@@ -4456,7 +4487,7 @@ impl Host {
                 active_id,
                 active_source,
             } => {
-                self.set_cleanup_status("A cleanup is running.".to_owned());
+                self.show_cleaning_status();
                 self.log.line(&format!(
                     "clean: busy — job id={active_id} ({active_source:?}) is still active; \
                      no second worker and no queue"
@@ -4507,7 +4538,7 @@ impl Host {
         self.auto_evaluations = number;
         match evaluation {
             AutoEvaluation::Started { job } => {
-                self.set_cleanup_status("Cleaning memory automatically…".to_owned());
+                self.show_cleaning_status();
                 self.auto_starts += 1;
                 self.jobs_started += 1;
                 self.log.line(&format!(
@@ -4822,24 +4853,9 @@ impl Host {
 
     fn finish_desktop_cleanup(&mut self, hwnd: Hwnd, completion: &crate::g2_coordinator::AcceptedCompletion) {
         let Some(desktop) = self.desktop.as_ref() else { return; };
-        let mut warning = true;
-        let mut text = if let Some(report) = &completion.report {
-            warning = !report.is_success();
-            if warning {
-                format!("Cleanup incomplete ({} succeeded, {} failed, {} skipped, NTSTATUS 0x{:08X}).",
-                    report.succeeded_count, report.failed_count, report.skipped_count, report.first_error)
-            } else if let Some(bytes) = report.bytes_released {
-                format!("Cleanup completed. Estimated memory released: {}.", window_size(bytes))
-            } else {
-                "Cleanup completed. Memory change is unavailable.".to_owned()
-            }
-        } else {
-            match completion.not_started {
-                Some(StartFailure::LockBusy) => "Cleanup is busy in another process.".to_owned(),
-                Some(StartFailure::NotElevated) => "Cleanup requires an elevated token.".to_owned(),
-                _ => "Cleanup could not start. Check the Windows token and cleanup lock.".to_owned(),
-            }
-        };
+        let (warning, mut text) = desktop_cleanup_result(
+            &desktop.labels, completion.report.as_ref(), completion.not_started,
+        );
         if completion.auto_history.is_some() {
             let recorded = profile_parent(&desktop.profile).and_then(|_| {
                 g2_store::write_auto_completion(&desktop.profile, completion, || {
@@ -6093,6 +6109,41 @@ mod tests {
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn desktop_cleanup_result_uses_real_templates_units_and_safe_fallback() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin/memreduct.lng");
+        let catalog = LocaleCatalog::load(&path).unwrap();
+        let mut report = report_with(true, 1, 0, 0, 1);
+        report.set_memory_bounds(Some(12 << 20), Some(0));
+        for (language, expected) in [
+            ("Русский", "Очистка памяти выполнена с результатом 12,0 МиБ."),
+            ("Türkçe", "Bellek, 12.0 MiB sonucu ile serbest bırakıldı."),
+            ("العربية", "Memory was released with 12.0 MiB result."),
+        ] {
+            let labels = catalog.select(Some(language));
+            assert_eq!(desktop_cleanup_result(&labels, Some(&report), None), (false, expected.to_owned()));
+            let (warning, denied) = desktop_cleanup_result(&labels, None, Some(StartFailure::NotElevated));
+            assert!(warning);
+            assert_eq!(denied, labels.text(ids::IDS_STATUS_NOPRIVILEGES));
+        }
+    }
+
+    #[test]
+    fn desktop_cleanup_result_distinguishes_zero_unknown_and_failure() {
+        let labels = Labels::english();
+        let mut report = report_with(true, 1, 0, 0, 1);
+        let (warning, missing) = desktop_cleanup_result(&labels, Some(&report), None);
+        assert!(!warning && missing.contains("unavailable") && !missing.contains("released"));
+        report.set_memory_bounds(Some(0), Some(0));
+        assert_eq!(desktop_cleanup_result(&labels, Some(&report), None),
+            (false, "Memory was released with 0.0 MiB result.".to_owned()));
+        report.record_privilege_restore(0xC000_0022);
+        let (warning, failure) = desktop_cleanup_result(&labels, Some(&report), None);
+        assert!(warning && failure.contains("0xC0000022") && !failure.contains("released"));
+        let (warning, busy) = desktop_cleanup_result(&labels, None, Some(StartFailure::LockBusy));
+        assert!(warning && busy.contains("busy"));
     }
 
     #[test]

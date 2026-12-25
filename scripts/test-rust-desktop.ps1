@@ -9,7 +9,8 @@
     startup, portable import and Settings. Use -LifecycleCycles 100 and
     -TaskbarCycles 20 with -ReportPath for local M12–M14 evidence. The tray
     loop removes only this process's notification icon before each targeted
-    TaskbarCreated; it does not restart Explorer.
+    TaskbarCreated; it does not restart Explorer. Each removal records the
+    single NIM_DELETE and every GetRect result before the timed recovery.
     wmNullLatencyMs times the first WM_NULL after visibility or recovery.
     postToReplyMs includes the posted command, polling and the same reply.
     Add -HotkeyLifecycle to check owned hotkey registrations and conflict
@@ -401,15 +402,35 @@ function Invoke-DesktopLifecycle($Report) {
         $hiddenSamples.Add($record.sample)
     }
 
+    if ($TaskbarCycles) {
+        $Report.traySettleMs = 150
+        $Report.trayRemovalTimeoutMs = $timeoutMs
+        $Report.trayRemovalMethod = 'Wait for pending refreshes, check WM_NULL and hidden tray state, issue one NIM_DELETE. Query times start on return from DELETE. Recovery timing starts immediately before Post.'
+    }
     for ($cycle = 1; $cycle -le $TaskbarCycles; $cycle++) {
         $record = [ordered]@{ cycle = $cycle }
         $Report.taskbar.Add($record)
         if (-not [MemReductDesktopTest]::HasTrayIcon($window, $main.Id)) {
             throw "The preview tray icon is already absent before cycle $cycle"
         }
-        [MemReductDesktopTest]::RemoveTrayIcon($window, $main.Id)
-        $null = Wait-GuiState $main 'the test tray icon to become absent' {
-            -not [MemReductDesktopTest]::HasTrayIcon($window, $main.Id)
+        # A previous window show or tray recovery can still have a 50 ms
+        # refresh pending. Give it the same settling interval on every cycle.
+        $setup = [Diagnostics.Stopwatch]::StartNew()
+        Start-Sleep -Milliseconds $Report.traySettleMs
+        $record.settleMs = $setup.Elapsed.TotalMilliseconds
+        $record.beforeDeleteWmNullMs = Measure-WindowMessage $main $window
+        if ($main.HasExited -or [MemReductDesktopTest]::IsWindowVisible($window) -or
+            -not [MemReductDesktopTest]::HasTrayIcon($window, $main.Id)) {
+            throw "Expected a hidden window with its tray icon before removal on cycle $cycle"
+        }
+        $record.removal = [MemReductDesktopTest]::RemoveTrayIcon($window, $main.Id, $windowPollMs, $timeoutMs)
+        $record.preparationMs = $setup.Elapsed.TotalMilliseconds
+        if (-not $record.removal.DeleteAccepted) {
+            throw "Shell refused NIM_DELETE for the test tray icon on cycle $cycle"
+        }
+        if (-not $record.removal.Absent) {
+            $trace = $record.removal
+            throw "Tray icon absence not confirmed on cycle $cycle (PID $($main.Id), queries $($trace.Queries.Count), last HRESULT $($trace.LastHResult), longest GetRect $($trace.MaxQueryMs) ms, wait $($trace.WaitMs) ms)"
         }
         $record.iconRemoved = $true
         $timer = [Diagnostics.Stopwatch]::StartNew()

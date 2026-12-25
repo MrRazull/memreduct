@@ -61,6 +61,8 @@ if ($Worker) {
         $report.stage = 'uia'
         & (Join-Path $PSScriptRoot 'test-rust-uia-isolated.ps1') -Exe $gui -ReportPath $uia
         if ($LASTEXITCODE) { throw 'Isolated UIA probe failed' }
+        $report.stage = 'worker latency'
+        & "$PSScriptRoot/test-rust-worker-latency.ps1" -Exe $gui -ReportPath "$package/worker-latency.json"
         foreach ($binary in $cli,$gui) {
             # -Clean tests refusal only, after independently verifying both
             # the caller's role and the EXE's non-elevated --status response.
@@ -80,9 +82,16 @@ if ($Worker) {
             $ref.cBuilds[0] -ine (Get-FileHash $cExe).Hash -or $ref.timer -ine (Get-FileHash $timer).Hash) {
             throw 'Mismatched C reference or native timer'
         }
+        # Without app.h the contract silently omits the version/help comparison.
+        if ($ref.sources.'src/app.h' -ine (Get-FileHash -LiteralPath "$root/src/app.h").Hash) {
+            throw 'C version header mismatch'
+        }
         $contract = (& "$root/tests/cli-contract.ps1" -Exe $cExe) -join "`n" | ConvertFrom-Json
         if ($LASTEXITCODE -or $contract.failedChecks -or $contract.failedCases -or $contract.cases -ne 17 -or
-            $contract.checks -ne 263 -or $contract.exeSha256 -ine $ref.cBuilds[0]) { throw 'C CLI contract failed' }
+            $contract.checks -ne 263 -or $contract.exeSha256 -ine $ref.cBuilds[0]) {
+            throw "C CLI contract failed, cases=$($contract.cases) checks=$($contract.checks) failed=$($contract.failedChecks)"
+        }
+        $report.cCases=$contract.cases
         $report.cChecks=$contract.checks
         $report.cSha256=$ref.cBuilds[0]
         $report.stage = 'CLI pairs'
@@ -109,7 +118,7 @@ if ($Worker) {
     exit 0
 }
 
-$base = 'e276cafb87ad9557cd7dad73be021dc172acae08'
+$base = '09bcbaa820695b6103c51ce8200384ecd8e13dca'
 $push = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
 $head = git rev-parse HEAD
 $parents = @((git cat-file -p HEAD) -cmatch '^parent [0-9a-f]{40}$')
@@ -143,11 +152,11 @@ foreach ($dir in 'scripts','bin','rust','tests','native-reference','packaging/ru
 }
 foreach ($script in 'test-hosted-basic-user.ps1','test-rust-desktop-locales.ps1','test-rust-cli.ps1',
     'test-rust-uia-isolated.ps1','test-rust-uia.ps1','gui-desktop-probes.ps1','memreduct-paths.ps1',
-    'test-native-cli-pairs.ps1','package-rust-msi.ps1','test-rust-msi-hosted.ps1') {
+    'test-rust-worker-latency.ps1','test-native-cli-pairs.ps1','package-rust-msi.ps1','test-rust-msi-hosted.ps1') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination (Join-Path $homeDir 'scripts')
 }
 $checkout = Split-Path -Parent $PSScriptRoot
-$files = @((Get-MrRustSources $checkout).path) + @('tests/cli-contract.ps1','packaging/rust-msi/Database.cs','packaging/rust-msi/Layout.ps1')
+$files = @((Get-MrRustSources $checkout).path) + @('src/app.h','tests/cli-contract.ps1','packaging/rust-msi/Database.cs','packaging/rust-msi/Layout.ps1')
 foreach ($file in $files) {
     $target = Join-Path $homeDir $file
     $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $target))
@@ -244,13 +253,27 @@ if ($exitCode -or !$check.passed -or !$check.expectedIdentity -or $check.stage -
 foreach ($file in $locales,$uia,$result) {
     Copy-Item -LiteralPath (Join-Path $scratch (Split-Path -Leaf $file)) -Destination $file
 }
+$latency = Get-Content -Raw -LiteralPath "$scratch/worker-latency.json" | ConvertFrom-Json
+if (!$latency.passed -or $latency.count -ne 45 -or $latency.p95Ms -ge 100 -or
+    $latency.exeSha256 -ine $check.guiSha256 -or $latency.architecture -ine $arch -or
+    $latency.scriptSha256 -ine (Get-FileHash "$PSScriptRoot/test-rust-worker-latency.ps1").Hash) {
+    throw 'Missing or inconsistent busy worker results'
+}
+Copy-Item -LiteralPath "$scratch/worker-latency.json" -Destination $package
 $install = Get-Content -Raw -LiteralPath "$scratch/msi-basic.json" | ConvertFrom-Json
 if (!$install.passed -or !$install.installed -or !$install.removed -or $install.stage -cne 'finished' -or
+    !$install.registrationAbsent -or !$install.directoryAbsent -or $install.exit_i -ne 0 -or $install.exit_x -ne 0 -or
     $install.architecture -ine $arch -or $install.statuses.Count -ne 2 -or $install.msiSha256 -ine $built.msiSha256 -or
     $install.packageSha256 -ine $pins.PackageSha256 -or $install.sourceSha256 -ine $pins.SourceSha256) {
     throw 'Missing MSI installation, status or removal evidence'
 }
 Copy-Item -LiteralPath "$scratch/msi-basic.json","$root/native-reference/reference.json",$msi.FullName -Destination $package
+$msiSource = & "$PSScriptRoot/export-rust-msi-source.ps1" @pins -MsiPath $msi.FullName -MsiSha256 $built.msiSha256 -OutputDirectory $package -PassThru
+if (!$msiSource.reproduced -or $msiSource.rebuiltSha256 -ine $built.msiSha256 -or
+    $msiSource.msiSha256 -ine $built.msiSha256 -or $msiSource.sourcePath -notlike '*-msi-source.zip' -or
+    $msiSource.sha256 -ine (Get-FileHash -LiteralPath $msiSource.sourcePath).Hash) {
+    throw 'Invalid MSI build source or non-reproducible MSI'
+}
 $pairs = Join-Path $package 'pairs'
 $null = New-Item -ItemType Directory -Path $pairs
 foreach ($file in 'manifest','stand-noise-v1','thresholds-v1','c-rust') {
@@ -259,7 +282,7 @@ foreach ($file in 'manifest','stand-noise-v1','thresholds-v1','c-rust') {
 $trial = Get-Content -Raw -LiteralPath "$pairs/c-rust.json" | ConvertFrom-Json
 $pairInfo = Get-Content -Raw -LiteralPath "$pairs/manifest.json" | ConvertFrom-Json
 if ($trial.count -ne 80 -or $pairInfo.rust -ine $check.cliSha256 -or $pairInfo.c -ine $check.cSha256 -or
-    $check.cChecks -ne 263 -or $trial.thresholdsSha256 -ine (Get-FileHash "$pairs/thresholds-v1.json").Hash) {
+    $check.cCases -ne 17 -or $check.cChecks -ne 263 -or $trial.thresholdsSha256 -ine (Get-FileHash "$pairs/thresholds-v1.json").Hash) {
     throw 'Incomplete native measurements'
 }
 Write-Host "C p95 $($trial.aP95Ms) ms, Rust p95 $($trial.bP95Ms) ms. MSI installed and removed."
