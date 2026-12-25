@@ -116,7 +116,7 @@ if ($Worker) {
     exit 0
 }
 
-$base = '81d9e17d276fda5762f25bbe273f306f746083aa'
+$base = '578bbcdac072c8ce421b6f4673bae656bb3764cf'
 $push = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
 $head = git rev-parse HEAD
 $parents = @((git cat-file -p HEAD) -cmatch '^parent [0-9a-f]{40}$')
@@ -268,7 +268,7 @@ if ($install.policyRejected) {
     if ($arch -cne 'x64' -or [Environment]::OSVersion.Version.Build -ne 20348 -or !$install.server2022 -or
         $install.hostedOwner -or $install.elevated -or !$install.markerKeyInitiallyAbsent -or !$install.markerKeyAbsent -or
         $install.stage -cne 'policyRejected' -or !$install.standardUser -or $install.exit_i -ne 1625 -or
-        $install.passed -or $install.installed -or $install.removed -or $install.statuses.Count -or
+        $install.passed -or $install.installed -or $install.removed -or $install.statuses.Count -or $null -ne $install.guiLaunch -or
         !$install.registrationAbsent -or !$install.directoryAbsent -or !$install.shortcutRemoved -or
         $install.msiSha256 -ine $built.msiSha256 -or $install.gitHead -cne $head) {
         throw 'Unexpected MSI policy rejection'
@@ -294,6 +294,15 @@ if (!$install.passed -or !$install.installed -or !$install.removed -or $install.
     $install.packageSha256 -ine $pins.PackageSha256 -or $install.sourceSha256 -ine $pins.SourceSha256) {
     throw 'Missing MSI installation, status or removal evidence'
 }
+$opened = $install.guiLaunch
+if (!$opened.passed -or $opened.pid -le 0 -or !$opened.imageVerified -or !$opened.tokenVerified -or
+    $opened.elevated -ne $install.elevated -or $opened.imageSha256 -ine $check.guiSha256 -or
+    !$opened.noArguments -or !$opened.mainVisible -or !$opened.wmNull -or !$opened.f2Settings -or
+    $opened.settingsTabs -ne 5 -or !$opened.settingsClosed -or $opened.exitCode -ne 0 -or
+    $opened.forcedStop -or !$opened.filesUnchanged -or !$opened.noProfileOrLog) {
+    throw 'Incomplete installed GUI launch, settings, exit or preservation check'
+}
+Write-Host "PASS installed GUI, main window, F2, five settings tabs and normal exit (elevated=$($opened.elevated))"
 $msiSource = & "$PSScriptRoot/export-rust-msi-source.ps1" @pins -MsiPath $msi.FullName -MsiSha256 $built.msiSha256 -OutputDirectory $package -PassThru
 if (!$msiSource.reproduced -or $msiSource.rebuiltSha256 -ine $built.msiSha256 -or
     $msiSource.gitHead -cne $head -or $msiSource.architecture -ine $arch -or

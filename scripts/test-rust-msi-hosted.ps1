@@ -80,7 +80,9 @@ try {
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 public static class MrHostedMsi {
     // OSVERSIONINFOEXW, with wProductType at offset 282.
@@ -104,6 +106,17 @@ public static class MrHostedMsi {
         StringBuilder found, out uint actualContext, StringBuilder userSid, ref uint length);
     [DllImport("msi.dll", CharSet=CharSet.Unicode)]
     static extern int MsiQueryProductState(string product);
+    [DllImport("advapi32.dll", SetLastError=true)]
+    static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out SafeAccessTokenHandle token);
+
+    public static bool SameUser(SafeProcessHandle process, string sid) {
+        const uint TOKEN_QUERY = 8;
+        if (!OpenProcessToken(process, TOKEN_QUERY, out SafeAccessTokenHandle token))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        using (token)
+        using (var identity = new WindowsIdentity(token.DangerousGetHandle()))
+            return identity.User.Value == sid;
+    }
 
     public static string Profile(IntPtr token) {
         uint count = 1024;
@@ -161,7 +174,7 @@ $report = [ordered]@{
     packageSha256=$PackageSha256; sourceSha256=$SourceSha256; msiSha256=$MsiSha256
     standardUser=(!$HostedOwner); hostedOwner=[bool]$HostedOwner; elevated=$elevated; policyRejected=$false
     server2022=$server2022; osBuild=[Environment]::OSVersion.Version.Build
-    installed=$false; removed=$false; statuses=@()
+    installed=$false; removed=$false; statuses=@(); guiLaunch=$null
     cleanupErrors=@(); registrationAbsent=$false; directoryAbsent=$false
     profilePreserved=$false; occupiedRejected=$false; fixtureRemoved=$false
     shortcutVerified=$false; shortcutRemoved=$false; foreignShortcutPreserved=$false
@@ -341,7 +354,7 @@ function Test-MrHostedProfile {
     }
 }
 
-function Assert-MrMenuLink {
+function Assert-MrMenuLink([switch]$PassThru) {
     if ((Get-MrCanonicalPath $shortcut) -ine $shortcut -or
         !(Test-Path -LiteralPath $shortcut -PathType Leaf) -or
         @(Get-ChildItem -LiteralPath $menuDir -Force).Count -ne 1) {
@@ -352,11 +365,15 @@ function Assert-MrMenuLink {
     $link = $null
     try {
         $link = $shell.CreateShortcut($shortcut)
-        if ($link.TargetPath -ine (Join-Path $installDir 'memreduct-rs-gui.exe') -or
-            $link.WorkingDirectory.TrimEnd('\') -ine $installDir -or ![string]::IsNullOrEmpty($link.Arguments)) {
+        $target = $link.TargetPath
+        $directory = $link.WorkingDirectory.TrimEnd('\')
+        if ($target -ine (Join-Path $installDir 'memreduct-rs-gui.exe') -or
+            $directory -ine $installDir -or ![string]::IsNullOrEmpty($link.Arguments) -or
+            (Get-MrCanonicalPath $target) -ine $target -or (Get-MrCanonicalPath $directory) -ine $directory) {
             throw 'Unexpected GUI link target, working directory or arguments'
         }
         $report.shortcutVerified = $true
+        if ($PassThru) { [pscustomobject]@{ TargetPath=$target; WorkingDirectory=$directory } }
     } finally {
         if ($link) { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($link) }
         $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
@@ -456,6 +473,121 @@ function Test-MrInstalledStatus([string]$Binary) {
     } finally { $process.Dispose() }
 }
 
+function Wait-MrInstalledWindow([Diagnostics.Process]$Process, [IntPtr]$Owner) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($Process.HasExited) { throw "Installed GUI exited early ($($Process.ExitCode))" }
+        $window = [MemReductDesktopTest]::FindWindow($Process.Id,$Owner)
+        if ($window -ne [IntPtr]::Zero -and [MemReductDesktopTest]::IsWindowVisible($window)) { return $window }
+        Start-Sleep -Milliseconds 40
+    } while ($clock.ElapsedMilliseconds -lt 15000)
+    throw 'Timed out waiting for a visible window of the installed GUI'
+}
+
+function Test-MrInstalledGui {
+    $report.stage = 'gui-preflight'
+    $evidence = [ordered]@{
+        passed=$false; pid=0; imageSha256=$null; imageVerified=$false
+        tokenVerified=$false; elevated=$null; noArguments=$false
+        mainVisible=$false; wmNull=$false; f2Settings=$false; settingsTabs=0; settingsClosed=$false
+        exitCode=$null; forcedStop=$false; filesUnchanged=$false; noProfileOrLog=$false
+    }
+    $report.guiLaunch = $evidence
+    # A default launch must not activate a previous process or load a real
+    # profile. The exact five installed files include the isolated marker.
+    $mutex = $null
+    try {
+        if ([Threading.Mutex]::TryOpenExisting('Local\MemReduct.RsGui.Preview.Instance.v1',[ref]$mutex) -or
+            [MemReductDesktopTest]::FindWindow(0,[IntPtr]::Zero) -ne [IntPtr]::Zero) {
+            throw 'The preview instance slot is occupied'
+        }
+    } finally { if ($null -ne $mutex) { $mutex.Dispose() } }
+    $roaming = Join-Path $env:APPDATA 'Henry++\Mem Reduct Rust Preview'
+    if (Test-Path -LiteralPath $roaming) { throw 'Expected no previous roaming preview directory' }
+    $link = Assert-MrMenuLink -PassThru
+    $expected = @($receipt.files | Where-Object path -CEQ 'app/memreduct-rs-gui.exe')
+    $image = [IO.File]::OpenRead($link.TargetPath)
+    $process = $null
+    try {
+        $evidence.imageSha256 = (Get-FileHash -InputStream $image).Hash.ToLowerInvariant()
+        if ($expected.Count -ne 1 -or $expected[0].sha256 -cne $evidence.imageSha256) {
+            throw 'The installed GUI differs from its manifest'
+        }
+        # Never activate the .lnk through the shell or invoke runas. A
+        # parameterless launch keeps automatic cleanup disabled on both tokens.
+        $start = [Diagnostics.ProcessStartInfo]::new($link.TargetPath)
+        $start.UseShellExecute = $false
+        $start.WorkingDirectory = $link.WorkingDirectory
+        if ($start.ArgumentList.Count -or $start.Arguments -or $start.Verb) { throw 'Unexpected GUI launch parameters' }
+        $evidence.noArguments = $true
+        $report.stage = 'gui-start'
+        $process = [Diagnostics.Process]::Start($start)
+        $evidence.pid = $process.Id
+        if ($process.Id -le 0 -or $process.HasExited -or
+            [MemReductDesktopTest]::ReadProcessImagePath($process.Id) -ine $link.TargetPath) {
+            throw 'Unexpected installed GUI process image'
+        }
+        $evidence.imageVerified = $true
+        $evidence.elevated = [MemReductDesktopTest]::IsElevated($process.SafeHandle)
+        if ($evidence.elevated -ne $elevated -or ![MrHostedMsi]::SameUser($process.SafeHandle,$testedSid)) {
+            throw 'Unexpected installed GUI token'
+        }
+        $evidence.tokenVerified = $true
+        $report.stage = 'gui-main'
+        $main = Wait-MrInstalledWindow $process ([IntPtr]::Zero)
+        $evidence.mainVisible = $true
+        $null = [MemReductDesktopTest]::Send($main,0,0,$process.Id) # WM_NULL
+        $evidence.wmNull = $true
+        $report.stage = 'gui-settings'
+        [MemReductDesktopTest]::PostFunctionKey($main,0x71,$process.Id) # F2
+        $settings = Wait-MrInstalledWindow $process $main
+        $tab = [MemReductDesktopTest]::FindControl($settings,'SysTabControl32')
+        if ($tab -eq [IntPtr]::Zero) { throw 'Installed Settings has no tabs' }
+        $evidence.settingsTabs = [MemReductDesktopTest]::Send($tab,0x1304,0,$process.Id)
+        if ($evidence.settingsTabs -ne 5) { throw 'Unexpected number of Settings tabs' }
+        $evidence.f2Settings = $true
+        [MemReductDesktopTest]::Post($settings,0x10,0,$process.Id) # WM_CLOSE, never Apply
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while ([MemReductDesktopTest]::IsWindowVisible($settings)) {
+            if ($process.HasExited -or $clock.ElapsedMilliseconds -ge 8000) { throw 'Settings did not close normally' }
+            Start-Sleep -Milliseconds 40
+        }
+        if ($process.HasExited -or [MemReductDesktopTest]::FindWindow($process.Id,[IntPtr]::Zero) -ne $main -or
+            ![MemReductDesktopTest]::IsWindowVisible($main)) { throw 'The installed main window disappeared' }
+        $evidence.settingsClosed = $true
+        $report.stage = 'gui-exit'
+        # A separate standard account does not own the runner's taskbar.
+        # Address this process's Exit command directly, without tray input.
+        [MemReductDesktopTest]::Post($main,0x111,171,$process.Id)
+        if (!$process.WaitForExit(10000)) { throw 'Installed GUI did not respond to Exit' }
+        $evidence.exitCode = $process.ExitCode
+        if ($evidence.exitCode -ne 0) { throw 'Installed GUI returned a failure status' }
+    } finally {
+        try {
+            if ($null -ne $process -and !$process.HasExited) {
+                try {
+                    $own = [MemReductDesktopTest]::FindWindow($process.Id,[IntPtr]::Zero)
+                    if ($own -ne [IntPtr]::Zero) { [MemReductDesktopTest]::Post($own,0x111,171,$process.Id) }
+                } catch { } # Exit may race with process teardown.
+                if (!$process.WaitForExit(3000)) {
+                    $evidence.forcedStop = $true
+                    try { $process.Kill() } catch [InvalidOperationException] { if (!$process.HasExited) { throw } }
+                    if (!$process.WaitForExit(5000)) { throw 'Unable to stop the installed test process' }
+                }
+            }
+        } finally {
+            if ($null -ne $process) { $process.Dispose() }
+            $image.Dispose()
+        }
+    }
+    $report.stage = 'gui-files'
+    Assert-MrInstalledFiles
+    $evidence.filesUnchanged = $true
+    if (Test-Path -LiteralPath $roaming) { throw 'Installed GUI created an unexpected roaming profile' }
+    $evidence.noProfileOrLog = $true
+    $evidence.passed = $true
+}
+
 $handle = [IO.File]::OpenRead($MsiPath)
 try {
     $inputs = @{
@@ -503,6 +635,7 @@ try {
         }
         $report.stage = 'files-after-status'
         Assert-MrInstalledFiles
+        Test-MrInstalledGui
         $report.stage = 'uninstall'
     } catch {
         $failure = $_.Exception.Message
@@ -549,7 +682,8 @@ try {
         $details = @($failure) + $report.cleanupErrors
         throw "MSI stage=$($report.stage), removed=$($report.removed), $($details -join ' | ')"
     }
-    if (!$report.installed -or !$report.removed -or $report.statuses.Count -ne 2) {
+    if (!$report.installed -or !$report.removed -or $report.statuses.Count -ne 2 -or
+        !$report.guiLaunch.passed -or $report.guiLaunch.forcedStop) {
         throw 'Incomplete MSI exercise'
     }
     Test-MrHostedProfile
