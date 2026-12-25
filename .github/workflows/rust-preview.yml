@@ -88,7 +88,7 @@ jobs:
           }
           ./scripts/ci-rust.ps1 @paths -Offline -UseInheritedToolchain
       - name: Check that a restricted administrator cannot run cleanup
-        if: github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == 'e95ec4805d739fc0cb2039e0e1089570c50aea68'
+        if: github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == '9d999a9a77f78111031a447c08decc4e80243bea'
         shell: pwsh
         timeout-minutes: 3
         env:
@@ -98,7 +98,7 @@ jobs:
           TMP: ${{ runner.temp }}
         run: ./scripts/test-hosted-restricted.ps1
       - name: Reproduce native C reference and test C core
-        if: github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == 'e95ec4805d739fc0cb2039e0e1089570c50aea68'
+        if: github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == '9d999a9a77f78111031a447c08decc4e80243bea'
         shell: pwsh
         env:
           MR_HOST_TYPE: ${{ runner.environment }}
@@ -107,11 +107,12 @@ jobs:
           TMP: ${{ runner.temp }}
         run: ./scripts/build-hosted-reference.ps1 -Architecture $env:MR_ARCH
       - name: Check desktop, C and Rust CLI, MSI installation and removal under a temporary standard user
-        if: github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == 'e95ec4805d739fc0cb2039e0e1089570c50aea68'
+        if: github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == '9d999a9a77f78111031a447c08decc4e80243bea'
         shell: pwsh
         timeout-minutes: 12
         env:
           MR_HOST_TYPE: ${{ runner.environment }}
+          MR_PUSH_BASE: ${{ github.event.before }}
           MR_STANDARD_USER_TEST: once
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
@@ -131,6 +132,8 @@ jobs:
             ${{ runner.temp }}/memreduct-rs-preview-package/reference.json
             ${{ runner.temp }}/memreduct-rs-preview-package/pairs/*.json
             ${{ runner.temp }}/memreduct-rs-preview-package/msi-basic.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/msi-owner.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/msi-source.json
             ${{ runner.temp }}/memreduct-rs-preview-package/*.msi
           if-no-files-found: error
           retention-days: 7

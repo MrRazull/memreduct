@@ -3,7 +3,9 @@
 .SYNOPSIS
     Checks WM_NULL latency while the hidden Release GUI smoke worker is busy.
 .DESCRIPTION
-    Requires a standard user and a test GUI under TEMP. Only an isolated copy
+    Requires a standard user and a test GUI under TEMP. The only other mode
+    is the original shell owner of a pinned disposable hosted push.
+    Only an isolated copy
     runs, always with --smoke-auto, FakeBackend and its PID-specific Local lock.
     Each probe checks the manual-reset busy event before and after the reply.
     This covers a single simulated 1.8 s delay, not per-region or real cleanup.
@@ -13,6 +15,7 @@
 param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$ReportPath,
+    [switch]$HostedOwner,
     [ValidateRange(1, 40)][int]$Runs = 3
 )
 
@@ -26,8 +29,9 @@ $current = [Diagnostics.Process]::GetCurrentProcess()
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 try {
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
-    if ($identity.IsSystem -or $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
-        [MemReductDesktopTest]::IsElevated($current.SafeHandle)) {
+    $elevated = [MemReductDesktopTest]::IsElevated($current.SafeHandle)
+    $admin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($identity.IsSystem -or $elevated -ne $HostedOwner.IsPresent -or $admin -ne $HostedOwner.IsPresent) {
         throw 'Run this test as a standard user without elevation.'
     }
 }
@@ -36,6 +40,27 @@ finally { $current.Dispose(); $identity.Dispose() }
 $temp = Get-MrCanonicalPath ([IO.Path]::GetTempPath())
 $source = Get-MrCanonicalPath $Exe
 $output = Get-MrCanonicalPath $ReportPath
+if ($HostedOwner) {
+    if ($env:GITHUB_ACTIONS -cne 'true' -or $env:MR_HOST_TYPE -cne 'github-hosted' -or
+        $env:MR_STANDARD_USER_TEST -cne 'once' -or $env:GITHUB_REPOSITORY -cne 'MrRazull/memreduct' -or
+        $env:GITHUB_REF -cne 'refs/heads/codex/rust-windows-preview' -or $env:GITHUB_EVENT_NAME -cne 'push' -or
+        $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:RUNNER_OS -cne 'Windows' -or
+        $env:RUNNER_ARCH -cnotin 'X64','ARM64' -or
+        $env:RUNNER_ARCH -ine [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -or
+        $env:RUNNER_ARCH -ine [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString() -or
+        $temp.TrimEnd('\') -ine (Get-MrCanonicalPath $env:RUNNER_TEMP).TrimEnd('\') -or
+        $source -ine (Join-Path $temp 'memreduct-rs-build\gui\memreduct-rs-gui.exe') -or
+        $output -ine (Join-Path $temp 'memreduct-rs-preview-package\worker-latency.json')) {
+        throw 'Only the native GitHub Actions desktop can run this hosted probe.'
+    }
+    $pin = @(Select-String -LiteralPath "$PSScriptRoot/test-hosted-basic-user.ps1" -Pattern '^\$base = ''([a-f0-9]{40})''$')
+    $push = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
+    $parents = @(git cat-file -p HEAD | Where-Object { $_ -cmatch '^parent [0-9a-f]{40}$' })
+    if ($LASTEXITCODE -or $pin.Count -ne 1 -or $pin[0].Matches[0].Groups[1].Value -cne $env:MR_PUSH_BASE -or
+        $push.before -cne $env:MR_PUSH_BASE -or $push.forced -or $push.after -cne $env:GITHUB_SHA -or
+        $push.ref -cne $env:GITHUB_REF -or $parents.Count -ne 1 -or $parents[0] -cne "parent $($push.before)" -or
+        (git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Unexpected hosted revision.' }
+}
 if (-not (Test-MrChildPath $source $temp) -or [IO.Path]::GetFileName($source) -ine 'memreduct-rs-gui.exe' -or
     -not [IO.File]::Exists($source)) { throw 'Specify a Release test copy of memreduct-rs-gui.exe under TEMP.' }
 $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($source)
@@ -143,7 +168,7 @@ function Invoke-WorkerRun($Record) {
         $stderr = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
         $Record.pid = $process.Id
         $Record.elevated = [MemReductDesktopTest]::IsElevated($process.SafeHandle)
-        if ($Record.elevated -or [MemReductDesktopTest]::ReadProcessImagePath($process.Id) -ine $copy) {
+        if ($Record.elevated -ne $elevated -or [MemReductDesktopTest]::ReadProcessImagePath($process.Id) -ine $copy) {
             throw 'Unexpected GUI token or image path.'
         }
 
@@ -237,7 +262,9 @@ $report = [ordered]@{
     version = $version.ProductVersion
     os = [Environment]::OSVersion.Version.ToString()
     architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
-    scope = 'Standard user, hidden --smoke-auto, Local PID lock, one 1800 ms FakeBackend delay. No real cleanup or per-region timing.'
+    elevated = $elevated
+    hostedOwner = $HostedOwner.IsPresent
+    scope = 'Hidden --smoke-auto, Local PID lock, one 1800 ms FakeBackend delay. No real cleanup or per-region timing.'
     method = 'WM_NULL every 100 ms. AtMs is relative to the first sampling loop. Worker timestamps are relative to the GUI log origin. Each call must start and finish busy. Nearest-rank p95 must be below 100 ms.'
     logDirectory = [IO.Path]::GetFileName($directory)
     runs = [Collections.Generic.List[object]]::new()

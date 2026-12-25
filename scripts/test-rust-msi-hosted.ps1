@@ -1,6 +1,6 @@
 #Requires -Version 7.0
 <#
-    Worker-only integration test for test-hosted-basic-user.ps1.
+    Integration test for the disposable user or the existing hosted VM owner.
     The controller pins the push and creates a disposable local user with a
     loaded Windows profile. Never use on a workstation or a self-hosted runner.
 #>
@@ -11,7 +11,8 @@ param(
     [Parameter(Mandatory)][string]$PackageSha256,
     [Parameter(Mandatory)][string]$SourceSha256,
     [Parameter(Mandatory)][string]$MsiPath,
-    [Parameter(Mandatory)][string]$MsiSha256
+    [Parameter(Mandatory)][string]$MsiSha256,
+    [switch]$HostedOwner
 )
 
 Set-StrictMode -Version Latest
@@ -29,21 +30,50 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:MR_HOST_TYPE -cne '
 . (Join-Path $PSScriptRoot 'gui-desktop-probes.ps1')
 $root = (Get-MrCanonicalPath $env:RUNNER_TEMP).TrimEnd('\')
 $leaf = Split-Path -Leaf $root
-if ($leaf -cnotmatch '^mr-user-[a-f0-9]{32}$' -or
-    $root -ine (Get-MrCanonicalPath ([IO.Path]::GetTempPath())).TrimEnd('\') -or
-    (Get-MrCanonicalPath $PSScriptRoot) -ine (Join-Path $root 'scripts')) {
-    throw 'Expected the one-use worker directory'
+if ($root -ine (Get-MrCanonicalPath ([IO.Path]::GetTempPath())).TrimEnd('\') -or
+    $root -ine (Get-MrCanonicalPath $env:TEMP).TrimEnd('\')) { throw 'Expected the runner TEMP directory' }
+if ($HostedOwner) {
+    # Pin this specific push to the same parent as the standard-user
+    # controller. Never request elevation or change an installer policy.
+    $checkout = Get-MrCanonicalPath $env:GITHUB_WORKSPACE
+    if ((Get-MrCanonicalPath $PSScriptRoot) -ine (Join-Path $checkout 'scripts') -or
+        $env:MR_PUSH_BASE -cnotmatch '^[a-f0-9]{40}$' -or $env:MR_TEST_SID -or
+        $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$' -or $leaf -cnotmatch '^_temp$') {
+        throw 'Expected the hosted owner checkout and one-use push'
+    }
+    $controller = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'test-hosted-basic-user.ps1')
+    $pins = [regex]::Matches($controller,'(?m)^\$base = ''([a-f0-9]{40})''\r?$')
+    $push = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
+    $head = git -C $checkout rev-parse --verify HEAD
+    if ($LASTEXITCODE -or $head -cne $env:GITHUB_SHA -or $pins.Count -ne 1 -or
+        $pins[0].Groups[1].Value -cne $env:MR_PUSH_BASE -or $push.before -cne $env:MR_PUSH_BASE -or
+        $push.after -cne $head -or $push.ref -cne $env:GITHUB_REF -or $push.forced) {
+        throw 'Unexpected hosted owner revision'
+    }
+    $parents = @((git -C $checkout cat-file -p HEAD) -cmatch '^parent [0-9a-f]{40}$')
+    if ($LASTEXITCODE -or $parents.Count -ne 1 -or $parents[0] -cne "parent $env:MR_PUSH_BASE") {
+        throw 'The hosted MSI test requires exactly the approved parent'
+    }
+    $expectedName = $env:USERNAME
+} else {
+    if ($leaf -cnotmatch '^mr-user-[a-f0-9]{32}$' -or
+        (Get-MrCanonicalPath $PSScriptRoot) -ine (Join-Path $root 'scripts')) {
+        throw 'Expected the one-use worker directory'
+    }
+    $expectedName = 'mrtest' + $leaf.Substring(8,10)
 }
-$expectedName = 'mrtest' + $leaf.Substring(8,10)
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $current = [Diagnostics.Process]::GetCurrentProcess()
 try {
-    if ($identity.IsSystem -or $identity.User.Value -cne $env:MR_TEST_SID -or
+    $testedSid = $identity.User.Value
+    $admin = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+    $elevated = [MemReductDesktopTest]::IsElevated($current.SafeHandle)
+    if ($identity.IsSystem -or !$expectedName -or $testedSid -cnotmatch '^S-1-5-21-(\d+-){3}\d+$' -or
         ($identity.Name -split '\\')[-1] -ine $expectedName -or
-        $identity.Groups.Value -contains 'S-1-5-32-544' -or
-        ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
-        [MemReductDesktopTest]::IsElevated($current.SafeHandle)) {
-        throw 'Refusing MSI test without the exact non-elevated disposable user'
+        $admin -ne [bool]$HostedOwner -or $elevated -ne [bool]$HostedOwner -or
+        (!$HostedOwner -and ($testedSid -cne $env:MR_TEST_SID -or $identity.Groups.Value -contains 'S-1-5-32-544'))) {
+        throw 'Unexpected MSI test account, role or elevation'
     }
 
     Add-Type -TypeDefinition @'
@@ -53,6 +83,20 @@ using System.Runtime.InteropServices;
 using System.Text;
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 public static class MrHostedMsi {
+    // OSVERSIONINFOEXW, with wProductType at offset 282.
+    [StructLayout(LayoutKind.Explicit, Size=284)]
+    struct VersionInfo {
+        [FieldOffset(0)] public uint Size;
+        [FieldOffset(12)] public uint Build;
+        [FieldOffset(282)] public byte ProductType;
+    }
+    [DllImport("ntdll.dll")]
+    static extern int RtlGetVersion(ref VersionInfo version);
+    public static bool IsServer2022() {
+        var version = new VersionInfo { Size = (uint)Marshal.SizeOf<VersionInfo>() };
+        if (RtlGetVersion(ref version) != 0) throw new InvalidOperationException("Unknown OS product type");
+        return version.ProductType == 3 && version.Build == 20348;
+    }
     [DllImport("userenv.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern bool GetUserProfileDirectory(IntPtr token, StringBuilder path, ref uint length);
     [DllImport("msi.dll", CharSet=CharSet.Unicode)]
@@ -86,12 +130,19 @@ public static class MrHostedMsi {
     $profileDir = [MrHostedMsi]::Profile($identity.Token)
 } finally { $identity.Dispose(); $current.Dispose() }
 
+$server2022 = $Architecture -ieq 'x64' -and [MrHostedMsi]::IsServer2022()
+if ($HostedOwner -and !$server2022) { throw 'The VM owner test is restricted to Windows Server 2022 x64' }
 if ((Split-Path -Leaf $profileDir) -ine $expectedName -or (Get-MrCanonicalPath $profileDir) -ine $profileDir) {
     throw 'Expected a separate real profile for the disposable user'
 }
-$env:USERPROFILE = $profileDir
-$env:LOCALAPPDATA = Join-Path $profileDir 'AppData\Local'
-$env:APPDATA = Join-Path $profileDir 'AppData\Roaming'
+if ($HostedOwner) {
+    if ($env:USERPROFILE -ine $profileDir -or $env:LOCALAPPDATA -ine (Join-Path $profileDir 'AppData\Local') -or
+        $env:APPDATA -ine (Join-Path $profileDir 'AppData\Roaming')) { throw 'Unexpected hosted owner profile' }
+} else {
+    $env:USERPROFILE = $profileDir
+    $env:LOCALAPPDATA = Join-Path $profileDir 'AppData\Local'
+    $env:APPDATA = Join-Path $profileDir 'AppData\Roaming'
+}
 $local = [Environment]::GetFolderPath('LocalApplicationData')
 if (!$local -or (Get-MrCanonicalPath $local) -ine $env:LOCALAPPDATA -or !(Test-Path -LiteralPath $local -PathType Container)) {
     throw 'Load the disposable Windows user profile before the MSI test'
@@ -102,13 +153,18 @@ foreach ($file in $MsiPath,$PackagePath,($PackagePath -replace '\.zip$','-source
     if ((Split-Path -Parent $file) -ine $packageDir -or (Get-MrCanonicalPath $file) -ine $file -or
         !(Test-Path -LiteralPath $file -PathType Leaf)) { throw 'Expected an input in the worker package directory' }
 }
-$result = Join-Path $packageDir 'msi-basic.json'
+$reportName = if ($HostedOwner) { 'msi-owner.json' } else { 'msi-basic.json' }
+$result = Join-Path $packageDir $reportName
 if ((Test-Path -LiteralPath $result) -or (Test-Path -LiteralPath "$result.tmp")) { throw 'MSI test already attempted' }
 $report = [ordered]@{
     schema='memreduct-hosted-msi/1'; stage='verify'; passed=$false; architecture=$Architecture.ToLowerInvariant()
     packageSha256=$PackageSha256; sourceSha256=$SourceSha256; msiSha256=$MsiSha256
-    standardUser=$true; installed=$false; removed=$false; statuses=@()
+    standardUser=(!$HostedOwner); hostedOwner=[bool]$HostedOwner; elevated=$elevated; policyRejected=$false
+    server2022=$server2022; osBuild=[Environment]::OSVersion.Version.Build
+    installed=$false; removed=$false; statuses=@()
     cleanupErrors=@(); registrationAbsent=$false; directoryAbsent=$false
+    profilePreserved=$false; occupiedRejected=$false; fixtureRemoved=$false
+    shortcutVerified=$false; shortcutRemoved=$false; foreignShortcutPreserved=$false
 }
 
 function Get-MrMsiFailure([string]$Log) {
@@ -118,20 +174,25 @@ function Get-MrMsiFailure([string]$Log) {
     try {
         $codes = @()
         $failed = @()
+        $missing = @()
         $last = ''
         foreach ($line in (Get-Content -LiteralPath $Log)) {
             if ($line -match '\bError\s+([0-9]{4})\b') { $codes += $Matches[1] }
+            if ($line -match '\b2228\b' -and $line -match '\b(Signature|AppSearch|DrLocator|RegLocator|IniLocator|CompLocator|Shortcut|Directory|File|Media|Feature|Component|Upgrade|Property)\b') {
+                $missing += $Matches[1]
+            }
             if ($line -match '^Action start [^ ]+:\s+([A-Za-z0-9_]{1,72})\.') { $last = $Matches[1] }
             if ($line -match '^Action ended [^ ]+:\s+([A-Za-z0-9_]{1,72})\.\s+Return value 3\.') {
                 $failed += $Matches[1]
             }
         }
-        return "MSI errors=$($codes -join ','), failed=$($failed -join ','), last=$last"
+        return "MSI errors=$($codes -join ','), 2228-tables=$($missing -join ','), failed=$($failed -join ','), last=$last"
     } catch { return 'unreadable MSI log' }
 }
 
-function Invoke-MrHostedMsi([string]$Action, [string]$Target) {
-    $log = Join-Path $root "msi-$Action.log"
+function Invoke-MrHostedMsi([string]$Action, [string]$Target, [string]$Tag=$Action, [int]$ExpectedExit=0) {
+    $log = Join-Path $root "msi-$Tag.log"
+    if (Test-Path -LiteralPath $log) { throw "Unexpected prior MSI log for $Tag" }
     $start = [Diagnostics.ProcessStartInfo]::new((Join-Path ([Environment]::SystemDirectory) 'msiexec.exe'))
     $start.UseShellExecute = $false
     $start.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
@@ -144,11 +205,174 @@ function Invoke-MrHostedMsi([string]$Action, [string]$Target) {
             $null = $process.WaitForExit(5000)
             throw "msiexec /$Action timed out, $(Get-MrMsiFailure $log)"
         }
-        $report["exit_$Action"] = $process.ExitCode
-        if ($process.ExitCode) {
+        $report["exit_$Tag"] = $process.ExitCode
+        if ($process.ExitCode -ne $ExpectedExit) {
             throw "msiexec /$Action exited $($process.ExitCode), $(Get-MrMsiFailure $log)"
         }
     } finally { $process.Dispose() }
+}
+
+function Assert-MrProfileOnly {
+    if ([MrHostedMsi]::Installed($product,$testedSid) -or (Test-Path -LiteralPath $menuDir) -or
+        (Get-MrCanonicalPath $installDir) -ine $installDir -or
+        (Get-MrCanonicalPath $ini) -ine $ini -or
+        @(Get-ChildItem -LiteralPath $installDir -Force).Count -ne 1 -or
+        (Get-FileHash -LiteralPath $ini).Hash -cne $expectedHash) {
+        throw 'Expected no registration and only the original test INI'
+    }
+}
+
+function Test-MrHostedProfile {
+    $report.stage = 'profile-preflight'
+    if ((Test-Path -LiteralPath $installDir) -or (Test-Path -LiteralPath $menuDir) -or
+        [MrHostedMsi]::Installed($product,$testedSid)) {
+        throw 'Profile exercise needs a clean installation path'
+    }
+    $ini = Join-Path $installDir 'memreduct-rs-preview.ini'
+    $contents = [Text.Encoding]::ASCII.GetBytes("[memreduct]`r`nTestId=$([guid]::NewGuid().ToString('N'))`r`n")
+    $memory = [IO.MemoryStream]::new($contents)
+    try { $expectedHash = (Get-FileHash -InputStream $memory).Hash }
+    finally { $memory.Dispose() }
+    $created = $false
+    $failure = $null
+    try {
+        $report.stage = 'profile-install'
+        Invoke-MrHostedMsi 'i' $MsiPath 'profile_i'
+        if (![MrHostedMsi]::Installed($product,$testedSid)) { throw 'Profile reinstall not registered' }
+        Assert-MrInstalledFiles
+        $report.stage = 'profile-create'
+        $file = [IO.File]::Open($ini,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $created = $true; $file.Write($contents,0,$contents.Length) }
+        finally { $file.Dispose() }
+        $report.profileSha256 = (Get-FileHash -LiteralPath $ini).Hash
+        if ($report.profileSha256 -cne $expectedHash) { throw 'Test INI creation mismatch' }
+        $report.stage = 'profile-uninstall'
+        Invoke-MrHostedMsi 'x' $product 'profile_x'
+        Assert-MrProfileOnly
+        $report.profilePreserved = $true
+        $report.stage = 'occupied-directory'
+        Invoke-MrHostedMsi 'i' $MsiPath 'occupied_i' 1603
+        $log = Join-Path $root 'msi-occupied_i.log'
+        $reason = 'Back up and move the existing Rust preview directory first.'
+        if (!(Select-String -LiteralPath $log -SimpleMatch $reason -Quiet)) {
+            throw "Installation failed for an unconfirmed reason, $(Get-MrMsiFailure $log)"
+        }
+        Assert-MrProfileOnly
+        $report.occupiedRejected = $true
+        $report.stage = 'profile-cleanup'
+    } catch {
+        $failure = $_.Exception.Message
+    } finally {
+        # A failed assertion must not strand a successful reinstall. Never
+        # retry a failed /x or remove files whose identity cannot be proved.
+        $remove = ($report.Contains('exit_profile_i') -and $report.exit_profile_i -in 0,1641,3010 -and
+            !$report.Contains('exit_profile_x')) -or
+            ($report.Contains('exit_occupied_i') -and $report.exit_occupied_i -in 0,1641,3010)
+        if (!$remove -and (!$report.Contains('exit_profile_x') -or $report.exit_profile_x -eq 0)) {
+            try { $remove = [MrHostedMsi]::Installed($product,$testedSid) }
+            catch { $report.cleanupErrors += "profile registration $($_.Exception.Message)" }
+        }
+        if ($remove) {
+            try { Invoke-MrHostedMsi 'x' $product 'profile_cleanup_x' }
+            catch { $report.cleanupErrors += $_.Exception.Message }
+        }
+        if ($created) {
+            try {
+                if ((Get-MrCanonicalPath $installDir) -ine $installDir -or
+                    (Get-MrCanonicalPath $ini) -ine $ini -or (Get-FileHash -LiteralPath $ini).Hash -cne $expectedHash) {
+                    throw 'Refusing to delete an unexpected profile'
+                }
+                [IO.File]::Delete($ini)
+                [IO.Directory]::Delete($installDir,$false)
+                $report.fixtureRemoved = !(Test-Path -LiteralPath $installDir)
+            } catch { $report.cleanupErrors += "profile cleanup $($_.Exception.Message)" }
+        }
+        try {
+            $report.registrationAbsent = ![MrHostedMsi]::Installed($product,$testedSid)
+            $report.directoryAbsent = !(Test-Path -LiteralPath $installDir)
+            $report.shortcutRemoved = !(Test-Path -LiteralPath $menuDir)
+            $report.removed = $report.registrationAbsent -and $report.directoryAbsent -and $report.shortcutRemoved
+        } catch { $report.removed = $false; $report.cleanupErrors += $_.Exception.Message }
+    }
+    if ($failure -or $report.cleanupErrors.Count -or !$report.profilePreserved -or
+        !$report.occupiedRejected -or !$report.fixtureRemoved -or !$report.removed) {
+        $details = @($failure) + $report.cleanupErrors
+        throw "MSI stage=$($report.stage), removed=$($report.removed), $($details -join ' | ')"
+    }
+}
+
+function Assert-MrMenuLink {
+    if ((Get-MrCanonicalPath $shortcut) -ine $shortcut -or
+        !(Test-Path -LiteralPath $shortcut -PathType Leaf) -or
+        @(Get-ChildItem -LiteralPath $menuDir -Force).Count -ne 1) {
+        throw 'Expected one regular current-user Start menu link'
+    }
+    # Read the existing link only. Do not save it or invoke the shell target.
+    $shell = New-Object -ComObject WScript.Shell
+    $link = $null
+    try {
+        $link = $shell.CreateShortcut($shortcut)
+        if ($link.TargetPath -ine (Join-Path $installDir 'memreduct-rs-gui.exe') -or
+            $link.WorkingDirectory.TrimEnd('\') -ine $installDir -or ![string]::IsNullOrEmpty($link.Arguments)) {
+            throw 'Unexpected GUI link target, working directory or arguments'
+        }
+        $report.shortcutVerified = $true
+    } finally {
+        if ($link) { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($link) }
+        $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
+    }
+}
+
+function Test-MrMenuCollision {
+    $report.stage = 'occupied-start-menu'
+    if ((Test-Path -LiteralPath $installDir) -or (Test-Path -LiteralPath $menuDir) -or
+        [MrHostedMsi]::Installed($product,$testedSid)) {
+        throw 'Expected a clean profile before the shortcut collision test'
+    }
+    # Inert bytes at the exact .lnk path simulate an unrelated existing file.
+    $marker = [guid]::NewGuid().ToByteArray()
+    $stream = [IO.MemoryStream]::new($marker)
+    try { $expected = (Get-FileHash -InputStream $stream).Hash }
+    finally { $stream.Dispose() }
+    $null = New-Item -ItemType Directory -Path $menuDir
+    $created = $false
+    try {
+        if ((Get-MrCanonicalPath $menuDir) -ine $menuDir) { throw 'Unexpected menu directory' }
+        $file = [IO.File]::Open($shortcut,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $created = $true; $file.Write($marker,0,$marker.Length) }
+        finally { $file.Dispose() }
+        if ((Get-FileHash -LiteralPath $shortcut).Hash -cne $expected) { throw 'Menu fixture mismatch' }
+        Invoke-MrHostedMsi 'i' $MsiPath 'menu_i' 1603
+        $log = Join-Path $root 'msi-menu_i.log'
+        $reason = 'The Rust preview Start menu directory already exists.'
+        if (!(Select-String -LiteralPath $log -SimpleMatch $reason -Quiet) -or
+            [MrHostedMsi]::Installed($product,$testedSid) -or (Test-Path -LiteralPath $installDir) -or
+            (Get-MrCanonicalPath $shortcut) -ine $shortcut -or
+            @(Get-ChildItem -LiteralPath $menuDir -Force).Count -ne 1 -or
+            (Get-FileHash -LiteralPath $shortcut).Hash -cne $expected) {
+            throw "Start menu conflict not safely refused, $(Get-MrMsiFailure $log)"
+        }
+        $report.foreignShortcutPreserved = $true
+    } finally {
+        try {
+            if (($report.Contains('exit_menu_i') -and $report.exit_menu_i -in 0,1641,3010) -or
+                [MrHostedMsi]::Installed($product,$testedSid)) {
+                Invoke-MrHostedMsi 'x' $product 'menu_cleanup_x'
+            }
+        } finally {
+            if ((Get-MrCanonicalPath $menuDir) -ine $menuDir) { throw 'Unexpected menu path at cleanup' }
+            if ($created -and (Test-Path -LiteralPath $shortcut)) {
+                if ((Get-MrCanonicalPath $shortcut) -ine $shortcut -or
+                    (Get-FileHash -LiteralPath $shortcut).Hash -cne $expected) {
+                    throw 'Refusing to delete an unexpected shortcut'
+                }
+                [IO.File]::Delete($shortcut)
+            }
+            if (Test-Path -LiteralPath $menuDir) { [IO.Directory]::Delete($menuDir,$false) }
+        }
+    }
+    if ((Test-Path -LiteralPath $menuDir) -or (Test-Path -LiteralPath $installDir) -or
+        [MrHostedMsi]::Installed($product,$testedSid)) { throw 'Start menu fixture not removed' }
 }
 
 function Assert-MrInstalledFiles {
@@ -162,6 +386,7 @@ function Assert-MrInstalledFiles {
             throw "Unexpected installed file $($item.path)"
         }
     }
+    Assert-MrMenuLink
 }
 
 function Test-MrInstalledStatus([string]$Binary) {
@@ -180,19 +405,24 @@ function Test-MrInstalledStatus([string]$Binary) {
         if (!$process.WaitForExit(15000)) { $process.Kill($true); throw "Status timeout for $Binary" }
         $status = ConvertFrom-Json -InputObject $stdout.GetAwaiter().GetResult()
         if ($process.ExitCode -or $stderr.GetAwaiter().GetResult().Length -or $status -isnot [pscustomobject] -or
-            $status.command -cne 'status' -or $status.elevated -isnot [bool] -or $status.elevated -or
+            $status.command -cne 'status' -or $status.elevated -isnot [bool] -or $status.elevated -ne $elevated -or
             $status.totalBytes -le 0 -or $status.availableBytes -lt 0 -or $status.usedBytes -lt 0 -or
             $status.usedBytes + $status.availableBytes -ne $status.totalBytes -or $status.usagePercent -notin (0..100)) {
-            throw "Invalid non-elevated status from $Binary"
+            throw "Invalid status or unexpected token from $Binary"
         }
-        $report.statuses += [ordered]@{ binary=$Binary; command='status'; elevated=$false; exitCode=0 }
+        $report.statuses += [ordered]@{ binary=$Binary; command='status'; elevated=$status.elevated; exitCode=0 }
     } finally { $process.Dispose() }
 }
 
 $handle = [IO.File]::OpenRead($MsiPath)
 try {
-    $receipt = & (Join-Path $PSScriptRoot 'package-rust-msi.ps1') @PSBoundParameters -VerifyOnly -PassThru
+    $inputs = @{
+        Architecture=$Architecture; PackagePath=$PackagePath; PackageSha256=$PackageSha256
+        SourceSha256=$SourceSha256; MsiPath=$MsiPath; MsiSha256=$MsiSha256
+    }
+    $receipt = & (Join-Path $PSScriptRoot 'package-rust-msi.ps1') @inputs -VerifyOnly -PassThru
     if ($receipt.msiSha256 -ine $MsiSha256 -or $receipt.packageSha256 -ine $PackageSha256 -or
+        ($HostedOwner -and ($receipt.gitHead -cne $head -or $receipt.gitDirty)) -or
         $receipt.sourceSha256 -ine $SourceSha256 -or $receipt.directory -cne "Mem Reduct Rust Preview $($report.architecture)" -or
         $receipt.productCode -cnotmatch '^\{[A-F0-9-]{36}\}$' -or $receipt.signed -or $receipt.productionReady) {
         throw 'Missing or inconsistent MSI verification result'
@@ -202,7 +432,14 @@ try {
     $report.gitHead = $receipt.gitHead
     $report.stage = 'preflight'
     $installDir = Join-Path $local $receipt.directory
-    if ((Test-Path -LiteralPath $installDir) -or [MrHostedMsi]::Installed($product,$env:MR_TEST_SID)) {
+    $programs = [Environment]::GetFolderPath('Programs','DoNotVerify')
+    if (!$programs -or (Get-MrCanonicalPath $programs) -ine $programs -or !(Test-MrChildPath $programs $env:APPDATA) -or
+        $receipt.menuDirectory -cne "$($receipt.directory) $($receipt.version) $($receipt.packageSha256.Substring(0,12))" -or
+        $receipt.shortcutName -cne "$($receipt.directory).lnk") { throw 'Expected a private user Start menu directory' }
+    $menuDir = Join-Path $programs $receipt.menuDirectory
+    $shortcut = Join-Path $menuDir $receipt.shortcutName
+    if ((Test-Path -LiteralPath $installDir) -or (Test-Path -LiteralPath $menuDir) -or
+        [MrHostedMsi]::Installed($product,$testedSid)) {
         throw 'Expected a clean profile with no previous product'
     }
     $failure = $null
@@ -210,7 +447,7 @@ try {
         $report.stage = 'install'
         Invoke-MrHostedMsi 'i' $MsiPath
         $report.stage = 'registration'
-        if (![MrHostedMsi]::Installed($product,$env:MR_TEST_SID)) { throw 'No per-user product registration' }
+        if (![MrHostedMsi]::Installed($product,$testedSid)) { throw 'No per-user product registration' }
         $report.stage = 'files'
         Assert-MrInstalledFiles
         $report.installed = $true
@@ -229,7 +466,7 @@ try {
         # query must not bypass /x. A failed /i needs positive evidence first.
         $remove = $report.Contains('exit_i') -and $report.exit_i -in 0,1641,3010
         if (!$remove) {
-            try { $remove = [MrHostedMsi]::Installed($product,$env:MR_TEST_SID) }
+            try { $remove = [MrHostedMsi]::Installed($product,$testedSid) }
             catch { $report.cleanupErrors += "before /x $($_.Exception.Message)" }
         }
         if ($remove) {
@@ -237,15 +474,28 @@ try {
             catch { $report.cleanupErrors += $_.Exception.Message }
         }
         try {
-            $report.registrationAbsent = ![MrHostedMsi]::Installed($product,$env:MR_TEST_SID)
+            $report.registrationAbsent = ![MrHostedMsi]::Installed($product,$testedSid)
             if (!$report.registrationAbsent) { $report.cleanupErrors += 'MSI registration remains' }
         } catch { $report.cleanupErrors += "after /x $($_.Exception.Message)" }
         try {
             $report.directoryAbsent = !(Test-Path -LiteralPath $installDir)
             if (!$report.directoryAbsent) { $report.cleanupErrors += 'Preview directory remains' }
+            $report.shortcutRemoved = !(Test-Path -LiteralPath $menuDir)
+            if (!$report.shortcutRemoved) { $report.cleanupErrors += 'Start menu directory remains' }
         } catch { $report.cleanupErrors += 'Cannot check preview directory' }
         $report.removed = $report.Contains('exit_x') -and $report.exit_x -eq 0 -and
-            $report.registrationAbsent -and $report.directoryAbsent
+            $report.registrationAbsent -and $report.directoryAbsent -and $report.shortcutRemoved
+    }
+    # Policy denial is evidence of an unavailable standard-user installation,
+    # never a successful install. Accept only the initial /i with no residue.
+    if (!$HostedOwner -and $server2022 -and $report.stage -ceq 'install' -and $report.Contains('exit_i') -and
+        $report.exit_i -eq 1625 -and !$report.Contains('exit_x') -and !$report.installed -and
+        !$report.cleanupErrors.Count -and $report.registrationAbsent -and
+        $report.directoryAbsent -and $report.shortcutRemoved) {
+        $report.stage = 'policyRejected'
+        $report.policyRejected = $true
+        $report.policyDetail = $failure
+        return
     }
     if ($failure -or $report.cleanupErrors.Count) {
         $details = @($failure) + $report.cleanupErrors
@@ -254,6 +504,8 @@ try {
     if (!$report.installed -or !$report.removed -or $report.statuses.Count -ne 2) {
         throw 'Incomplete MSI exercise'
     }
+    Test-MrHostedProfile
+    Test-MrMenuCollision
     $report.stage = 'finished'
     $report.passed = $true
 } catch {

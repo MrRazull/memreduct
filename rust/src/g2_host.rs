@@ -1378,11 +1378,33 @@ struct DesktopRuntime {
     portable: bool,
     hotkey: Option<(i32, u16)>,
     hotkey_startup_error: Option<String>,
-    cleanup_status: String,
+    cleanup_status: DesktopStatus,
     modal_action_open: bool,
     tray_available: bool,
     autostart_action: Option<bool>,
     dark: bool,
+}
+
+// Current hints follow the selected language. A recorded result stays exactly
+// as displayed (and logged) when it was received.
+enum DesktopStatus {
+    Hint(PreviewText),
+    Message(String),
+}
+
+impl DesktopStatus {
+    fn text<'a>(&'a self, labels: &Labels, busy: bool, elevated: bool, hotkey_error: Option<&'a str>) -> &'a str {
+        if busy {
+            return PreviewText::Cleaning.get(labels);
+        }
+        match self {
+            Self::Hint(hint) => hint.get(labels),
+            Self::Message(text) if !text.is_empty() => text,
+            _ => hotkey_error.unwrap_or_else(|| {
+                if elevated { "" } else { PreviewText::NeedsAdministrator.get(labels) }
+            }),
+        }
+    }
 }
 
 enum HostMode<'a> {
@@ -2168,8 +2190,8 @@ fn show_cleanup_dropdown(hwnd: Hwnd, lparam: Lparam) -> bool {
     });
     with_host(|host| {
         host.menu_open = false;
-        if let Err(error) = result {
-            host.set_cleanup_status(format!("Cannot open the cleanup menu: {error}"));
+        if let Err(error) = result && let Some(desktop) = &host.desktop {
+            host.set_cleanup_status(PreviewText::CleanupMenuFailed.with_error(&desktop.labels, error));
         }
         if !host.exiting {
             let _ = host.arm_timer(host.now_ms());
@@ -2193,17 +2215,14 @@ fn run_manual_command(hwnd: Hwnd, force_confirmation: bool, selection: Option<Tr
         if desktop.modal_action_open {
             return None;
         }
-        if !desktop.elevated {
-            let message = PreviewText::NeedsAdministrator.get(&desktop.labels).to_owned();
+        if !desktop.elevated || !desktop.cleanup_available {
+            desktop.cleanup_status = DesktopStatus::Hint(if !desktop.elevated {
+                PreviewText::NeedsAdministrator
+            } else {
+                PreviewText::CleanupUnavailable
+            });
             host.show_window_from_tray(hwnd);
-            host.set_cleanup_status(message);
-            return None;
-        }
-        if !desktop.cleanup_available {
-            host.show_window_from_tray(hwnd);
-            host.set_cleanup_status(
-                "Cleanup is unavailable in this session. Check the preview profile and restart.".to_owned(),
-            );
+            host.update_dashboard_status();
             return None;
         }
         if only.is_some_and(|region| !TraySetting::Region(region).enabled(true, win::windows_version().ok())) {
@@ -2278,15 +2297,18 @@ fn run_elevation_action(hwnd: Hwnd, control: Lparam) {
     let previous_args = portable.then(|| OsString::from("--portable"));
     let result = g2_desktop::request_elevated_handoff(hwnd, previous_args);
     with_host(|host| {
-        if let Some(desktop) = host.desktop.as_mut() {
-            desktop.modal_action_open = false;
-        }
+        let Some(desktop) = host.desktop.as_mut() else { return; };
+        desktop.modal_action_open = false;
         match result {
             Ok(g2_desktop::ElevationOutcome::Started) => host.request_exit(hwnd, "elevated handoff"),
             Ok(g2_desktop::ElevationOutcome::Cancelled) => {
-                host.set_cleanup_status("The elevation request was cancelled.".to_owned());
+                let text = PreviewText::ElevationCancelled.get(&desktop.labels).to_owned();
+                host.set_cleanup_status(text);
             }
-            Err(error) => host.set_cleanup_status(format!("Cannot start an elevated preview: {error}")),
+            Err(error) => {
+                let text = PreviewText::ElevationFailed.with_error(&desktop.labels, error);
+                host.set_cleanup_status(text);
+            }
         }
     });
 }
@@ -2430,6 +2452,21 @@ fn window_size(bytes: u64) -> String {
     g2_dashboard::memory_amount(bytes, false)
 }
 
+fn desktop_worker_start_failure(labels: &Labels, is_auto: bool, reason: StartFailure) -> String {
+    let action = if is_auto { PreviewText::AutoStartFailed } else { PreviewText::ManualStartFailed };
+    let action = action.get(labels);
+    if labels.language() != "Русский" {
+        return format!("{action}: {reason:?}");
+    }
+    let detail = match reason {
+        StartFailure::LockBusy => PreviewText::CleanupLocked,
+        StartFailure::NotElevated => PreviewText::NeedsAdministrator,
+        StartFailure::ThreadStart => PreviewText::ThreadStartFailed,
+        StartFailure::Other => PreviewText::CheckCleanupAccess,
+    };
+    format!("{action} {}", detail.get(labels))
+}
+
 // Only a successful cleanup with a measured delta can use IDS_STATUS_CLEANED.
 // The .lng template is data. The locale formatter validates its single %s.
 fn desktop_cleanup_result(
@@ -2437,19 +2474,21 @@ fn desktop_cleanup_result(
 ) -> (bool, String) {
     let Some(report) = report else {
         return (true, match not_started {
-            Some(StartFailure::LockBusy) => "Cleanup is busy in another process.".to_owned(),
+            Some(StartFailure::LockBusy) => PreviewText::CleanupLocked.get(labels).to_owned(),
             Some(StartFailure::NotElevated) => labels.text(ids::IDS_STATUS_NOPRIVILEGES).to_owned(),
-            _ => "Cleanup could not start. Check the Windows token and cleanup lock.".to_owned(),
+            reason if labels.language() == "Русский" => {
+                desktop_worker_start_failure(labels, false, reason.unwrap_or(StartFailure::Other))
+            }
+            _ => format!("Cleanup could not start. {}", PreviewText::CheckCleanupAccess.get(labels)),
         });
     };
     if !report.is_success() {
-        return (true, format!(
-            "Cleanup incomplete ({} succeeded, {} failed, {} skipped, NTSTATUS 0x{:08X}).",
-            report.succeeded_count, report.failed_count, report.skipped_count, report.first_error,
+        return (true, g2_locale::format_cleanup_incomplete(
+            labels, report.succeeded_count, report.failed_count, report.skipped_count, report.first_error,
         ));
     }
     let Some(bytes) = report.bytes_released else {
-        return (false, "Cleanup completed. Memory change is unavailable.".to_owned());
+        return (false, PreviewText::CleanupUnmeasured.get(labels).to_owned());
     };
     let value = g2_dashboard::memory_amount(bytes, labels.language() == "Русский");
     (false, g2_locale::format_status(labels, &value))
@@ -3013,7 +3052,9 @@ impl Host {
                     // A concurrent profile change can fail after reading settings.
                     desktop.allow_auto = false;
                     desktop.cleanup_available = false;
-                    desktop.cleanup_status = format!("Cannot read cleanup history: {error}");
+                    desktop.cleanup_status = DesktopStatus::Message(
+                        PreviewText::CleanupHistoryReadFailed.with_error(&desktop.labels, error),
+                    );
                     (None, None)
                 }
             }
@@ -3273,14 +3314,8 @@ impl Host {
 
     fn set_cleanup_status(&mut self, text: String) {
         if let Some(desktop) = self.desktop.as_mut() {
-            desktop.cleanup_status = text;
+            desktop.cleanup_status = DesktopStatus::Message(text);
             self.update_dashboard_status();
-        }
-    }
-
-    fn show_cleaning_status(&mut self) {
-        if let Some(desktop) = self.desktop.as_ref() {
-            self.set_cleanup_status(PreviewText::Cleaning.get(&desktop.labels).to_owned());
         }
     }
 
@@ -3288,18 +3323,12 @@ impl Host {
         let (Some(dashboard), Some(desktop)) = (self.dashboard.as_mut(), self.desktop.as_ref()) else {
             return;
         };
-        let status = if !desktop.cleanup_status.is_empty() {
-            &desktop.cleanup_status
-        } else if let Some(error) = &desktop.hotkey_startup_error {
-            error
-        } else if !desktop.elevated {
-            PreviewText::NeedsAdministrator.get(&desktop.labels)
-        } else {
-            ""
-        };
+        let busy = self.coordinator.is_busy();
+        let status = desktop.cleanup_status.text(
+            &desktop.labels, busy, desktop.elevated, desktop.hotkey_startup_error.as_deref(),
+        );
         dashboard.show_status(status);
         if let Some(clean) = self.clean_button {
-            let busy = self.coordinator.is_busy();
             let text = if busy { PreviewText::Cleaning.get(&desktop.labels) }
                 else { desktop.labels.text(ids::IDS_CLEAN) };
             let _ = g2_win_gui::set_window_text(clean, text);
@@ -4478,7 +4507,7 @@ impl Host {
                     "clean: accepted one manual job id={} generation={} started_ms={} (tray command path)",
                     job.id, job.generation, job.started_ms
                 ));
-                self.show_cleaning_status();
+                self.update_dashboard_status();
                 if self.desktop.is_some() {
                     let _ = self.arm_timer(now);
                 }
@@ -4487,7 +4516,7 @@ impl Host {
                 active_id,
                 active_source,
             } => {
-                self.show_cleaning_status();
+                self.update_dashboard_status();
                 self.log.line(&format!(
                     "clean: busy — job id={active_id} ({active_source:?}) is still active; \
                      no second worker and no queue"
@@ -4538,7 +4567,7 @@ impl Host {
         self.auto_evaluations = number;
         match evaluation {
             AutoEvaluation::Started { job } => {
-                self.show_cleaning_status();
+                self.update_dashboard_status();
                 self.auto_starts += 1;
                 self.jobs_started += 1;
                 self.log.line(&format!(
@@ -4655,11 +4684,9 @@ impl Host {
     }
 
     fn show_worker_start_failure(&mut self, is_auto: bool, reason: StartFailure) {
-        let action = if is_auto { "automatic cleanup" } else { "cleanup" };
-        let mut text = format!("Cannot start {action}: {reason:?}");
-        if let Some(desktop) = &self.desktop
-            && !reason.is_busy()
-        {
+        let Some(desktop) = &self.desktop else { return; };
+        let mut text = desktop_worker_start_failure(&desktop.labels, is_auto, reason);
+        if !reason.is_busy() {
             let history = self.coordinator.scheduler().completion_history();
             let saved = profile_parent(&desktop.profile).and_then(|_| {
                 g2_store::write_scheduled_attempt(
@@ -4668,7 +4695,7 @@ impl Host {
                 ).map_err(|error| error.to_string())
             });
             if let Err(error) = saved {
-                text.push_str(&format!(" Cleanup history could not be saved ({error})."));
+                PreviewText::CleanupHistoryWriteFailed.append_error(&desktop.labels, &mut text, error);
             }
         }
         self.set_cleanup_status(text);
@@ -4863,7 +4890,7 @@ impl Host {
                 }).map_err(|error| error.to_string())
             });
             if let Err(error) = recorded {
-                text.push_str(&format!(" Cleanup history could not be saved ({error})."));
+                PreviewText::CleanupHistoryWriteFailed.append_error(&desktop.labels, &mut text, error);
             }
         }
         let restore_failed = completion.report.as_ref().is_some_and(CleanReport::privilege_restore_failed);
@@ -4873,7 +4900,7 @@ impl Host {
         if desktop.settings.log_clean_results
             && let Err(error) = append_desktop_cleanup_log(&desktop.profile, &text, completion.report.as_ref())
         {
-            text.push_str(&format!(" Cleanup log could not be written ({error})."));
+            PreviewText::CleanupLogWriteFailed.append_error(&desktop.labels, &mut text, error);
         }
         if (desktop.settings.balloon_clean_results || restore_failed) && !self.exiting {
             let data = NotifyIconDataW::new(hwnd, TRAY_ICON_ID).with_balloon(
@@ -5761,7 +5788,7 @@ fn run_desktop(options: DesktopOptions) -> i32 {
         allow_auto: options.allow_auto && profile_error.is_none(),
         hotkey: None,
         hotkey_startup_error: None,
-        cleanup_status: profile_error.map_or_else(String::new, ToString::to_string),
+        cleanup_status: DesktopStatus::Message(profile_error.map_or_else(String::new, ToString::to_string)),
         modal_action_open: false,
         tray_available: false,
         autostart_action: None,
@@ -6144,6 +6171,75 @@ mod tests {
         assert!(warning && failure.contains("0xC0000022") && !failure.contains("released"));
         let (warning, busy) = desktop_cleanup_result(&labels, None, Some(StartFailure::LockBusy));
         assert!(warning && busy.contains("busy"));
+    }
+
+    #[test]
+    fn desktop_status_retranslates_live_hints_but_keeps_reported_results() {
+        let catalog = LocaleCatalog::parse("[Русский]\n017=Очистить память\n[Türkçe]\n017=Temizle\n");
+        let english = Labels::english();
+        let russian = catalog.select(Some("ru"));
+        let turkish = catalog.select(Some("Türkçe"));
+        let hint = DesktopStatus::Hint(PreviewText::NeedsAdministrator);
+        assert_eq!(hint.text(&english, false, false, None), "Administrator rights are needed to clean memory.");
+        assert_eq!(hint.text(&russian, false, false, Some("hotkey")), "Для очистки памяти нужны права администратора.");
+        let empty = DesktopStatus::Message(String::new());
+        assert_eq!(empty.text(&russian, false, false, None), hint.text(&russian, false, false, None));
+        assert_eq!(empty.text(&russian, false, false, Some("hotkey")), "hotkey");
+        assert_eq!(empty.text(&russian, false, true, None), "");
+        let previous = "Memory was released with 12.0 MiB result.";
+        let status = DesktopStatus::Message(previous.to_owned());
+        for (labels, progress) in [
+            (&english, "Cleaning memory…"), (&russian, "Очистка памяти…"), (&turkish, "Cleaning memory…"),
+        ] {
+            assert_eq!(status.text(labels, true, true, None), progress);
+            assert_eq!(status.text(labels, false, true, Some("hotkey")), previous);
+        }
+    }
+
+    #[test]
+    fn desktop_cleanup_errors_keep_counts_status_and_start_reason_in_each_locale() {
+        let catalog = LocaleCatalog::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin/memreduct.lng")).unwrap();
+        let russian = catalog.select(Some("Russian"));
+        let mut partial = report_with(true, 3, 1, 2, 6);
+        partial.first_error = 0xC000_0022;
+        partial.set_memory_bounds(Some(1 << 20), Some(0));
+        let mut complete = report_with(true, 1, 0, 0, 1);
+        assert_eq!(desktop_cleanup_result(&russian, Some(&partial), None),
+            (true, "Очистка не завершена. Успешно 3, ошибок 1, пропущено 2. NTSTATUS 0xC0000022.".to_owned()));
+        assert_eq!(desktop_cleanup_result(&russian, Some(&complete), None),
+            (false, "Очистка завершена. Не удалось измерить изменение объёма памяти.".to_owned()));
+        assert_eq!(desktop_cleanup_result(&russian, None, Some(StartFailure::LockBusy)),
+            (true, "Другой процесс уже очищает память.".to_owned()));
+        for (reason, detail) in [
+            (StartFailure::LockBusy, "Другой процесс"),
+            (StartFailure::NotElevated, "права администратора"),
+            (StartFailure::ThreadStart, "рабочий поток"),
+            (StartFailure::Other, "блокировку очистки"),
+        ] {
+            for auto in [true, false] {
+                let message = desktop_worker_start_failure(&russian, auto, reason);
+                assert!(message.contains(detail) && message.contains("автоочистку") == auto, "{message}");
+            }
+        }
+        for language in ["English", "Türkçe", "missing"] {
+            let labels = catalog.select(Some(language));
+            assert_eq!(desktop_cleanup_result(&labels, Some(&partial), None),
+                (true, "Cleanup incomplete (3 succeeded, 1 failed, 2 skipped, NTSTATUS 0xC0000022).".to_owned()));
+            assert_eq!(desktop_cleanup_result(&labels, Some(&complete), None),
+                (false, "Cleanup completed. Memory change is unavailable.".to_owned()));
+            assert_eq!(desktop_cleanup_result(&labels, None, Some(StartFailure::LockBusy)),
+                (true, "Cleanup is busy in another process.".to_owned()));
+            assert_eq!(desktop_cleanup_result(&labels, None, Some(StartFailure::Other)),
+                (true, "Cleanup could not start. Check the Windows token and cleanup lock.".to_owned()));
+            assert_eq!(desktop_worker_start_failure(&labels, true, StartFailure::ThreadStart),
+                "Cannot start automatic cleanup: ThreadStart");
+        }
+        complete.set_memory_bounds(Some(0), Some(0));
+        assert_eq!(desktop_cleanup_result(&russian, Some(&complete), None),
+            (false, "Очистка памяти выполнена с результатом 0,0 МиБ.".to_owned()));
+        complete.record_privilege_restore(0xC000_0022);
+        let (warning, failure) = desktop_cleanup_result(&russian, Some(&complete), None);
+        assert!(warning && failure.contains("0xC0000022") && !failure.contains("МиБ"));
     }
 
     #[test]

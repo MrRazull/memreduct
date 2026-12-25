@@ -695,6 +695,19 @@ pub(crate) enum PreviewText {
     SettingsSaved,
     AutoOptIn,
     Cleaning,
+    CleanupLocked,
+    CheckCleanupAccess,
+    CleanupUnmeasured,
+    CleanupUnavailable,
+    CleanupMenuFailed,
+    CleanupHistoryReadFailed,
+    CleanupHistoryWriteFailed,
+    CleanupLogWriteFailed,
+    ElevationCancelled,
+    ElevationFailed,
+    ManualStartFailed,
+    AutoStartFailed,
+    ThreadStartFailed,
     MemoryAreas,
     CleanupRules,
     CleanupPause,
@@ -738,6 +751,31 @@ impl PreviewText {
                 "Сохранено. Для автоочистки нужны права администратора и --enable-preview-auto.",
             ),
             Cleaning => ("Cleaning memory…", "Очистка памяти…"),
+            CleanupLocked => (
+                "Cleanup is busy in another process.",
+                "Другой процесс уже очищает память.",
+            ),
+            CheckCleanupAccess => (
+                "Check the Windows token and cleanup lock.",
+                "Проверьте права в Windows и блокировку очистки.",
+            ),
+            CleanupUnmeasured => (
+                "Cleanup completed. Memory change is unavailable.",
+                "Очистка завершена. Не удалось измерить изменение объёма памяти.",
+            ),
+            CleanupUnavailable => (
+                "Cleanup is unavailable in this session. Check the preview profile and restart.",
+                "Очистка недоступна. Проверьте профиль и перезапустите Mem Reduct.",
+            ),
+            CleanupMenuFailed => ("Cannot open the cleanup menu", "Не удалось открыть меню очистки"),
+            CleanupHistoryReadFailed => ("Cannot read cleanup history", "Не удалось прочитать историю очистки"),
+            CleanupHistoryWriteFailed => ("Cleanup history could not be saved", "Не удалось сохранить историю очистки"),
+            CleanupLogWriteFailed => ("Cleanup log could not be written", "Не удалось записать журнал очистки"),
+            ElevationCancelled => ("The elevation request was cancelled.", "Запуск от имени администратора отменён."),
+            ElevationFailed => ("Cannot start an elevated preview", "Не удалось запустить Mem Reduct от имени администратора"),
+            ManualStartFailed => ("Cannot start cleanup", "Не удалось запустить очистку."),
+            AutoStartFailed => ("Cannot start automatic cleanup", "Не удалось запустить автоочистку."),
+            ThreadStartFailed => ("The worker thread could not be created.", "Не удалось создать рабочий поток."),
             MemoryAreas => ("Memory areas", "Области памяти"),
             CleanupRules => ("Cleanup rules", "Правила очистки"),
             CleanupPause => (
@@ -750,6 +788,30 @@ impl PreviewText {
             ),
         };
         if labels.language() == "Русский" { russian } else { english }
+    }
+
+    pub(crate) fn with_error(self, labels: &Labels, error: impl fmt::Display) -> String {
+        let message = self.get(labels);
+        if labels.language() == "Русский" {
+            format!("{message} ({error}).")
+        } else {
+            format!("{message}: {error}")
+        }
+    }
+
+    pub(crate) fn append_error(self, labels: &Labels, text: &mut String, error: impl fmt::Display) {
+        text.push_str(&format!(" {} ({error}).", self.get(labels)));
+    }
+}
+
+#[cfg(all(windows, feature = "gui"))]
+pub(crate) fn format_cleanup_incomplete(
+    labels: &Labels, succeeded: u32, failed: u32, skipped: u32, status: u32,
+) -> String {
+    if labels.language() == "Русский" {
+        format!("Очистка не завершена. Успешно {succeeded}, ошибок {failed}, пропущено {skipped}. NTSTATUS 0x{status:08X}.")
+    } else {
+        format!("Cleanup incomplete ({succeeded} succeeded, {failed} failed, {skipped} skipped, NTSTATUS 0x{status:08X}).")
     }
 }
 
@@ -1344,6 +1406,27 @@ mod tests {
 
     fn real_catalog() -> LocaleCatalog {
         LocaleCatalog::load(&real_lng_path()).expect("repository bin/memreduct.lng must load")
+    }
+
+    #[cfg(all(windows, feature = "gui"))]
+    #[test]
+    fn preview_cleanup_errors_keep_history_and_log_diagnostics_literal() {
+        let catalog = real_catalog();
+        let error = "0x00000005 %s";
+        for language in ["ru", "English", "Türkçe", "missing"] {
+            let labels = catalog.select(Some(language));
+            let read = PreviewText::CleanupHistoryReadFailed.with_error(&labels, error);
+            let mut result = String::from("NTSTATUS 0xC0000022.");
+            PreviewText::CleanupHistoryWriteFailed.append_error(&labels, &mut result, error);
+            PreviewText::CleanupLogWriteFailed.append_error(&labels, &mut result, error);
+            if language == "ru" {
+                assert_eq!(read, "Не удалось прочитать историю очистки (0x00000005 %s).");
+                assert_eq!(result, "NTSTATUS 0xC0000022. Не удалось сохранить историю очистки (0x00000005 %s). Не удалось записать журнал очистки (0x00000005 %s).");
+            } else {
+                assert_eq!(read, "Cannot read cleanup history: 0x00000005 %s");
+                assert_eq!(result, "NTSTATUS 0xC0000022. Cleanup history could not be saved (0x00000005 %s). Cleanup log could not be written (0x00000005 %s).");
+            }
+        }
     }
 
     fn utf16le_with_bom(text: &str) -> Vec<u8> {

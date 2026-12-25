@@ -1,5 +1,5 @@
 # Names and sequences here form the exact allow-list, including at verification.
-# No CustomAction, service, shortcut, registry, shell or updater integration.
+# One standard Start menu link. No CustomAction, service, registry or updater.
 function Get-MrPreviewGuid([string]$Identity) {
     $stream = [IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes("MemReduct.RustPreview.MSI/$Identity"))
     try { $hex = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
@@ -20,11 +20,15 @@ function New-MrPreviewLayout($Manifest, [string]$AppHash, [string]$CabinetHash) 
     $platform = if ($arch -ceq 'arm64') { 'Arm64' } else { 'x64' }
     $directory = "Mem Reduct Rust Preview $arch"
     $short = if ($arch -ceq 'arm64') { 'MRRPARM' } else { 'MRRPX64' }
+    # A private, versioned Programs subdirectory avoids the upstream app's
+    # shortcuts. Refuse even a pre-existing empty directory on first install.
+    $menu = "$directory $version $($AppHash.Substring(0,12))"
+    $menuShort = 'MR' + $AppHash.Substring(0,6).ToUpperInvariant()
     $product = "$directory $version (unsigned)"
     $maker = 'Mem Reduct Rust Preview contributors'
     # Never service the C product or a different preview. Bump recipe on MSI changes.
-    $packageCode = Get-MrPreviewGuid "recipe-1/$arch/$AppHash/$CabinetHash"
-    $productCode = Get-MrPreviewGuid "product/$arch/$AppHash"
+    $packageCode = Get-MrPreviewGuid "recipe-3/$arch/$AppHash/$CabinetHash"
+    $productCode = Get-MrPreviewGuid "product-with-menu/$arch/$AppHash"
     $upgradeCode = Get-MrPreviewGuid "family/$arch"
     $summary = [ordered]@{
         1 = 1252; 2 = 'Installation Database'; 3 = $product; 4 = $maker
@@ -44,16 +48,17 @@ function New-MrPreviewLayout($Manifest, [string]$AppHash, [string]$CabinetHash) 
     Add-MrTable Property '`Property` CHAR(72) NOT NULL, `Value` CHAR(0) NOT NULL LOCALIZABLE PRIMARY KEY `Property`' @(
         @('ProductCode',$productCode), @('UpgradeCode',$upgradeCode), @('ProductName',$product),
         @('Manufacturer',$maker), @('ProductVersion',$numeric), @('ProductLanguage','1033'),
-        @('ARPNOMODIFY','1'), @('SecureCustomProperties','MRPREVIEWRELATED;MRPREVIEWOCCUPIED'),
+        @('ARPNOMODIFY','1'), @('SecureCustomProperties','MRPREVIEWRELATED;MRPREVIEWOCCUPIED;MRMENUOCCUPIED'),
         @('MrPreviewVersion',$version), @('MrPreviewZipSha256',$AppHash),
         @('MrPreviewSourceSha256',$Manifest.sourceArchive.sha256)
     )
     Add-MrTable Directory '`Directory` CHAR(72) NOT NULL, `Directory_Parent` CHAR(72), `DefaultDir` CHAR(255) NOT NULL LOCALIZABLE PRIMARY KEY `Directory`' @(
         @('TARGETDIR',$null,'SourceDir'), @('LocalAppDataFolder','TARGETDIR','.'),
-        @('MrPreviewDirectory','LocalAppDataFolder',"$short|$directory")
+        @('MrPreviewDirectory','LocalAppDataFolder',"$short|$directory"),
+        @('ProgramMenuFolder','TARGETDIR','.'), @('MrPreviewMenu','ProgramMenuFolder',"$menuShort|$menu")
     )
     Add-MrTable Feature '`Feature` CHAR(38) NOT NULL, `Feature_Parent` CHAR(38), `Title` CHAR(64) LOCALIZABLE, `Description` CHAR(255) LOCALIZABLE, `Display` SHORT, `Level` SHORT NOT NULL, `Directory_` CHAR(72), `Attributes` SHORT NOT NULL PRIMARY KEY `Feature`' (,@(
-        'Preview',$null,'Rust Preview',$null,1,1,'MrPreviewDirectory',16
+        'Preview',$null,'Rust Preview',$null,1,1,'MrPreviewDirectory',24
     ))
     $components = [Collections.Generic.List[object]]::new()
     $links = [Collections.Generic.List[object]]::new()
@@ -82,22 +87,35 @@ function New-MrPreviewLayout($Manifest, [string]$AppHash, [string]$CabinetHash) 
     Add-MrTable Media '`DiskId` SHORT NOT NULL, `LastSequence` SHORT NOT NULL, `DiskPrompt` CHAR(64) LOCALIZABLE, `Cabinet` CHAR(255), `VolumeLabel` CHAR(32), `Source` CHAR(72) PRIMARY KEY `DiskId`' (,@(
         1,$files.Count,$null,'#payload.cab',$null,$null
     ))
-    # A null FileName only removes the directory if empty, never an INI or unknown file.
-    Add-MrTable RemoveFile '`FileKey` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL, `FileName` CHAR(255) LOCALIZABLE, `DirProperty` CHAR(72) NOT NULL, `InstallMode` SHORT NOT NULL PRIMARY KEY `FileKey`' (,@(
-        'RemoveEmptyPreview','cli',$null,'MrPreviewDirectory',2
+    # A file reference creates a regular link, with no advertised feature or launch flags.
+    Add-MrTable Shortcut '`Shortcut` CHAR(72) NOT NULL, `Directory_` CHAR(72) NOT NULL, `Name` CHAR(128) NOT NULL LOCALIZABLE, `Component_` CHAR(72) NOT NULL, `Target` CHAR(72) NOT NULL, `Arguments` CHAR(255), `Description` CHAR(255) LOCALIZABLE, `Hotkey` SHORT, `Icon_` CHAR(72), `IconIndex` SHORT, `ShowCmd` SHORT, `WkDir` CHAR(72), `DisplayResourceDLL` CHAR(255), `DisplayResourceId` SHORT, `DescriptionResourceDLL` CHAR(255), `DescriptionResourceId` SHORT PRIMARY KEY `Shortcut`' (,@(
+        'StartPreview','MrPreviewMenu',"MRGUI|$directory",'gui','[#gui]',$null,$product,
+        $null,$null,$null,1,'MrPreviewDirectory',$null,$null,$null,$null
     ))
+    Add-MrTable CreateFolder '`Directory_` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Directory_`, `Component_`' (,@('MrPreviewMenu','gui'))
+    # A null FileName only removes the directory if empty, never an INI or unknown file.
+    Add-MrTable RemoveFile '`FileKey` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL, `FileName` CHAR(255) LOCALIZABLE, `DirProperty` CHAR(72) NOT NULL, `InstallMode` SHORT NOT NULL PRIMARY KEY `FileKey`' @(
+        @('RemoveEmptyPreview','cli',$null,'MrPreviewDirectory',2),
+        @('RemoveEmptyMenu','gui',$null,'MrPreviewMenu',2)
+    )
     Add-MrTable Upgrade '`UpgradeCode` CHAR(38) NOT NULL, `VersionMin` CHAR(20), `VersionMax` CHAR(20), `Language` CHAR(255), `Attributes` LONG NOT NULL, `Remove` CHAR(255), `ActionProperty` CHAR(72) NOT NULL PRIMARY KEY `UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`' (,@(
         $upgradeCode,'0.0.0',$null,$null,2,$null,'MRPREVIEWRELATED'
     ))
-    Add-MrTable AppSearch '`Property` CHAR(72) NOT NULL, `Signature_` CHAR(72) NOT NULL PRIMARY KEY `Property`, `Signature_`' (,@(
-        'MRPREVIEWOCCUPIED','ExistingDirectory'
-    ))
-    Add-MrTable DrLocator '`Signature_` CHAR(72) NOT NULL, `Parent` CHAR(72), `Path` CHAR(255), `Depth` SHORT PRIMARY KEY `Signature_`, `Parent`, `Path`' (,@(
-        'ExistingDirectory',$null,"[LocalAppDataFolder]$directory",0
-    ))
+    # AppSearch queries Signature even for directory-only searches. The
+    # absence of a *row* directs DrLocator to find a directory, while a
+    # missing table can fail the query itself with MSI error 2228.
+    Add-MrTable Signature '`Signature` CHAR(72) NOT NULL, `FileName` CHAR(255) NOT NULL, `MinVersion` CHAR(20), `MaxVersion` CHAR(20), `MinSize` LONG, `MaxSize` LONG, `MinDate` LONG, `MaxDate` LONG, `Languages` CHAR(255) PRIMARY KEY `Signature`' @()
+    Add-MrTable AppSearch '`Property` CHAR(72) NOT NULL, `Signature_` CHAR(72) NOT NULL PRIMARY KEY `Property`, `Signature_`' @(
+        @('MRPREVIEWOCCUPIED','ExistingDirectory'), @('MRMENUOCCUPIED','ExistingMenu')
+    )
+    Add-MrTable DrLocator '`Signature_` CHAR(72) NOT NULL, `Parent` CHAR(72), `Path` CHAR(255), `Depth` SHORT PRIMARY KEY `Signature_`, `Parent`, `Path`' @(
+        @('ExistingDirectory',$null,"[LocalAppDataFolder]$directory",0),
+        @('ExistingMenu',$null,"[ProgramMenuFolder]$menu",0)
+    )
     Add-MrTable LaunchCondition '`Condition` CHAR(255) NOT NULL, `Description` CHAR(255) NOT NULL LOCALIZABLE PRIMARY KEY `Condition`' @(
         @('NOT ALLUSERS','Only per-user installation is supported.'),
         @('Installed OR NOT MRPREVIEWRELATED','Remove the other Rust preview first.'),
+        @('Installed OR NOT MRMENUOCCUPIED','The Rust preview Start menu directory already exists.'),
         @('Installed OR NOT MRPREVIEWOCCUPIED','Back up and move the existing Rust preview directory first.')
     )
     Add-MrTable InstallExecuteSequence '`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT PRIMARY KEY `Action`' @(
@@ -105,12 +123,14 @@ function New-MrPreviewLayout($Manifest, [string]$AppHash, [string]$CabinetHash) 
         @('CostInitialize',$null,800), @('FileCost',$null,900), @('CostFinalize',$null,1000),
         @('InstallValidate',$null,1400), @('InstallInitialize',$null,1500),
         @('ProcessComponents',$null,1600), @('UnpublishFeatures',$null,1800),
-        @('RemoveFiles',$null,3500), @('InstallFiles',$null,4000),
+        @('RemoveShortcuts',$null,3200), @('RemoveFiles',$null,3500), @('RemoveFolders',$null,3600),
+        @('CreateFolders',$null,3700), @('InstallFiles',$null,4000), @('CreateShortcuts',$null,4500),
         @('RegisterUser',$null,6000), @('RegisterProduct',$null,6100),
         @('PublishFeatures',$null,6300), @('PublishProduct',$null,6400), @('InstallFinalize',$null,6600)
     )
     return [pscustomobject]@{
         tables=$tables; summary=$summary; productCode=$productCode; upgradeCode=$upgradeCode
         packageCode=$packageCode; directory=$directory; payload=$payload; numericVersion=$numeric
+        menuDirectory=$menu; shortcutName="$directory.lnk"
     }
 }

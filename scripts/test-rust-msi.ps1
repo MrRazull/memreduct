@@ -71,7 +71,7 @@ try {
 
     # Even granting the caller an updated MSI hash must not permit alternate
     # installation paths, actions, metadata or a replacement cabinet.
-    foreach ($needle in 'LocalAppDataFolder','InstallFiles','Preview contributors','MSCF') {
+    foreach ($needle in 'LocalAppDataFolder','InstallFiles','Preview contributors','MSCF','[#gui]','ProgramMenuFolder') {
         $bytes = [IO.File]::ReadAllBytes($baseline.msiPath)
         $offset = [Text.Encoding]::ASCII.GetString($bytes).IndexOf($needle,[StringComparison]::Ordinal)
         if ($offset -lt 0) { throw "Fixture marker missing $needle" }

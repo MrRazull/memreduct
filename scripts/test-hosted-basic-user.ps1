@@ -104,8 +104,6 @@ if ($Worker) {
             MsiSha256=$env:MR_MSI_SHA
         }
         & "$PSScriptRoot/test-rust-msi-hosted.ps1" @msiArgs
-        $report.stage = 'worker latency'
-        & "$PSScriptRoot/test-rust-worker-latency.ps1" -Exe $gui -ReportPath "$package/worker-latency.json"
         $report.stage = 'finished'
         $report.passed = $true
     } catch {
@@ -118,11 +116,11 @@ if ($Worker) {
     exit 0
 }
 
-$base = 'e95ec4805d739fc0cb2039e0e1089570c50aea68'
+$base = '9d999a9a77f78111031a447c08decc4e80243bea'
 $push = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
 $head = git rev-parse HEAD
 $parents = @((git cat-file -p HEAD) -cmatch '^parent [0-9a-f]{40}$')
-if ($LASTEXITCODE -or $head -cne $env:GITHUB_SHA -or $push.after -cne $head -or
+if ($LASTEXITCODE -or $head -cne $env:GITHUB_SHA -or $push.after -cne $head -or $env:MR_PUSH_BASE -cne $base -or
     $push.before -cne $base -or $push.ref -cne $env:GITHUB_REF -or $push.forced -or
     $parents.Count -ne 1 -or $parents[0] -cne "parent $base" -or
     $env:RUNNER_ARCH -cnotin 'X64','ARM64' -or
@@ -143,6 +141,15 @@ $pins = @{
 $built = & "$PSScriptRoot/package-rust-msi.ps1" @pins -OutputDirectory "$root/native-msi" -PassThru
 if (!$built.msiSha256 -or $built.gitDirty -or $built.gitHead -cne $head) {throw 'Unexpected MSI source'}
 $msi = Get-Item -LiteralPath $built.msiPath
+# Smoke needs the same Windows identity as the taskbar. The standard desktop,
+# UIA, CLI and per-user MSI probes use the separate account below.
+& "$PSScriptRoot/test-rust-worker-latency.ps1" -Exe $gui -ReportPath "$package/worker-latency.json" -HostedOwner
+$latency = Get-Content -Raw -LiteralPath "$package/worker-latency.json" | ConvertFrom-Json
+if (!$latency.passed -or !$latency.hostedOwner -or !$latency.elevated -or $latency.count -ne 45 -or
+    $latency.p95Ms -ge 100 -or $latency.exeSha256 -ine (Get-FileHash $gui).Hash -or $latency.architecture -ine $arch -or
+    $latency.scriptSha256 -ine (Get-FileHash "$PSScriptRoot/test-rust-worker-latency.ps1").Hash) {
+    throw 'Missing or inconsistent busy worker results'
+}
 $nonce = [Guid]::NewGuid().ToString('N')
 $name = 'mrtest' + $nonce.Substring(0,10)
 $homeDir = Join-Path $root "mr-user-$nonce"
@@ -152,7 +159,7 @@ foreach ($dir in 'scripts','bin','rust','tests','native-reference','packaging/ru
 }
 foreach ($script in 'test-hosted-basic-user.ps1','test-rust-desktop-locales.ps1','test-rust-cli.ps1',
     'test-rust-uia-isolated.ps1','test-rust-uia.ps1','gui-desktop-probes.ps1','memreduct-paths.ps1',
-    'test-rust-worker-latency.ps1','test-native-cli-pairs.ps1','package-rust-msi.ps1','test-rust-msi-hosted.ps1') {
+    'test-native-cli-pairs.ps1','package-rust-msi.ps1','test-rust-msi-hosted.ps1') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination (Join-Path $homeDir 'scripts')
 }
 $checkout = Split-Path -Parent $PSScriptRoot
@@ -253,27 +260,45 @@ if ($exitCode -or !$check.passed -or !$check.expectedIdentity -or $check.stage -
 foreach ($file in $locales,$uia,$result) {
     Copy-Item -LiteralPath (Join-Path $scratch (Split-Path -Leaf $file)) -Destination $file
 }
-$latency = Get-Content -Raw -LiteralPath "$scratch/worker-latency.json" | ConvertFrom-Json
-if (!$latency.passed -or $latency.count -ne 45 -or $latency.p95Ms -ge 100 -or
-    $latency.exeSha256 -ine $check.guiSha256 -or $latency.architecture -ine $arch -or
-    $latency.scriptSha256 -ine (Get-FileHash "$PSScriptRoot/test-rust-worker-latency.ps1").Hash) {
-    throw 'Missing or inconsistent busy worker results'
-}
-Copy-Item -LiteralPath "$scratch/worker-latency.json" -Destination $package
 $install = Get-Content -Raw -LiteralPath "$scratch/msi-basic.json" | ConvertFrom-Json
+Copy-Item -LiteralPath "$scratch/msi-basic.json","$root/native-reference/reference.json",$msi.FullName -Destination $package
+if ($install.policyRejected) {
+    # Server 2022 may prohibit an unmanaged standard-user install. Preserve
+    # the rejection separately. A client job must complete as a standard user.
+    if ($arch -cne 'x64' -or [Environment]::OSVersion.Version.Build -ne 20348 -or
+        $install.stage -cne 'policyRejected' -or !$install.standardUser -or $install.exit_i -ne 1625 -or
+        $install.passed -or $install.installed -or $install.removed -or $install.statuses.Count -or
+        !$install.registrationAbsent -or !$install.directoryAbsent -or !$install.shortcutRemoved -or
+        $install.msiSha256 -ine $built.msiSha256 -or $install.gitHead -cne $head) {
+        throw 'Unexpected MSI policy rejection'
+    }
+    Write-Host 'Server 2022 refused unmanaged installation (1625). Testing the original disposable owner separately.'
+    $ownerMsi = Join-Path $package $msi.Name
+    & "$PSScriptRoot/test-rust-msi-hosted.ps1" @pins -MsiPath $ownerMsi -MsiSha256 $built.msiSha256 -HostedOwner
+    $install = Get-Content -Raw -LiteralPath "$package/msi-owner.json" | ConvertFrom-Json
+    if ($install.standardUser -or $install.policyRejected) { throw 'Invalid owner receipt' }
+} elseif (!$install.standardUser) { throw 'Expected a standard-user installation' }
 if (!$install.passed -or !$install.installed -or !$install.removed -or $install.stage -cne 'finished' -or
     !$install.registrationAbsent -or !$install.directoryAbsent -or $install.exit_i -ne 0 -or $install.exit_x -ne 0 -or
+    !$install.profilePreserved -or !$install.occupiedRejected -or !$install.fixtureRemoved -or
+    !$install.shortcutVerified -or !$install.shortcutRemoved -or !$install.foreignShortcutPreserved -or
+    $install.exit_menu_i -ne 1603 -or
+    $install.exit_profile_i -ne 0 -or $install.exit_profile_x -ne 0 -or $install.exit_occupied_i -ne 1603 -or
+    $install.profileSha256 -notmatch '^[a-f0-9]{64}$' -or $install.gitHead -cne $head -or
     $install.architecture -ine $arch -or $install.statuses.Count -ne 2 -or $install.msiSha256 -ine $built.msiSha256 -or
     $install.packageSha256 -ine $pins.PackageSha256 -or $install.sourceSha256 -ine $pins.SourceSha256) {
     throw 'Missing MSI installation, status or removal evidence'
 }
-Copy-Item -LiteralPath "$scratch/msi-basic.json","$root/native-reference/reference.json",$msi.FullName -Destination $package
 $msiSource = & "$PSScriptRoot/export-rust-msi-source.ps1" @pins -MsiPath $msi.FullName -MsiSha256 $built.msiSha256 -OutputDirectory $package -PassThru
 if (!$msiSource.reproduced -or $msiSource.rebuiltSha256 -ine $built.msiSha256 -or
+    $msiSource.gitHead -cne $head -or $msiSource.architecture -ine $arch -or
+    $msiSource.packageSha256 -ine $pins.PackageSha256 -or $msiSource.sourceSha256 -ine $pins.SourceSha256 -or
     $msiSource.msiSha256 -ine $built.msiSha256 -or $msiSource.sourcePath -notlike '*-msi-source.zip' -or
     $msiSource.sha256 -ine (Get-FileHash -LiteralPath $msiSource.sourcePath).Hash) {
     throw 'Invalid MSI build source or non-reproducible MSI'
 }
+$msiSource | Select-Object gitHead,architecture,packageSha256,sourceSha256,msiSha256,rebuiltSha256,reproduced,fileCount,sha256 |
+    ConvertTo-Json | Set-Content -LiteralPath "$package/msi-source.json" -Encoding utf8NoBOM
 $pairs = Join-Path $package 'pairs'
 $null = New-Item -ItemType Directory -Path $pairs
 foreach ($file in 'manifest','stand-noise-v1','thresholds-v1','c-rust') {

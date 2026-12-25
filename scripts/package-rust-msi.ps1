@@ -183,6 +183,7 @@ try {
         sourceInventorySha256=$manifest.sourceSha256; msiPath=$msi; msiSha256=$digest
         cabinetSha256=$cabHash; productCode=$layout.productCode; packageCode=$layout.packageCode
         upgradeCode=$layout.upgradeCode; directory=$layout.directory; tableCount=$layout.tables.Count
+        menuDirectory=$layout.menuDirectory; shortcutName=$layout.shortcutName
         files=@($manifest.files | Where-Object path -CLike 'app/*')
         signed=$false; productionReady=$false; autoUpdate=$false
     }
