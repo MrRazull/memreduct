@@ -1,0 +1,175 @@
+name: Complete preview acceptance
+on:
+  push:
+    branches: [codex/rust-windows-preview]
+    paths: ['.github/workflows/preview-recheck.yml']
+
+permissions:
+  contents: read
+  actions: read
+
+# Finish the interrupted standard-user suite on the original release images.
+# No memory cleanup, benchmark trial or rebuild of the Rust applications.
+jobs:
+  acceptance:
+    if: >-
+      github.repository == 'MrRazull/memreduct' &&
+      github.event.repository.private == false &&
+      github.event_name == 'push' && github.event.forced == false &&
+      github.event.before == 'c5e393526fbc2bbfbd2db3f3b2a7c1bb64916aba' &&
+      github.event.after == github.sha && github.run_attempt == 1
+    name: Verify packaged ${{ matrix.arch }} preview
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    env:
+      MR_ARCH: ${{ matrix.arch }}
+      MR_PUSH_BASE: ${{ github.event.before }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        id: checkout
+        # Source ZIPs and manifests must hash the exact committed bytes on both runners.
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          # verify-pins also checks ancestry against the original C snapshot.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Install pinned native Rust toolchain
+        shell: pwsh
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          $pin = [regex]::Match((Get-Content 'rust/rust-toolchain.toml' -Raw), '(?m)^channel\s*=\s*"([0-9.]+)"')
+          if (-not $pin.Success) { throw 'Cannot read Rust toolchain pin' }
+          $toolchain = "$($pin.Groups[1].Value)-$env:RUST_TARGET"
+          Write-Host "OS $([Environment]::OSVersion.Version), native $([Runtime.InteropServices.RuntimeInformation]::OSArchitecture), pwsh $([Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)"
+          rustup toolchain install $toolchain --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV
+      - name: Check the hosted taskbar with the Windows SDK
+        shell: pwsh
+        env:
+          MR_HOST_TYPE: ${{ runner.environment }}
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'native-tray-probe.exe'
+          $obj = Join-Path $env:RUNNER_TEMP 'native-tray-probe.obj'
+          cl.exe /nologo /W4 /O2 /MT "/Fo$obj" "/Fe$exe" tests/hosted_tray.c user32.lib shell32.lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/prepare-hosted-desktop.ps1
+      - name: Fetch application, source and PE report from the verified run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52180518873
+          name: memreduct-rs-preview-${{ matrix.arch }}
+          path: ${{ runner.temp }}/recheck-preview
+      - name: Fetch the original symbols
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52180518873
+          name: memreduct-rs-symbols-${{ matrix.arch }}
+          path: ${{ runner.temp }}/recheck-symbols
+      - name: Verify the original package, source, executable and symbol digests
+        id: native
+        shell: pwsh
+        env:
+          MR_HOST_TYPE: ${{ runner.environment }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: ./scripts/prepare-preview-recheck.ps1 -Architecture $env:MR_ARCH
+      - name: Reproduce native C reference and test C core
+        id: reference
+        shell: pwsh
+        env:
+          MR_HOST_TYPE: ${{ runner.environment }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          ./scripts/build-hosted-reference.ps1 -Architecture $env:MR_ARCH
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "ReferenceSha256=$((Get-FileHash -LiteralPath (Join-Path $env:RUNNER_TEMP 'native-reference/reference.json')).Hash)" >> $env:GITHUB_OUTPUT
+      - name: Check desktop, C and Rust CLI, MSI installation and removal under a temporary standard user
+        id: isolated
+        shell: pwsh
+        timeout-minutes: 12
+        env:
+          MR_HOST_TYPE: ${{ runner.environment }}
+          MR_PACKAGE_SHA: ${{ steps.native.outputs.PackageSha256 }}
+          MR_SOURCE_SHA: ${{ steps.native.outputs.SourceSha256 }}
+          MR_PE_SHA: ${{ steps.native.outputs.PeSha256 }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          MR_STANDARD_USER_TEST: once
+          MR_CLI_SHA: ${{ steps.native.outputs.CliSha256 }}
+          MR_GUI_SHA: ${{ steps.native.outputs.GuiSha256 }}
+          MR_REFERENCE_SHA: ${{ steps.reference.outputs.ReferenceSha256 }}
+        run: ./scripts/test-hosted-basic-user.ps1
+      - name: Verify installer inputs and acceptance receipts
+        id: verify
+        shell: pwsh
+        env:
+          MR_PACKAGE_SHA: ${{ steps.native.outputs.PackageSha256 }}
+          MR_SOURCE_SHA: ${{ steps.native.outputs.SourceSha256 }}
+          MR_PE_SHA: ${{ steps.native.outputs.PeSha256 }}
+          MR_REFERENCE_SHA: ${{ steps.reference.outputs.ReferenceSha256 }}
+          MR_MSI_SHA: ${{ steps.isolated.outputs.MsiSha256 }}
+          MR_RECIPE_SHA: ${{ steps.isolated.outputs.RecipeSha256 }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'memreduct-rs-preview-package'
+          $pins = @{
+            Architecture=$env:MR_ARCH; Commit=$env:MR_PUSH_BASE
+            PackageDirectory=$package; BuildDirectory=Join-Path $env:RUNNER_TEMP 'memreduct-rs-build'
+            PackageSha256=$env:MR_PACKAGE_SHA; SourceSha256=$env:MR_SOURCE_SHA; PeSha256=$env:MR_PE_SHA
+          }
+          $verified = ./scripts/test-rust-ci-pins.ps1 @pins -Hosted
+          if ($verified.MsiSha256 -ine $env:MR_MSI_SHA -or $verified.RecipeSha256 -ine $env:MR_RECIPE_SHA -or
+              (Get-FileHash -LiteralPath (Join-Path $package 'reference.json')).Hash -ine $env:MR_REFERENCE_SHA) {
+            throw 'Mismatched acceptance evidence'
+          }
+      - name: Archive the exact verified inputs, MSI, build recipe and receipts
+        id: evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: acceptance-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/memreduct-rs-preview-package/*.zip
+            ${{ runner.temp }}/memreduct-rs-preview-package/pe-report.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/desktop-locales-*.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/desktop-uia-*.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/desktop-basic.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/worker-latency.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/reference.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/pairs/*.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/msi-basic.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/msi-owner.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/msi-source.json
+            ${{ runner.temp }}/memreduct-rs-preview-package/*.msi
+          if-no-files-found: error
+          retention-days: 7
+      - name: Require artifact receipt
+        shell: pwsh
+        env:
+          MR_ARTIFACT: ${{ steps.evidence.outputs.artifact-id }}
+          MR_DIGEST: ${{ steps.evidence.outputs.artifact-digest }}
+        run: |
+          if ($env:MR_ARTIFACT -notmatch '^[1-9][0-9]*$' -or $env:MR_DIGEST -notmatch '^(sha256:)?[0-9a-f]{64}$') {
+            throw 'Missing verified acceptance artifact receipt'
+          }

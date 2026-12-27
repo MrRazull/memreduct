@@ -9,10 +9,15 @@ param([switch]$Worker)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$base = '3e5e4c12706c7a35d015f6cdc598e1536a035772'
+# A single child commit can finish the interrupted standard-user suite on
+# the exact unsigned packages from this parent. Never rebuild either EXE.
+$base = 'c5e393526fbc2bbfbd2db3f3b2a7c1bb64916aba'
+$packageRun = '52180518873'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:MR_HOST_TYPE -cne 'github-hosted' -or
     $env:MR_STANDARD_USER_TEST -cne 'once' -or $env:GITHUB_REPOSITORY -cne 'MrRazull/memreduct' -or
     $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_RUN_ATTEMPT -cne '1' -or
+    $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$' -or $env:GITHUB_SHA -ceq $base -or
+    $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]+$' -or $env:GITHUB_RUN_ID -ceq $packageRun -or
     $env:MR_PUSH_BASE -cne $base -or $env:RUNNER_OS -cne 'Windows' -or
     $env:RUNNER_ARCH -cnotin 'X64','ARM64' -or $env:RUNNER_ARCH -ine $env:MR_ARCH -or
     $env:RUNNER_ARCH -ine [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -or
@@ -20,10 +25,36 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:MR_HOST_TYPE -cne '
     $env:GITHUB_REF -cne 'refs/heads/codex/rust-windows-preview') {
     throw 'Only supported on GitHub-hosted Windows runners'
 }
+$expected = @{
+    x64 = @{
+        app='75944b37abdf5761c83e5c6621069d1812ce9440298809df79bf835d379fab33'
+        source='2a089c3098c3b3ff59c92fe85f222c9d16c73bc403afa5a9698685e68ce05885'
+        pe='2c2be938d61d503baa8656d26643fca34fa5f33992f277712dd87a41e6230663'
+    }
+    arm64 = @{
+        app='83be42f98e7275ec60b782deb492fc99d02c9163918876a6a6c1bbb6b2466973'
+        source='88de1999d1c0eae7b6cb524f15710b873bea1a1e17cda2fc480a795da35e066e'
+        pe='54b27f23a45b5d90d7fbbd891c560096fe0b156d9c64c994766371487d7b93ed'
+    }
+}[$env:MR_ARCH]
+if ($env:MR_SOURCE_SHA -ine $expected.source -or
+    ($Worker -and $env:MR_APP_SHA -ine $expected.app) -or
+    (!$Worker -and ($env:MR_PACKAGE_SHA -ine $expected.app -or $env:MR_PE_SHA -ine $expected.pe))) {
+    throw 'Only the original application, source and PE evidence are authorized'
+}
 . (Join-Path $PSScriptRoot 'memreduct-paths.ps1')
 $root = Get-MrCanonicalPath $env:RUNNER_TEMP
 if ((Get-MrCanonicalPath ([IO.Path]::GetTempPath())).TrimEnd('\') -ine $root.TrimEnd('\')) {
     throw 'Expected the isolated runner temp directory'
+}
+if ($Worker) {
+    if ((Split-Path -Leaf $root) -cnotmatch '^mr-user-[a-f0-9]{32}$' -or
+        (Get-MrCanonicalPath $PSScriptRoot) -ine (Join-Path $root 'scripts')) {
+        throw 'Unexpected standard-user fixture'
+    }
+} elseif ((Split-Path -Leaf $root) -cne '_temp' -or $env:MR_TEST_SID -or
+    (Get-MrCanonicalPath $PSScriptRoot) -ine (Join-Path (Get-MrCanonicalPath $env:GITHUB_WORKSPACE) 'scripts')) {
+    throw 'Unexpected hosted owner workspace'
 }
 $package = Get-MrCanonicalPath (Join-Path $root 'memreduct-rs-preview-package')
 $gui = Get-MrCanonicalPath (Join-Path $root 'memreduct-rs-build/gui/memreduct-rs-gui.exe')
@@ -49,6 +80,7 @@ foreach ($file in $locales,$uia,$result,"$result.tmp") {
 if ($Worker) {
     $report = [ordered]@{
         schema='memreduct-hosted-standard/1'; stage='token'; passed=$false
+        packageCommit=$base; packageRun=$packageRun; testCommit=$env:GITHUB_SHA; testRun=$env:GITHUB_RUN_ID
         os=[string][Runtime.InteropServices.RuntimeInformation]::OSArchitecture
         elevated=$null; administrator=$null; system=$null; expectedIdentity=$false
         suites=@()
@@ -70,7 +102,15 @@ if ($Worker) {
             throw 'Windows did not provide the requested standard user token'
         }
         $report.stage = 'locales'
-        & (Join-Path $PSScriptRoot 'test-rust-desktop-locales.ps1') -Exe $gui -ReportPath $locales
+        $workerApp = Join-Path $package $env:MR_APP_ZIP
+        if ((Get-MrCanonicalPath $workerApp) -ine $workerApp -or
+            (Split-Path -Parent $workerApp) -ine $package -or $workerApp -cnotmatch '\.zip$' -or
+            (Get-FileHash -LiteralPath $workerApp).Hash -ine $expected.app -or
+            (Get-FileHash -LiteralPath ($workerApp -creplace '\.zip$','-source.zip')).Hash -ine $expected.source) {
+            throw 'Unexpected standard-user application or sources'
+        }
+        $localeArgs = @{ Exe=$gui; ReportPath=$locales; PackagePath=$workerApp; Commit=$base }
+        & (Join-Path $PSScriptRoot 'test-rust-desktop-locales.ps1') @localeArgs
         $report.stage = 'uia'
         & (Join-Path $PSScriptRoot 'test-rust-uia-isolated.ps1') -Exe $gui -ReportPath $uia
         if ($LASTEXITCODE) { throw 'Isolated UIA probe failed' }
@@ -111,7 +151,7 @@ if ($Worker) {
         $report.stage = 'MSI'
         $msiArgs = @{
             Architecture=$report.os.ToLowerInvariant()
-            PackagePath=(Join-Path $package $env:MR_APP_ZIP)
+            PackagePath=$workerApp
             PackageSha256=$env:MR_APP_SHA
             SourceSha256=$env:MR_SOURCE_SHA
             MsiPath=(Join-Path $package $env:MR_MSI_FILE)
@@ -135,7 +175,7 @@ $push = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
 $head = git rev-parse HEAD
 $parents = @((git cat-file -p HEAD) -cmatch '^parent [0-9a-f]{40}$')
 if ($LASTEXITCODE -or $head -cne $env:GITHUB_SHA -or $push.after -cne $head -or $env:MR_PUSH_BASE -cne $base -or
-    $push.before -cne $base -or $push.ref -cne $env:GITHUB_REF -or $push.forced -or
+    $push.before -cne $base -or $push.ref -cne $env:GITHUB_REF -or $push.forced -or $push.created -or $push.deleted -or
     $parents.Count -ne 1 -or $parents[0] -cne "parent $base" -or
     $env:RUNNER_ARCH -cnotin 'X64','ARM64' -or
     $env:RUNNER_ARCH -ine [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -or
@@ -143,23 +183,31 @@ if ($LASTEXITCODE -or $head -cne $env:GITHUB_SHA -or $push.after -cne $head -or 
     throw 'Unexpected revision or runner'
 }
 . "$PSScriptRoot/rust-preview-artifacts.ps1"
+$checkout = Split-Path -Parent $PSScriptRoot
+$sourceSet = @(Get-MrRustSources $checkout)
+if ((Get-MrSourceHash $sourceSet) -cne 'e54a0fe69dad9e0c77afbb23ab51e26a7fffbd6123940fac0e9c84eaa4434995') {
+    throw 'The preview source inventory must still match the original package'
+}
 $zip = @(Get-ChildItem -LiteralPath $package -File -Filter '*.zip' | Where-Object Name -NotLike '*-source.zip')
 if ($zip.Count -ne 1) {throw 'Expected one native preview archive'}
 $app = $zip[0]
 $source = Get-Item -LiteralPath ($app.FullName -creplace '\.zip$','-source.zip')
 $arch = $env:RUNNER_ARCH.ToLowerInvariant()
 $checkPins = @{
-    Architecture=$arch; Commit=$head; BuildDirectory=Join-Path $root 'memreduct-rs-build'
+    Architecture=$arch; Commit=$base; BuildDirectory=Join-Path $root 'memreduct-rs-build'
     PackageDirectory=$package; PackageSha256=$env:MR_PACKAGE_SHA; SourceSha256=$env:MR_SOURCE_SHA
     PeSha256=$env:MR_PE_SHA
 }
-$null = & "$PSScriptRoot/test-rust-ci-pins.ps1" @checkPins
+$verified = & "$PSScriptRoot/test-rust-ci-pins.ps1" @checkPins
+if ($verified.cliSha256 -ine $env:MR_CLI_SHA -or $verified.guiSha256 -ine $env:MR_GUI_SHA) {
+    throw 'Staged images do not match the original package'
+}
 $pins = @{
     Architecture=$arch; PackagePath=$app.FullName; PackageSha256=$env:MR_PACKAGE_SHA
     SourceSha256=$env:MR_SOURCE_SHA
 }
 $built = & "$PSScriptRoot/package-rust-msi.ps1" @pins -OutputDirectory "$root/native-msi" -PassThru
-if (!$built.msiSha256 -or $built.gitDirty -or $built.gitHead -cne $head) {throw 'Unexpected MSI source'}
+if (!$built.msiSha256 -or $built.gitDirty -or $built.gitHead -cne $base) {throw 'Unexpected MSI source'}
 $msi = Get-Item -LiteralPath $built.msiPath
 # Smoke needs the same Windows identity as the taskbar. The standard desktop,
 # UIA, CLI and per-user MSI probes use the separate account below.
@@ -182,8 +230,7 @@ foreach ($script in 'test-hosted-basic-user.ps1','test-rust-desktop-locales.ps1'
     'test-native-cli-pairs.ps1','package-rust-msi.ps1','test-rust-msi-hosted.ps1') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination (Join-Path $homeDir 'scripts')
 }
-$checkout = Split-Path -Parent $PSScriptRoot
-$files = @((Get-MrRustSources $checkout).path) + @('src/app.h','tests/cli-contract.ps1','packaging/rust-msi/Database.cs','packaging/rust-msi/Layout.ps1')
+$files = @($sourceSet.path) + @('src/app.h','tests/cli-contract.ps1','packaging/rust-msi/Database.cs','packaging/rust-msi/Layout.ps1')
 foreach ($file in $files) {
     $target = Join-Path $homeDir $file
     $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $target))
@@ -195,7 +242,7 @@ foreach ($file in 'first/memreduct.exe','reference.json','cli_pairs.exe') {
 foreach ($f in $app,$source,$msi) {
     Copy-Item -LiteralPath $f.FullName -Destination $scratch
 }
-foreach ($file in 'gui/memreduct-rs-gui.exe','gui/build-info.json','cli/memreduct-rs.exe') {
+foreach ($file in 'gui/memreduct-rs-gui.exe','cli/memreduct-rs.exe') {
     $rel = "memreduct-rs-build/$file"
     Copy-Item -LiteralPath (Join-Path $root $rel) -Destination (Join-Path $homeDir $rel)
 }
@@ -235,7 +282,7 @@ try {
     $start.Environment.Clear()
     foreach ($key in 'SystemRoot','windir','ComSpec','SystemDrive','ProgramData','ProgramFiles','OS','PROCESSOR_ARCHITECTURE',
         'GITHUB_ACTIONS','MR_HOST_TYPE','MR_STANDARD_USER_TEST','GITHUB_REPOSITORY','GITHUB_REF','GITHUB_EVENT_NAME','GITHUB_RUN_ATTEMPT',
-        'MR_PUSH_BASE','MR_ARCH','MR_CLI_SHA','MR_GUI_SHA','MR_REFERENCE_SHA',
+        'GITHUB_SHA','GITHUB_RUN_ID','MR_PUSH_BASE','MR_ARCH','MR_CLI_SHA','MR_GUI_SHA','MR_REFERENCE_SHA',
         'RUNNER_TRACKING_ID','RUNNER_ARCH','RUNNER_OS') {
         $start.Environment[$key] = [Environment]::GetEnvironmentVariable($key)
     }
@@ -273,6 +320,8 @@ $check = Get-Content -Raw -LiteralPath $receipt | ConvertFrom-Json
 Write-Host ($check | Select-Object os,elevated,administrator,system,expectedIdentity,stage,suites,passed |
     ConvertTo-Json -Depth 4 -Compress)
 if ($exitCode -or !$check.passed -or !$check.expectedIdentity -or $check.stage -cne 'finished' -or $check.elevated -ne $false -or
+    $check.packageCommit -cne $base -or $check.packageRun -cne $packageRun -or
+    $check.testCommit -cne $head -or $check.testRun -cne $env:GITHUB_RUN_ID -or
     $check.system -ne $false -or $check.administrator -ne $false -or $check.suites.Count -ne 2 -or
     $check.guiSha256 -ine (Get-FileHash -LiteralPath $gui).Hash -or
     $check.cliSha256 -ine (Get-FileHash -LiteralPath $cli).Hash) {
@@ -292,7 +341,7 @@ if ($install.policyRejected) {
         $install.stage -cne 'policyRejected' -or !$install.standardUser -or $install.exit_i -ne 1625 -or
         $install.passed -or $install.installed -or $install.removed -or $install.statuses.Count -or $null -ne $install.guiLaunch -or
         !$install.registrationAbsent -or !$install.directoryAbsent -or !$install.shortcutRemoved -or
-        $install.msiSha256 -ine $built.msiSha256 -or $install.gitHead -cne $head) {
+        $install.msiSha256 -ine $built.msiSha256 -or $install.gitHead -cne $base) {
         throw 'Unexpected MSI policy rejection'
     }
     Write-Host 'Server 2022 refused unmanaged installation (1625). Testing the original disposable owner separately.'
@@ -311,7 +360,7 @@ if (!$install.passed -or !$install.installed -or !$install.removed -or $install.
     @($install.statuses | Where-Object { $_.exitCode -ne 0 -or $_.elevated -ne $install.elevated }).Count -or
     $install.exit_menu_i -ne 1603 -or
     $install.exit_profile_i -ne 0 -or $install.exit_profile_x -ne 0 -or $install.exit_occupied_i -ne 1603 -or
-    $install.profileSha256 -notmatch '^[a-f0-9]{64}$' -or $install.gitHead -cne $head -or
+    $install.profileSha256 -notmatch '^[a-f0-9]{64}$' -or $install.gitHead -cne $base -or
     $install.architecture -ine $arch -or $install.statuses.Count -ne 2 -or $install.msiSha256 -ine $built.msiSha256 -or
     $install.packageSha256 -ine $pins.PackageSha256 -or $install.sourceSha256 -ine $pins.SourceSha256) {
     throw 'Missing MSI installation, status or removal evidence'
@@ -327,7 +376,7 @@ if (!$opened.passed -or $opened.pid -le 0 -or !$opened.imageVerified -or !$opene
 Write-Host "PASS installed GUI, main window, F2, five settings tabs and normal exit (elevated=$($opened.elevated))"
 $msiSource = & "$PSScriptRoot/export-rust-msi-source.ps1" @pins -MsiPath $msi.FullName -MsiSha256 $built.msiSha256 -OutputDirectory $package -PassThru
 if (!$msiSource.reproduced -or $msiSource.rebuiltSha256 -ine $built.msiSha256 -or
-    $msiSource.gitHead -cne $head -or $msiSource.architecture -ine $arch -or
+    $msiSource.gitHead -cne $base -or $msiSource.architecture -ine $arch -or
     $msiSource.packageSha256 -ine $pins.PackageSha256 -or $msiSource.sourceSha256 -ine $pins.SourceSha256 -or
     $msiSource.msiSha256 -ine $built.msiSha256 -or $msiSource.sourcePath -notlike '*-msi-source.zip' -or
     $msiSource.sha256 -ine (Get-FileHash -LiteralPath $msiSource.sourcePath).Hash) {

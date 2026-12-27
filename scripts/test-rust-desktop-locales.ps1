@@ -3,7 +3,8 @@
 .SYNOPSIS
     Exercises language Apply in an ordinary native Rust Release GUI under TEMP.
 .DESCRIPTION
-    Use the GUI output of build-rust.ps1 with its adjacent build-info.json.
+    Use build-rust.ps1 output and its build-info.json, or provide the original
+    application ZIP and its pinned commit to verify the shipped EXE and catalog.
     The runner copies the same bin/memreduct.lng that package-rust-preview.ps1
     ships, then records exact Unicode captions and dashboard labels, the
     saved Language, RTL bits, and the live native tray popup entries.
@@ -11,7 +12,9 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [Parameter(Mandatory)][string]$ReportPath
+    [Parameter(Mandatory)][string]$ReportPath,
+    [string]$PackagePath,
+    [ValidatePattern('^[0-9a-f]{40}$')][string]$Commit
 )
 
 Set-StrictMode -Version Latest
@@ -291,8 +294,8 @@ function New-TrayMenuEntry(
     return $entry
 }
 
-function Get-ExpectedTrayPopupEntries($Labels) {
-    # C tray menu order, with a portable profile containing only 0x01 and 0x80.
+function Get-ExpectedTrayPopupEntries($Labels, [string]$Language) {
+    # Preview tray menu with a portable profile containing only 0x01 and 0x80.
     # Ordinary-token regions and numeric presets are disabled. Both triggers are off.
     $separator = New-TrayMenuEntry
     $regions = @(
@@ -319,14 +322,21 @@ function Get-ExpectedTrayPopupEntries($Labels) {
             New-TrayMenuEntry (3000 + $value) "$value min." $false $false
         }
     )
+    $russian = $Language -ceq 'Русский'
+    $plan = if ($russian) { 'План очистки…' } else { 'Cleanup plan…' }
+    $areas = if ($russian) { 'Области в профиле' } elseif ($Language -ceq 'English') { 'Saved memory areas' } else { $Labels['014'] }
+    $watch = if ($russian) { 'Наблюдать за правилами без автоочистки' } else { 'Observe rules without auto cleanup' }
+    $pause = if ($russian) { 'Приостановить автоочистку' } else { 'Pause auto cleanup' }
     @(
         New-TrayMenuEntry 164 $Labels['012']
         $separator
-        New-TrayMenuEntry 165 ($Labels['017'] + '...')
+        New-TrayMenuEntry 165 $plan
         $separator
-        New-TrayMenuEntry -Label $Labels['014'] -Children $regions
+        New-TrayMenuEntry -Label $areas -Children $regions
         New-TrayMenuEntry -Label $Labels['015'] -Children $threshold
         New-TrayMenuEntry -Label $Labels['016'] -Children $interval
+        New-TrayMenuEntry 206 $watch
+        New-TrayMenuEntry 207 $pause
         $separator
         New-TrayMenuEntry 168 ($Labels['004'] + '...')
         $separator
@@ -340,6 +350,7 @@ function Get-ExpectedTrayPopupEntries($Labels) {
 function Get-LocaleResult([string]$Language, $Expected, [string]$ExpectedSaved, [int]$ExpectedStyle, [string]$Phase) {
     $russian = $Language -ceq 'Русский'
     $physical = if ($russian) { 'Оперативная память' } else { $Expected['018'] }
+    $pagefile = if ($russian) { 'Файл подкачки на диске' } elseif ($Language -ceq 'English') { 'Pagefile on disk' } else { $Expected['019'] }
     $cache = if ($russian) { 'Системный кэш' } elseif ($Language -ceq 'English') { 'System cache' } else { $Expected['020'] }
     $actual = [ordered]@{
         elevate = [MemReductDesktopLocaleTest]::Caption($elevate, $process.Id)
@@ -365,9 +376,9 @@ function Get-LocaleResult([string]$Language, $Expected, [string]$ExpectedSaved, 
             settingsRtlStyle = $ExpectedStyle
             settingsWindowCaption = "Mem Reduct (Rust Preview) • $($Expected['004'])"
             saved = $ExpectedSaved
-            memoryGroups = @($physical, $Expected['019'], $cache,
+            memoryGroups = @($physical, $pagefile, $cache,
                 $(if ($russian) { 'Выделено системой' } else { 'System commit' }))
-            trayPopup = @(Get-ExpectedTrayPopupEntries $Expected)
+            trayPopup = @(Get-ExpectedTrayPopupEntries $Expected $Language)
         }
         actual = $actual
         failedFields = @()
@@ -395,16 +406,41 @@ $exeFull = Get-MrCanonicalPath $Exe
 $localeFile = Get-MrCanonicalPath (Join-Path $PSScriptRoot '../bin/memreduct.lng')
 $exeSha = (Get-FileHash -LiteralPath $exeFull -Algorithm SHA256).Hash
 $localeSha = (Get-FileHash -LiteralPath $localeFile -Algorithm SHA256).Hash
-$build = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $exeFull) 'build-info.json') -Raw | ConvertFrom-Json
 $nativeTarget = switch ([string][Runtime.InteropServices.RuntimeInformation]::OSArchitecture) {
     'X64' { 'x86_64-pc-windows-msvc' }
     'Arm64' { 'aarch64-pc-windows-msvc' }
     default { throw 'The desktop locale matrix requires native Windows x64 or ARM64.' }
 }
-if (-not $build.success -or $build.component -cne 'gui' -or $build.profile -cne 'Release' -or
-    $build.target -cne $nativeTarget -or ($build.features -join ',') -cne 'gui' -or
-    $build.artifact.sha256 -ine $exeSha) {
-    throw "-Exe must match a successful ordinary Release GUI build for $nativeTarget recorded in build-info.json."
+if ([bool]$PackagePath -ne [bool]$Commit) { throw 'Supply the package and its expected commit together.' }
+if ($PackagePath) {
+    $zip = [IO.Compression.ZipFile]::OpenRead((Get-MrCanonicalPath $PackagePath))
+    try {
+        function Read-MrUniqueEntry([string]$Name) {
+            $entries = @($zip.Entries | Where-Object FullName -CEQ $Name)
+            if ($entries.Count -ne 1 -or $entries[0].Length -gt 8MB) { throw "Invalid package entry $Name" }
+            return $entries[0].Open()
+        }
+        $reader = [IO.StreamReader]::new((Read-MrUniqueEntry 'manifest.json'))
+        try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+        $image = $manifest.buildInfo.gui
+        if ($manifest.schema -ne 2 -or $manifest.gitDirty -or $manifest.gitHead -cne $Commit -or
+            $image.cargoProfile -cne 'release' -or $image.target -cne $nativeTarget -or
+            ($image.features -join ',') -cne 'gui' -or $image.binary -cne 'memreduct-rs-gui.exe' -or
+            $image.artifactSha256 -ine $exeSha) { throw 'Unexpected GUI release manifest' }
+        foreach ($entry in @{'app/memreduct-rs-gui.exe'=$exeSha; 'app/memreduct.lng'=$localeSha}.GetEnumerator()) {
+            $stream = Read-MrUniqueEntry $entry.Key
+            try {
+                if ((Get-FileHash -InputStream $stream).Hash -ine $entry.Value) { throw "Package mismatch for $($entry.Key)" }
+            } finally { $stream.Dispose() }
+        }
+    } finally { $zip.Dispose() }
+} else {
+    $build = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $exeFull) 'build-info.json') -Raw | ConvertFrom-Json
+    if (-not $build.success -or $build.component -cne 'gui' -or $build.profile -cne 'Release' -or
+        $build.target -cne $nativeTarget -or ($build.features -join ',') -cne 'gui' -or
+        $build.artifact.sha256 -ine $exeSha) {
+        throw "-Exe must match a successful ordinary Release GUI build for $nativeTarget recorded in build-info.json."
+    }
 }
 
 # English is embedded from src/resource.rc and has no section in memreduct.lng.
@@ -448,8 +484,9 @@ $report = [ordered]@{
     executableSha256 = $exeSha
     localeFile = $localeFile
     localeSha256 = $localeSha
-    target = $build.target
-    profile = $build.profile
+    target = $nativeTarget
+    profile = 'Release'
+    packageCommit = $Commit
     pid = $null
     elevated = $null
     comboItems = @()
@@ -558,7 +595,10 @@ try {
     [MemReductDesktopTest]::Post($main, $wmCommand, $exitId, $process.Id)
     if (-not $process.WaitForExit($timeoutMs) -or $process.ExitCode -ne 0) { throw 'Preview did not exit cleanly.' }
     $failures = @($report.cases | Where-Object { -not $_.passed })
-    if ($failures.Count) { throw "$($failures.Count) locale checks failed. See $reportFile." }
+    if ($failures.Count) {
+        $fields = @($failures | ForEach-Object { $_.failedFields } | Sort-Object -Unique)
+        throw "$($failures.Count) locale checks failed in $($fields -join ', '). See $reportFile."
+    }
     $report.passed = $true
 }
 catch {

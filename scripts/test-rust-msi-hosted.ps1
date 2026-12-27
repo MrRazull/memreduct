@@ -596,7 +596,7 @@ try {
     }
     $receipt = & (Join-Path $PSScriptRoot 'package-rust-msi.ps1') @inputs -VerifyOnly -PassThru
     if ($receipt.msiSha256 -ine $MsiSha256 -or $receipt.packageSha256 -ine $PackageSha256 -or
-        ($HostedOwner -and ($receipt.gitHead -cne $head -or $receipt.gitDirty)) -or
+        ($HostedOwner -and ($receipt.gitHead -cne $env:MR_PUSH_BASE -or $receipt.gitDirty)) -or
         $receipt.sourceSha256 -ine $SourceSha256 -or $receipt.directory -cne "Mem Reduct Rust Preview $($report.architecture)" -or
         $receipt.productCode -cnotmatch '^\{[A-F0-9-]{36}\}$' -or $receipt.signed -or $receipt.productionReady) {
         throw 'Missing or inconsistent MSI verification result'
