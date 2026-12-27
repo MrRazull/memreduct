@@ -750,7 +750,7 @@ impl PreviewText {
             ),
             ConfirmCleanup => ("Start cleanup", "Начать очистку"),
             PlanFailed => ("Cannot display the cleanup plan", "Не удалось показать план очистки"),
-            Details => ("Details", "Подробнее"),
+            Details => ("Result", "Итог"),
             CleanupResult => ("Cleanup result", "Результат очистки"),
             ResultSaveFailed => ("Save failed", "Сбой записи"),
             NeedsAdministrator => (

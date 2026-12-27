@@ -84,6 +84,12 @@ public static class PreviewInput {
     public static bool Rtl(IntPtr hwnd) => (GetWindowLong(hwnd, -20) & 0x00402000) == 0x00402000;
     public static bool LayoutRtl(IntPtr hwnd) => (GetWindowLong(hwnd, -20) & 0x00400000) != 0;
     public static bool TabStop(IntPtr hwnd) => (GetWindowLong(hwnd, -16) & 0x00010000) != 0;
+    public static void CompareDraft(IntPtr parent, IntPtr button, int pid) {
+        if (Thread(parent, pid) != Thread(button, pid) || GetDlgCtrlID(button) != 205 ||
+            Text(button, pid) != "Compare commands…")
+            throw new InvalidOperationException("Not the compare button");
+        if (!PostMessageW(button, 0x00F5, UIntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
+    }
     public static void OpenPlan(IntPtr parent, IntPtr button, int pid, string expected) {
         if (Thread(parent, pid) != Thread(button, pid) || GetDlgCtrlID(button) != 203 ||
             Text(parent, pid) != "Mem Reduct (Rust Preview)" || Text(button, pid) != expected ||
@@ -449,7 +455,7 @@ if ($Diagnostics) {
     $report.exits = 0
     $report.checks = [ordered]@{}
     $report.controls = [Collections.Generic.List[object]]::new()
-    $diagnosticFile = [IO.Path]::ChangeExtension($profileFile, 'diagnostics.jsonl')
+    $diagnosticFile = [IO.Path]::ChangeExtension($profileFile, 'diagnostics.v2.jsonl')
 }
 function Start-PreviewFixture([string]$Language, [string]$Mask) {
     [IO.File]::WriteAllLines($profileFile, @(
@@ -541,9 +547,56 @@ function Submit-DiagnosticSettings([int]$ExpectedState) {
 
 function Test-DiagnosticSettings {
     $report.stage = 'initial'
+    $previousLog = [IO.Path]::ChangeExtension($profileFile, 'diagnostics.jsonl')
+    if (Test-Path -LiteralPath $previousLog) { throw 'Expected an empty diagnostic fixture' }
+    [IO.File]::WriteAllText($previousLog, '{"schema":1,"event":"diagnostic_enabled"}' + [char]10)
+    $previousHash = (Get-FileHash -LiteralPath $previousLog).Hash
     Start-PreviewFixture 'English' '0x01'
     $original = [IO.File]::ReadAllLines($profileFile)
     Open-Settings
+    Select-Page 3
+    $watch = Get-Control 'Button' 205
+    $rules = [MemReductDesktopTest]::FindControl($main, 'Static', 1170)
+    Assert-DiagnosticCheck 'watchControl' ($rules -ne [IntPtr]::Zero -and [PreviewInput]::Text($watch,$process.Id) -ceq 'Observe rules')
+    $null = [MemReductDesktopTest]::SendAndWait($settings,0x111,205,$process.Id,$watch,10000)
+    Assert-DiagnosticCheck 'observeOnly' ([PreviewInput]::Text($rules,$process.Id).StartsWith('Observe only') -and
+        [PreviewInput]::Text($watch,$process.Id) -ceq 'Stop observing' -and
+        (Get-FileHash -LiteralPath $profileFile).Hash -ceq $initialHash)
+    $detail = [MemReductDesktopTest]::FindControl($main, 'Static', 1171)
+    $low = Wait-For 'point observation of the Windows Low signal' {
+        $line = [PreviewInput]::Text($detail,$process.Id)
+        if ($line -cmatch ' · Low (on|off|error)$') { $Matches[1] }
+    }
+    $report.lowSignal = $low
+    Assert-DiagnosticCheck 'lowObserved' ($low -cin 'on','off')
+    $null = [MemReductDesktopTest]::SendAndWait($settings,0x111,205,$process.Id,$watch,10000)
+    Assert-DiagnosticCheck 'observeOff' ([PreviewInput]::Text($rules,$process.Id).StartsWith('Auto cleanup') -and
+        ![PreviewInput]::Text($detail,$process.Id).Contains(' · Low ') -and
+        (Get-FileHash -LiteralPath $profileFile).Hash -ceq $initialHash)
+    Select-Page 1
+    $compare = Get-Control 'Button' 205
+    Assert-DiagnosticCheck 'compareTool' ([PreviewInput]::Text($compare,$process.Id) -ceq 'Compare commands…')
+    # Form a draft of just the two operations excluded for automatic use.
+    # BM_SETCHECK changes only the draft; the displayed dialog must use it.
+    foreach ($id in 2307,2308,2304) {
+        $null = [MemReductDesktopTest]::Send((Get-Control 'Button' $id), 0xf1, [int]($id -ne 2304), $process.Id)
+    }
+    [PreviewInput]::CompareDraft($settings,$compare,$process.Id)
+    $dialog = Wait-For 'compare draft' {
+        $owned = [MemReductDesktopTest]::FindOwnedDialog($process.Id, $settings)
+        if ([MemReductDesktopTest]::IsWindowVisible($owned)) { $owned }
+    }
+    Assert-Equal ([PreviewInput]::Text($dialog,$process.Id)) 'Compare commands' 'Read-only comparison'
+    $items = [Windows.Automation.AutomationElement]::FromHandle($dialog).FindAll(
+        [Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+    $text = ($items | ForEach-Object { if ($_.Current.ProcessId -eq $process.Id) { $_.Current.Name } }) -join ' '
+    Assert-DiagnosticCheck 'draftCompared' ($text.Contains('Button · 0x18') -and $text.Contains('Hotkey · 0x18') -and
+        $text.Contains('Automatic · 0x00') -and $text.Contains('No automatic operations remain.') -and
+        [regex]::Matches($text, 'excluded from automatic cleanup').Count -eq 2)
+    [PreviewInput]::Key($dialog,$process.Id,0x1b)
+    $null = Wait-For 'dismissed comparison' { ![MemReductDesktopTest]::IsWindowVisible($dialog) }
+    Assert-DiagnosticCheck 'compareUnchanged' ((Get-FileHash -LiteralPath $profileFile).Hash -ceq $initialHash -and
+        [MemReductDesktopTest]::Send((Get-Control 'Button' 2304),0xf0,0,$process.Id) -eq 0)
     Test-DiagnosticControls 'English' 0
     Assert-DiagnosticCheck 'absentByDefault' (!(Test-Path -LiteralPath $diagnosticFile))
 
@@ -564,7 +617,7 @@ function Test-DiagnosticSettings {
     Assert-DiagnosticCheck 'oneLine' ($lines.Length -eq 1)
     $entry = $lines[0] | ConvertFrom-Json -AsHashtable
     Assert-DiagnosticCheck 'enabledEvent' (($entry.Keys | Sort-Object) -join ',' -ceq 'event,schema,unix_ms,version' -and
-        $entry.schema -is [long] -and $entry.schema -eq 1 -and $entry.event -ceq 'diagnostic_enabled' -and
+        $entry.schema -is [long] -and $entry.schema -eq 2 -and $entry.event -ceq 'diagnostic_enabled' -and
         $entry.unix_ms -is [long] -and $entry.unix_ms -ge $before -and $entry.unix_ms -le $after -and
         $entry.version -cmatch '^\d+\.\d+\.\d+[-+.a-zA-Z0-9]*$')
     $logHash = (Get-FileHash -LiteralPath $diagnosticFile).Hash
@@ -593,9 +646,39 @@ function Test-DiagnosticSettings {
     Open-Settings
     Test-DiagnosticControls 'Русский' 1
     Assert-DiagnosticCheck 'restartUnchangedLog' ((Get-FileHash -LiteralPath $diagnosticFile).Hash -ceq $logHash)
+    $report.stage = 'probe'
+    $test = Get-Control 'Button' 205
+    Assert-DiagnosticCheck 'testButton' ([PreviewInput]::Text($test,$process.Id) -ceq 'Проверить запись')
+    $hold = [IO.File]::Open($diagnosticFile, 'Open', 'Read', 'Read')
+    try {
+        $null = [MemReductDesktopTest]::SendAndWait($settings,0x111,205,$process.Id,$test,10000)
+        Assert-DiagnosticCheck 'lockedNoWrite' ((Get-FileHash -LiteralPath $diagnosticFile).Hash -ceq $logHash)
+    } finally { $hold.Dispose() }
+    # Check rejection of a partial tail and a full journal without losing
+    # either. Replace only files owned by this disposable fixture.
+    $originalBytes = [IO.File]::ReadAllBytes($diagnosticFile)
+    foreach ($case in 'incomplete','limit') {
+        $bytes = if ($case -eq 'incomplete') { $originalBytes[0..($originalBytes.Length - 2)] }
+                 else { ,([byte[]]::new(1MB)) }
+        [IO.File]::WriteAllBytes($diagnosticFile,[byte[]]$bytes)
+        $fixtureHash = (Get-FileHash -LiteralPath $diagnosticFile).Hash
+        $null = [MemReductDesktopTest]::SendAndWait($settings,0x111,205,$process.Id,$test,10000)
+        Assert-DiagnosticCheck "${case}Preserved" ((Get-FileHash -LiteralPath $diagnosticFile).Hash -ceq $fixtureHash)
+    }
+    [IO.File]::WriteAllBytes($diagnosticFile,$originalBytes)
+    $null = [MemReductDesktopTest]::SendAndWait($settings,0x111,205,$process.Id,$test,10000)
+    $updated = [IO.File]::ReadAllLines($diagnosticFile, [Text.UTF8Encoding]::new($false,$true))
+    $probe = $updated[-1] | ConvertFrom-Json
+    Assert-DiagnosticCheck 'probeWritten' ($updated.Count -eq 2 -and $updated[0] -ceq $lines[0] -and
+        $probe.event -ceq 'diagnostic_check' -and $probe.schema -eq 2)
+    $logHash = (Get-FileHash -LiteralPath $diagnosticFile).Hash
+    $report.probe = [ordered]@{event=$probe.event;schema=$probe.schema;lines=$updated.Count;sha256=$logHash}
+    Assert-DiagnosticCheck 'v1Preserved' ((Get-FileHash -LiteralPath $previousLog).Hash -ceq $previousHash)
 
     $report.stage = 'disable'
     Switch-DiagnosticCheckbox 0
+    $null = [MemReductDesktopTest]::SendAndWait($settings,0x111,205,$process.Id,$test,10000)
+    Assert-DiagnosticCheck 'draftOptOut' ((Get-FileHash -LiteralPath $diagnosticFile).Hash -ceq $logHash)
     Submit-DiagnosticSettings 0
     Assert-DiagnosticCheck 'disablePreservesLog' ((Get-FileHash -LiteralPath $diagnosticFile).Hash -ceq $logHash)
     Close-Settings
@@ -608,6 +691,24 @@ function Test-DiagnosticSettings {
     Close-Settings
     Stop-PreviewFixture
     Assert-DiagnosticCheck 'finalLogUnchanged' ((Get-FileHash -LiteralPath $diagnosticFile).Hash -ceq $logHash)
+    $report.stage = 'invalidHistory'
+    [IO.File]::WriteAllLines($profileFile, @(
+        '[memreduct]','Language=English','IsStartMinimized=0','AutoreductIntervalEnable=1',
+        'AutoreductIntervalValue=30','HotkeyCleanEnable=0','RustPreviewAutoHistory=corrupt'
+    ))
+    $badHash = (Get-FileHash -LiteralPath $profileFile).Hash
+    Start-PreviewProcess
+    $rules = [MemReductDesktopTest]::FindControl($main,'Static',1170)
+    $why = [MemReductDesktopTest]::FindControl($main,'Static',1171)
+    $null = Wait-For 'history lock' { [PreviewInput]::Text($rules,$process.Id) -ceq 'Auto cleanup blocked' }
+    Assert-DiagnosticCheck 'blockedHistory' ([PreviewInput]::Text($why,$process.Id).Contains('RustPreviewAutoHistory'))
+    foreach ($command in 207,207,206,206) {
+        $null = [MemReductDesktopTest]::Send($main,0x111,$command,$process.Id)
+        Assert-Equal ([PreviewInput]::Text($rules,$process.Id)) 'Auto cleanup blocked' 'History lock after mode change'
+    }
+    Stop-PreviewFixture
+    Assert-DiagnosticCheck 'historyPreserved' ((Get-FileHash -LiteralPath $profileFile).Hash -ceq $badHash -and
+        (Get-FileHash -LiteralPath $diagnosticFile).Hash -ceq $logHash)
     Assert-DiagnosticCheck 'noCleanupLog' (!(Test-Path -LiteralPath ([IO.Path]::ChangeExtension($profileFile, 'cleanup.log'))))
     $report.stage = 'complete'
     $report.status = 'passed'

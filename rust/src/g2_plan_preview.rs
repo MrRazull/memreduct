@@ -129,12 +129,14 @@ pub(crate) fn format_plan(
     if plan.effective_mask & (mask::MODIFIED_FILE_CACHE | mask::FREEZES) != 0 {
         lines.push(String::new());
     }
-    if plan.effective_mask & mask::MODIFIED_FILE_CACHE != 0 {
-        lines.push(if russian {
+    if let Some(position) = plan.regions.iter().position(|region| region.bit() == mask::MODIFIED_FILE_CACHE) {
+        let warning = if russian {
             "Сброс буферов томов может временно увеличить нагрузку на диск."
         } else {
             "Flushing volume buffers may temporarily increase disk activity."
-        }.to_owned());
+        };
+        let step = if russian { "Шаг" } else { "Step" };
+        lines.push(format!("{step} {} · {warning}", position + 1));
     }
     if plan.effective_mask & mask::FREEZES != 0 {
         lines.push(format!("* {}", PreviewText::CleanupPause.get(labels)));

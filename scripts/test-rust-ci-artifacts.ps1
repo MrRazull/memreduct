@@ -26,7 +26,9 @@ if (!$PSBoundParameters.ContainsKey('Elevated')) {
 
 $status = @{ success='PASS'; failure='FAIL'; cancelled='CANCELLED'; skipped='NOT_RUN' }
 $scripts = [ordered]@{
-    native='ci-rust.ps1'; offline='test-rust-msi.ps1'; restricted='test-hosted-restricted.ps1'
+    native='ci-rust.ps1'; offline='test-rust-msi.ps1'; approved='test-hosted-approval.ps1'
+    cleanup='test-hosted-cleanup.ps1'; diagnostics='test-hosted-diagnostics.ps1'
+    receipts='test-rust-ci-live.ps1'; liveUpload=$null; restricted='test-hosted-restricted.ps1'
     reference='build-hosted-reference.ps1'; isolated='test-hosted-basic-user.ps1'
 }
 $checks = [ordered]@{}
@@ -174,11 +176,12 @@ try {
     }
 }
 
-# All three isolated steps share the same one-use guard. A regular job skips all three.
-$hosted = @($checks.restricted,$checks.reference,$checks.isolated)
+# Every action must match the independently expected event. Ordinary pushes
+# must skip all hosted operations, including the live artifact upload.
+$expected = if ($RequireHosted) { 'PASS' } else { 'NOT_RUN' }
+$unexpected = @($scripts.Keys | Where-Object { $_ -notin 'native','offline' -and $checks[$_] -ne $expected })
 if ($checks.native -ne 'PASS' -or $checks.offline -ne 'PASS' -or
-    ($RequireHosted -and $hosted -contains 'NOT_RUN') -or
-    ($hosted -contains 'PASS' -and $hosted -contains 'NOT_RUN') -or
+    $unexpected.Count -or
     @($checks.Values | Where-Object { $_ -notin 'PASS','NOT_RUN','POLICY_REJECTED (1625)' }).Count -or
     $files.Values -contains 'MISSING' -or $files.Values -contains 'INVALID') {
     throw 'Incomplete preview checks or required artifacts. See the job summary.'

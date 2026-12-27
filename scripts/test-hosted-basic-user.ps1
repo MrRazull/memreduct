@@ -9,9 +9,14 @@ param([switch]$Worker)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$base = '3e5e4c12706c7a35d015f6cdc598e1536a035772'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:MR_HOST_TYPE -cne 'github-hosted' -or
     $env:MR_STANDARD_USER_TEST -cne 'once' -or $env:GITHUB_REPOSITORY -cne 'MrRazull/memreduct' -or
     $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_RUN_ATTEMPT -cne '1' -or
+    $env:MR_PUSH_BASE -cne $base -or $env:RUNNER_OS -cne 'Windows' -or
+    $env:RUNNER_ARCH -cnotin 'X64','ARM64' -or $env:RUNNER_ARCH -ine $env:MR_ARCH -or
+    $env:RUNNER_ARCH -ine [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -or
+    $env:RUNNER_ARCH -ine [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString() -or
     $env:GITHUB_REF -cne 'refs/heads/codex/rust-windows-preview') {
     throw 'Only supported on GitHub-hosted Windows runners'
 }
@@ -26,6 +31,14 @@ $cli = Get-MrCanonicalPath (Join-Path $root 'memreduct-rs-build/cli/memreduct-rs
 foreach ($file in $package,$gui,$cli) {
     if (!(Test-MrChildPath $file $root) -or !(Test-Path -LiteralPath $file)) { throw 'Expected a fresh hosted build' }
 }
+function Assert-MrUserImages {
+    if ((Get-FileHash -LiteralPath $cli).Hash -ine $env:MR_CLI_SHA -or
+        (Get-FileHash -LiteralPath $gui).Hash -ine $env:MR_GUI_SHA -or
+        (Get-FileHash -LiteralPath "$root/native-reference/reference.json").Hash -ine $env:MR_REFERENCE_SHA) {
+        throw 'User test inputs differ from the approved native builds'
+    }
+}
+Assert-MrUserImages
 $locales = Join-Path $package 'desktop-locales-basic.json'
 $uia = Join-Path $package 'desktop-uia-basic.json'
 $result = Join-Path $package 'desktop-basic.json'
@@ -72,6 +85,7 @@ if ($Worker) {
             if ($code -or $refusals -ne 3) { throw 'CLI refusal test failed' }
         }
         $report.stage = 'C reference'
+        Assert-MrUserImages
         $native = Join-Path $root 'native-reference'
         $ref = Get-Content -Raw -LiteralPath "$native/reference.json" | ConvertFrom-Json
         $cExe = Join-Path $native 'memreduct.exe'
@@ -104,6 +118,7 @@ if ($Worker) {
             MsiSha256=$env:MR_MSI_SHA
         }
         & "$PSScriptRoot/test-rust-msi-hosted.ps1" @msiArgs
+        Assert-MrUserImages
         $report.stage = 'finished'
         $report.passed = $true
     } catch {
@@ -116,7 +131,6 @@ if ($Worker) {
     exit 0
 }
 
-$base = '578bbcdac072c8ce421b6f4673bae656bb3764cf'
 $push = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
 $head = git rev-parse HEAD
 $parents = @((git cat-file -p HEAD) -cmatch '^parent [0-9a-f]{40}$')
@@ -134,9 +148,15 @@ if ($zip.Count -ne 1) {throw 'Expected one native preview archive'}
 $app = $zip[0]
 $source = Get-Item -LiteralPath ($app.FullName -creplace '\.zip$','-source.zip')
 $arch = $env:RUNNER_ARCH.ToLowerInvariant()
+$checkPins = @{
+    Architecture=$arch; Commit=$head; BuildDirectory=Join-Path $root 'memreduct-rs-build'
+    PackageDirectory=$package; PackageSha256=$env:MR_PACKAGE_SHA; SourceSha256=$env:MR_SOURCE_SHA
+    PeSha256=$env:MR_PE_SHA
+}
+$null = & "$PSScriptRoot/test-rust-ci-pins.ps1" @checkPins
 $pins = @{
-    Architecture=$arch; PackagePath=$app.FullName; PackageSha256=(Get-FileHash $app.FullName).Hash
-    SourceSha256=(Get-FileHash $source.FullName).Hash
+    Architecture=$arch; PackagePath=$app.FullName; PackageSha256=$env:MR_PACKAGE_SHA
+    SourceSha256=$env:MR_SOURCE_SHA
 }
 $built = & "$PSScriptRoot/package-rust-msi.ps1" @pins -OutputDirectory "$root/native-msi" -PassThru
 if (!$built.msiSha256 -or $built.gitDirty -or $built.gitHead -cne $head) {throw 'Unexpected MSI source'}
@@ -215,6 +235,7 @@ try {
     $start.Environment.Clear()
     foreach ($key in 'SystemRoot','windir','ComSpec','SystemDrive','ProgramData','ProgramFiles','OS','PROCESSOR_ARCHITECTURE',
         'GITHUB_ACTIONS','MR_HOST_TYPE','MR_STANDARD_USER_TEST','GITHUB_REPOSITORY','GITHUB_REF','GITHUB_EVENT_NAME','GITHUB_RUN_ATTEMPT',
+        'MR_PUSH_BASE','MR_ARCH','MR_CLI_SHA','MR_GUI_SHA','MR_REFERENCE_SHA',
         'RUNNER_TRACKING_ID','RUNNER_ARCH','RUNNER_OS') {
         $start.Environment[$key] = [Environment]::GetEnvironmentVariable($key)
     }
@@ -246,6 +267,7 @@ try {
     }
 }
 $receipt = Join-Path $scratch 'desktop-basic.json'
+Assert-MrUserImages
 if (!(Test-Path -LiteralPath $receipt)) { throw "No standard user report (exit $exitCode)" }
 $check = Get-Content -Raw -LiteralPath $receipt | ConvertFrom-Json
 Write-Host ($check | Select-Object os,elevated,administrator,system,expectedIdentity,stage,suites,passed |
@@ -332,3 +354,7 @@ if ($language.elevated -ne $false -or !$language.passed -or $language.cases.Coun
     !$fields.passed -or !$fields.isolatedDesktop -or $fields.fields.Count -ne 20 -or
     $fields.exeSha256 -ine $check.guiSha256) { throw 'Incomplete standard user reports' }
 Write-Host "PASS $($check.os) standard user, 33 locale cases, 20 UIA observations, both CLI refusal suites"
+Assert-MrUserImages
+$null = & "$PSScriptRoot/test-rust-ci-pins.ps1" @checkPins -Hosted
+"MsiSha256=$($built.msiSha256)" >> $env:GITHUB_OUTPUT
+"RecipeSha256=$($msiSource.sha256)" >> $env:GITHUB_OUTPUT

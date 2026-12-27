@@ -465,6 +465,9 @@ pub struct Coordinator {
     /// Set when auto is evaluated while a job is active; consumed by one
     /// `decide` after an accepted, executed job.
     auto_reeval: bool,
+    // Session-local interlock. It must precede both deferral and decide(),
+    // otherwise a read-only observation could reserve a real attempt.
+    auto_suspended: bool,
 }
 
 impl Coordinator {
@@ -489,6 +492,7 @@ impl Coordinator {
             generation: 0,
             closing: false,
             auto_reeval: false,
+            auto_suspended: false,
         }
     }
 
@@ -546,6 +550,17 @@ impl Coordinator {
 
     pub fn skip_pending_auto_reevaluation(&mut self) {
         self.auto_reeval = false;
+    }
+
+    pub fn suspend_auto(&mut self, suspended: bool) {
+        self.auto_suspended = suspended;
+        if suspended {
+            self.skip_pending_auto_reevaluation();
+        }
+    }
+
+    pub fn auto_suspended(&self) -> bool {
+        self.auto_suspended
     }
 
     /// Snapshot of scheduler state for display.
@@ -690,6 +705,9 @@ impl Coordinator {
     ) -> AutoEvaluation {
         if self.closing {
             return AutoEvaluation::Closing;
+        }
+        if self.auto_suspended {
+            return AutoEvaluation::Idle;
         }
         if let Some(active) = self.active {
             self.auto_reeval = true;
@@ -902,7 +920,7 @@ impl Coordinator {
         }
 
         let auto_history = attempt_outcome.map(|_| self.scheduler.completion_history());
-        let auto = if attempt_outcome.is_some() && self.auto_reeval
+        let auto = if !self.auto_suspended && attempt_outcome.is_some() && self.auto_reeval
             && !report.as_ref().is_some_and(CleanReport::privilege_restore_failed)
         {
             self.auto_reeval = false;
@@ -2312,6 +2330,55 @@ mod tests {
                 wait_remaining_ms: 1
             }
         );
+    }
+
+    #[test]
+    fn observation_blocks_timer_and_deferred_starts_before_any_reservation() {
+        let mut c = Coordinator::new(threshold_policy());
+        let mut manual_only = |job: &ActiveJob| {
+            assert!(job.source.is_manual(), "observation leaked a cleanup");
+            Ok(())
+        };
+        let high = sample_pct(10, 95);
+        let manual = started(c.request_manual(0, &mut manual_only));
+        assert!(matches!(c.evaluate_auto(10, Some(&high), &mut manual_only), AutoEvaluation::Deferred { .. }));
+        c.suspend_auto(true);
+        assert!(!c.auto_reeval_pending());
+        let before = c.auto_status();
+        for at in [11, 12, 14] {
+            assert_eq!(c.evaluate_auto(at, Some(&high), &mut manual_only), AutoEvaluation::Idle);
+            assert!(!c.auto_reeval_pending());
+            assert_eq!(c.auto_status(), before);
+        }
+        let result = c.complete(JobOutcome::from_report(manual.id, success_report(), 20),
+            2_000, Some(&high), &mut manual_only);
+        assert!(result.accepted().unwrap().auto.is_none());
+        // The real manual completion is preserved. No automatic history was fabricated.
+        let after = c.auto_status();
+        assert_eq!(c.scheduler().last_success_ms(), Some(20));
+        assert!(c.scheduler().last_attempt().is_none());
+        assert_eq!(c.evaluate_auto(2_000, Some(&high), &mut manual_only), AutoEvaluation::Idle);
+        assert_eq!(c.auto_status(), after);
+        c.suspend_auto(false);
+        assert_eq!(c.auto_status(), after);
+        assert_eq!(c.evaluate_auto(8_000, Some(&high), &mut manual_only), AutoEvaluation::Idle);
+        assert!(matches!(c.evaluate_auto(8_001, Some(&sample_pct(8_001, 95)), &mut |_| Ok(())),
+            AutoEvaluation::Started { .. }));
+    }
+
+    #[test]
+    fn session_interlock_survives_policy_edits_and_an_empty_interval_history() {
+        let mut c = Coordinator::new(AutoPolicy::default());
+        c.suspend_auto(true);
+        c.set_policy(policy());
+        let before = c.auto_status();
+        for at in [0, 60_000, 10_000_000] {
+            let result = c.evaluate_auto(at, None, &mut |_| panic!("unexpected launch"));
+            assert_eq!(result, AutoEvaluation::Idle);
+            assert_eq!(c.auto_status(), before);
+        }
+        assert!(!c.is_busy() && !c.auto_reeval_pending());
+        assert!(matches!(c.request_manual(10_000_001, &mut |_| Ok(())), ManualRequestResult::Started { .. }));
     }
 
     #[test]

@@ -39,7 +39,13 @@ jobs:
             runner: windows-11-arm
             target: aarch64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      # One initial attempt of one direct push. The approval script independently
+      # checks the event, commit, native runner, existing token and artifact pins.
+      MR_REQUIRE_HOSTED: ${{ github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == '3e5e4c12706c7a35d015f6cdc598e1536a035772' && github.event.after == github.sha && github.event.forced == false }}
+      MR_ARCH: ${{ matrix.arch }}
+      MR_PUSH_BASE: ${{ github.event.before }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         id: checkout
@@ -81,7 +87,6 @@ jobs:
         id: native
         shell: pwsh
         env:
-          MR_ARCH: ${{ matrix.arch }}
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: |
@@ -95,7 +100,7 @@ jobs:
           if (Test-Path -LiteralPath $paths.PackageDirectory) { throw 'Expected a fresh preview package directory' }
           ./scripts/ci-rust.ps1 @paths -Offline -UseInheritedToolchain
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $pins = ./scripts/test-rust-ci-pins.ps1 -Capture -Architecture $env:MR_ARCH -PackageDirectory $paths.PackageDirectory -Commit $env:GITHUB_SHA
+          $pins = ./scripts/test-rust-ci-pins.ps1 -Capture -Architecture $env:MR_ARCH -PackageDirectory $paths.PackageDirectory -BuildDirectory $paths.BuildDirectory -Commit $env:GITHUB_SHA
           foreach ($key in 'PackageSha256','SourceSha256','PeSha256') {
             "$key=$($pins.$key)" >> $env:GITHUB_OUTPUT
           }
@@ -103,7 +108,6 @@ jobs:
         id: offline
         shell: pwsh
         env:
-          MR_ARCH: ${{ matrix.arch }}
           MR_PACKAGE_SHA: ${{ steps.native.outputs.PackageSha256 }}
           MR_SOURCE_SHA: ${{ steps.native.outputs.SourceSha256 }}
           TEMP: ${{ runner.temp }}
@@ -120,119 +124,26 @@ jobs:
             SourceSha256 = $env:MR_SOURCE_SHA
           }
           ./scripts/test-rust-msi.ps1 @pins
-      - name: Check that a restricted administrator cannot run cleanup
-        id: restricted
-        if: github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == '578bbcdac072c8ce421b6f4673bae656bb3764cf'
-        shell: pwsh
-        timeout-minutes: 3
-        env:
-          MR_HOST_TYPE: ${{ runner.environment }}
-          MR_STANDARD_USER_TEST: once
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-        run: ./scripts/test-hosted-restricted.ps1
-      - name: Reproduce native C reference and test C core
-        id: reference
-        if: github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == '578bbcdac072c8ce421b6f4673bae656bb3764cf'
+      - name: Verify the one-time hosted grant and isolate a clean copy of the native ZIPs
+        id: approved
+        if: env.MR_REQUIRE_HOSTED == 'true' && runner.environment == 'github-hosted'
         shell: pwsh
         env:
           MR_HOST_TYPE: ${{ runner.environment }}
-          MR_ARCH: ${{ matrix.arch }}
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-        run: ./scripts/build-hosted-reference.ps1 -Architecture $env:MR_ARCH
-      - name: Check desktop, C and Rust CLI, MSI installation and removal under a temporary standard user
-        id: isolated
-        if: github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == '578bbcdac072c8ce421b6f4673bae656bb3764cf'
-        shell: pwsh
-        timeout-minutes: 12
-        env:
-          MR_HOST_TYPE: ${{ runner.environment }}
-          MR_PUSH_BASE: ${{ github.event.before }}
-          MR_STANDARD_USER_TEST: once
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-        run: ./scripts/test-hosted-basic-user.ps1
-      - name: Report executed checks and verify every required upload
-        if: always() && steps.checkout.outcome == 'success'
-        shell: pwsh
-        env:
           MR_PACKAGE_SHA: ${{ steps.native.outputs.PackageSha256 }}
           MR_SOURCE_SHA: ${{ steps.native.outputs.SourceSha256 }}
           MR_PE_SHA: ${{ steps.native.outputs.PeSha256 }}
-          MR_REQUIRE_HOSTED: ${{ github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == '578bbcdac072c8ce421b6f4673bae656bb3764cf' }}
-        run: |
-          $outcomes = @{
-            native = '${{ steps.native.outcome }}'
-            offline = '${{ steps.offline.outcome }}'
-            restricted = '${{ steps.restricted.outcome }}'
-            reference = '${{ steps.reference.outcome }}'
-            isolated = '${{ steps.isolated.outcome }}'
-          }
-          "### Rust preview ${{ matrix.arch }} on ${{ matrix.runner }}" >> $env:GITHUB_STEP_SUMMARY
-          "Commit ${{ github.sha }} · run ${{ github.run_id }} · attempt ${{ github.run_attempt }} · job ${{ github.job }}" >> $env:GITHUB_STEP_SUMMARY
-          $package = Join-Path $env:RUNNER_TEMP 'memreduct-rs-preview-package'
-          $hosted = $env:MR_REQUIRE_HOSTED -eq 'true'
-          ./scripts/test-rust-ci-artifacts.ps1 -Architecture '${{ matrix.arch }}' -PackageDirectory $package -Outcomes $outcomes -RequireHosted:$hosted >> $env:GITHUB_STEP_SUMMARY
-          $pins = @{
-            Architecture = '${{ matrix.arch }}'
-            PackageDirectory = $package
-            Commit = $env:GITHUB_SHA
-            PackageSha256 = $env:MR_PACKAGE_SHA
-            SourceSha256 = $env:MR_SOURCE_SHA
-            PeSha256 = $env:MR_PE_SHA
-            Hosted = $hosted
-          }
-          try {
-            $null = ./scripts/test-rust-ci-pins.ps1 @pins
-            'PASS — native ZIPs, PE report, symbols and applicable MSI evidence match the build.' >> $env:GITHUB_STEP_SUMMARY
-          } catch {
-            'FAIL — artifact provenance check failed. Upload blocked.' >> $env:GITHUB_STEP_SUMMARY
-            throw
-          }
-      - name: Upload preview and corresponding source
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: memreduct-rs-preview-${{ matrix.arch }}
-          path: |
-            ${{ runner.temp }}/memreduct-rs-preview-package/*.zip
-            ${{ runner.temp }}/memreduct-rs-preview-package/pe-report.json
-            ${{ runner.temp }}/memreduct-rs-preview-package/desktop-locales-*.json
-            ${{ runner.temp }}/memreduct-rs-preview-package/desktop-uia-*.json
-            ${{ runner.temp }}/memreduct-rs-preview-package/desktop-basic.json
-            ${{ runner.temp }}/memreduct-rs-preview-package/desktop-restricted.json
-            ${{ runner.temp }}/memreduct-rs-preview-package/worker-latency.json
-            ${{ runner.temp }}/memreduct-rs-preview-package/reference.json
-            ${{ runner.temp }}/memreduct-rs-preview-package/pairs/*.json
-            ${{ runner.temp }}/memreduct-rs-preview-package/msi-basic.json
-            ${{ runner.temp }}/memreduct-rs-preview-package/msi-owner.json
-            ${{ runner.temp }}/memreduct-rs-preview-package/msi-source.json
-            ${{ runner.temp }}/memreduct-rs-preview-package/*.msi
-          if-no-files-found: error
-          retention-days: 7
-      - name: Upload debug symbols separately
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: memreduct-rs-symbols-${{ matrix.arch }}
-          path: ${{ runner.temp }}/memreduct-rs-preview-package/symbols/*.pdb
-          if-no-files-found: error
-          retention-days: 7
-      # Only the first attempt of one direct push may exercise the real backend.
-      # This grant does not enable the separate installer or account tests.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: ./scripts/test-hosted-approval.ps1
+      # Preserve the live observations before running installer and accessibility tests.
       - name: Measure native cleanup and idle control on the disposable runner
         id: cleanup
-        if: >-
-          github.repository == 'MrRazull/memreduct' && github.event_name == 'push' &&
-          github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 &&
-          github.event.before == 'f6a387d7cbc91f4e5c90b5aa22e001db95b43752' &&
-          github.event.after == github.sha && github.event.forced == false &&
-          runner.environment == 'github-hosted'
+        if: steps.approved.outcome == 'success'
         shell: pwsh
         timeout-minutes: 10
         env:
           MR_HOST_TYPE: ${{ runner.environment }}
-          MR_ARCH: ${{ matrix.arch }}
-          MR_PUSH_BASE: ${{ github.event.before }}
           MR_PACKAGE_SHA: ${{ steps.native.outputs.PackageSha256 }}
           MR_SOURCE_SHA: ${{ steps.native.outputs.SourceSha256 }}
           MR_PE_SHA: ${{ steps.native.outputs.PeSha256 }}
@@ -246,8 +157,6 @@ jobs:
         timeout-minutes: 5
         env:
           MR_HOST_TYPE: ${{ runner.environment }}
-          MR_ARCH: ${{ matrix.arch }}
-          MR_PUSH_BASE: ${{ github.event.before }}
           MR_PACKAGE_SHA: ${{ steps.native.outputs.PackageSha256 }}
           MR_SOURCE_SHA: ${{ steps.native.outputs.SourceSha256 }}
           MR_PE_SHA: ${{ steps.native.outputs.PeSha256 }}
@@ -258,6 +167,10 @@ jobs:
         id: receipts
         if: always() && (steps.cleanup.outcome == 'success' || steps.cleanup.outcome == 'failure' || steps.cleanup.outcome == 'cancelled')
         shell: pwsh
+        env:
+          MR_PACKAGE_SHA: ${{ steps.native.outputs.PackageSha256 }}
+          MR_SOURCE_SHA: ${{ steps.native.outputs.SourceSha256 }}
+          MR_PE_SHA: ${{ steps.native.outputs.PeSha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
           $inbox = Join-Path $env:RUNNER_TEMP 'memreduct-hosted-once/evidence'
@@ -280,6 +193,26 @@ jobs:
             missing=$missing
           }
           $result.passed = $result.cleanup -eq 'success' -and $result.diagnostics -eq 'success' -and !$missing.Count
+          $pins = @{
+            Architecture=$env:MR_ARCH; Commit=$env:GITHUB_SHA
+            BuildDirectory=Join-Path $env:RUNNER_TEMP 'memreduct-rs-build'
+            PackageSha256=$env:MR_PACKAGE_SHA; SourceSha256=$env:MR_SOURCE_SHA; PeSha256=$env:MR_PE_SHA
+          }
+          if ($result.passed) {
+            try {
+              $copy = Join-Path $env:RUNNER_TEMP 'memreduct-rs-cleanup-package'
+              $null = ./scripts/test-rust-ci-pins.ps1 @pins -PackageDirectory $copy
+              $pins.Remove('BuildDirectory')
+              ./scripts/test-rust-ci-live.ps1 @pins -Directory $outbox -RunId $env:GITHUB_RUN_ID
+            } catch {
+              $result.passed = $false
+              $result.validationError = [ordered]@{
+                type=$_.Exception.GetType().Name; line=$_.InvocationInfo.ScriptLineNumber
+                script=[IO.Path]::GetFileName($_.InvocationInfo.ScriptName)
+              }
+              Write-Host "Live evidence rejected at $($result.validationError.script) line $($result.validationError.line)"
+            }
+          }
           $result | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $outbox 'run.json') -Encoding utf8NoBOM
           $sums = Get-ChildItem -LiteralPath $outbox -File | Sort-Object Name | ForEach-Object {
             (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() + ' *' + $_.Name
@@ -290,10 +223,226 @@ jobs:
           $sums | ForEach-Object { "    $_" >> $env:GITHUB_STEP_SUMMARY }
           if (!$result.passed) { throw "Incomplete live evidence. Missing files [$($missing -join ', ')]" }
       - name: Upload only the selected evidence and checksums
+        id: liveUpload
         if: always() && steps.receipts.outputs.ready == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: memreduct-rs-cleanup-${{ matrix.arch }}
           path: ${{ runner.temp }}/memreduct-cleanup-upload/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Check that a restricted administrator cannot run cleanup
+        id: restricted
+        if: steps.approved.outcome == 'success' && steps.liveUpload.outcome == 'success'
+        shell: pwsh
+        timeout-minutes: 3
+        env:
+          MR_HOST_TYPE: ${{ runner.environment }}
+          MR_PACKAGE_SHA: ${{ steps.native.outputs.PackageSha256 }}
+          MR_SOURCE_SHA: ${{ steps.native.outputs.SourceSha256 }}
+          MR_PE_SHA: ${{ steps.native.outputs.PeSha256 }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          MR_STANDARD_USER_TEST: once
+          MR_CLI_SHA: ${{ steps.approved.outputs.CliSha256 }}
+          MR_GUI_SHA: ${{ steps.approved.outputs.GuiSha256 }}
+        run: ./scripts/test-hosted-restricted.ps1
+      - name: Reproduce native C reference and test C core
+        id: reference
+        if: steps.restricted.outcome == 'success'
+        shell: pwsh
+        env:
+          MR_HOST_TYPE: ${{ runner.environment }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          ./scripts/build-hosted-reference.ps1 -Architecture $env:MR_ARCH
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "ReferenceSha256=$((Get-FileHash -LiteralPath (Join-Path $env:RUNNER_TEMP 'native-reference/reference.json')).Hash)" >> $env:GITHUB_OUTPUT
+      - name: Check desktop, C and Rust CLI, MSI installation and removal under a temporary standard user
+        id: isolated
+        if: steps.reference.outcome == 'success'
+        shell: pwsh
+        timeout-minutes: 12
+        env:
+          MR_HOST_TYPE: ${{ runner.environment }}
+          MR_PACKAGE_SHA: ${{ steps.native.outputs.PackageSha256 }}
+          MR_SOURCE_SHA: ${{ steps.native.outputs.SourceSha256 }}
+          MR_PE_SHA: ${{ steps.native.outputs.PeSha256 }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          MR_STANDARD_USER_TEST: once
+          MR_CLI_SHA: ${{ steps.approved.outputs.CliSha256 }}
+          MR_GUI_SHA: ${{ steps.approved.outputs.GuiSha256 }}
+          MR_REFERENCE_SHA: ${{ steps.reference.outputs.ReferenceSha256 }}
+        run: ./scripts/test-hosted-basic-user.ps1
+      - name: Report executed checks and verify every required upload
+        id: summary
+        if: always() && steps.checkout.outcome == 'success'
+        shell: pwsh
+        env:
+          MR_PACKAGE_SHA: ${{ steps.native.outputs.PackageSha256 }}
+          MR_SOURCE_SHA: ${{ steps.native.outputs.SourceSha256 }}
+          MR_PE_SHA: ${{ steps.native.outputs.PeSha256 }}
+          MR_MSI_SHA: ${{ steps.isolated.outputs.MsiSha256 }}
+          MR_RECIPE_SHA: ${{ steps.isolated.outputs.RecipeSha256 }}
+          MR_REFERENCE_SHA: ${{ steps.reference.outputs.ReferenceSha256 }}
+        run: |
+          $outcomes = @{
+            native = '${{ steps.native.outcome }}'
+            offline = '${{ steps.offline.outcome }}'
+            approved = '${{ steps.approved.outcome }}'
+            cleanup = '${{ steps.cleanup.outcome }}'
+            diagnostics = '${{ steps.diagnostics.outcome }}'
+            receipts = '${{ steps.receipts.outcome }}'
+            liveUpload = '${{ steps.liveUpload.outcome }}'
+            restricted = '${{ steps.restricted.outcome }}'
+            reference = '${{ steps.reference.outcome }}'
+            isolated = '${{ steps.isolated.outcome }}'
+          }
+          "### Rust preview ${{ matrix.arch }} on ${{ matrix.runner }}" >> $env:GITHUB_STEP_SUMMARY
+          "Commit ${{ github.sha }} · run ${{ github.run_id }} · attempt ${{ github.run_attempt }} · job ${{ github.job }}" >> $env:GITHUB_STEP_SUMMARY
+          $package = Join-Path $env:RUNNER_TEMP 'memreduct-rs-preview-package'
+          $hosted = $env:MR_REQUIRE_HOSTED -eq 'true'
+          ./scripts/test-rust-ci-artifacts.ps1 -Architecture '${{ matrix.arch }}' -PackageDirectory $package -Outcomes $outcomes -RequireHosted:$hosted >> $env:GITHUB_STEP_SUMMARY
+          $pins = @{
+            Architecture = '${{ matrix.arch }}'
+            BuildDirectory = Join-Path $env:RUNNER_TEMP 'memreduct-rs-build'
+            PackageDirectory = $package
+            Commit = $env:GITHUB_SHA
+            PackageSha256 = $env:MR_PACKAGE_SHA
+            SourceSha256 = $env:MR_SOURCE_SHA
+            PeSha256 = $env:MR_PE_SHA
+            Hosted = $hosted
+          }
+          try {
+            $verified = ./scripts/test-rust-ci-pins.ps1 @pins
+            if ($hosted -and ($verified.MsiSha256 -ine $env:MR_MSI_SHA -or
+                $verified.RecipeSha256 -ine $env:MR_RECIPE_SHA -or
+                (Get-FileHash -LiteralPath (Join-Path $package 'reference.json')).Hash -ine $env:MR_REFERENCE_SHA)) {
+              throw 'MSI, recipe or native C reference changed after its check'
+            }
+            'PASS — native ZIPs, PE report, symbols and applicable MSI evidence match the build.' >> $env:GITHUB_STEP_SUMMARY
+          } catch {
+            'FAIL — artifact provenance check failed. Full package upload blocked.' >> $env:GITHUB_STEP_SUMMARY
+            throw
+          }
+      - name: Select the verified package or preserve only the verified original build
+        id: delivery
+        if: always() && !cancelled() && (steps.summary.outcome == 'success' || steps.approved.outcome == 'success')
+        shell: pwsh
+        env:
+          MR_PACKAGE_SHA: ${{ steps.native.outputs.PackageSha256 }}
+          MR_SOURCE_SHA: ${{ steps.native.outputs.SourceSha256 }}
+          MR_PE_SHA: ${{ steps.native.outputs.PeSha256 }}
+          MR_SUMMARY: ${{ steps.summary.outcome }}
+        run: |
+          $folder = 'memreduct-rs-preview-package'
+          if ($env:MR_SUMMARY -ne 'success') {
+            # Failure remains fatal. The separate snapshot contains no installer or optional reports.
+            $folder = 'memreduct-rs-cleanup-package'
+            $copy = Join-Path $env:RUNNER_TEMP $folder
+            $pins = @{
+              Architecture=$env:MR_ARCH; Commit=$env:GITHUB_SHA
+              BuildDirectory=Join-Path $env:RUNNER_TEMP 'memreduct-rs-build'
+              PackageSha256=$env:MR_PACKAGE_SHA; SourceSha256=$env:MR_SOURCE_SHA; PeSha256=$env:MR_PE_SHA
+            }
+            $null = ./scripts/test-rust-ci-pins.ps1 @pins -PackageDirectory $copy
+            $items = @(Get-ChildItem -LiteralPath $copy -Force)
+            if ($items.Count -ne 4 -or @($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count) {
+              throw 'Unexpected content in the verified build snapshot'
+            }
+            'Only original ZIPs, PE report and symbols were cleared for upload. Acceptance failed.' >> $env:GITHUB_STEP_SUMMARY
+          }
+          "folder=$folder" >> $env:GITHUB_OUTPUT
+      - name: Upload preview and corresponding source
+        id: previewUpload
+        if: always() && !cancelled() && steps.delivery.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: memreduct-rs-preview-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/${{ steps.delivery.outputs.folder }}/*.zip
+            ${{ runner.temp }}/${{ steps.delivery.outputs.folder }}/pe-report.json
+            ${{ runner.temp }}/${{ steps.delivery.outputs.folder }}/desktop-locales-*.json
+            ${{ runner.temp }}/${{ steps.delivery.outputs.folder }}/desktop-uia-*.json
+            ${{ runner.temp }}/${{ steps.delivery.outputs.folder }}/desktop-basic.json
+            ${{ runner.temp }}/${{ steps.delivery.outputs.folder }}/desktop-restricted.json
+            ${{ runner.temp }}/${{ steps.delivery.outputs.folder }}/worker-latency.json
+            ${{ runner.temp }}/${{ steps.delivery.outputs.folder }}/reference.json
+            ${{ runner.temp }}/${{ steps.delivery.outputs.folder }}/pairs/*.json
+            ${{ runner.temp }}/${{ steps.delivery.outputs.folder }}/msi-basic.json
+            ${{ runner.temp }}/${{ steps.delivery.outputs.folder }}/msi-owner.json
+            ${{ runner.temp }}/${{ steps.delivery.outputs.folder }}/msi-source.json
+            ${{ runner.temp }}/${{ steps.delivery.outputs.folder }}/*.msi
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload debug symbols separately
+        id: symbolsUpload
+        if: always() && !cancelled() && steps.delivery.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: memreduct-rs-symbols-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ steps.delivery.outputs.folder }}/symbols/*.pdb
+          if-no-files-found: error
+          retention-days: 7
+      - name: Require successful checks and uploaded artifacts with IDs and digests
+        if: always() && steps.checkout.outcome == 'success'
+        shell: pwsh
+        env:
+          MR_PREVIEW_ID: ${{ steps.previewUpload.outputs.artifact-id }}
+          MR_PREVIEW_DIGEST: ${{ steps.previewUpload.outputs.artifact-digest }}
+          MR_SYMBOLS_ID: ${{ steps.symbolsUpload.outputs.artifact-id }}
+          MR_SYMBOLS_DIGEST: ${{ steps.symbolsUpload.outputs.artifact-digest }}
+          MR_LIVE_ID: ${{ steps.liveUpload.outputs.artifact-id }}
+          MR_LIVE_DIGEST: ${{ steps.liveUpload.outputs.artifact-digest }}
+        run: |
+          $uploads = @(
+            @{ name='preview'; state='${{ steps.previewUpload.outcome }}'; id=$env:MR_PREVIEW_ID; digest=$env:MR_PREVIEW_DIGEST }
+            @{ name='symbols'; state='${{ steps.symbolsUpload.outcome }}'; id=$env:MR_SYMBOLS_ID; digest=$env:MR_SYMBOLS_DIGEST }
+          )
+          if ($env:MR_REQUIRE_HOSTED -eq 'true') {
+            $uploads += @{ name='cleanup'; state='${{ steps.liveUpload.outcome }}'; id=$env:MR_LIVE_ID; digest=$env:MR_LIVE_DIGEST }
+          }
+          $valid = '${{ steps.summary.outcome }}' -eq 'success' -and '${{ steps.delivery.outcome }}' -eq 'success'
+          foreach ($artifact in $uploads) {
+            if ($artifact.state -ne 'success' -or $artifact.id -notmatch '^[1-9][0-9]*$' -or
+                $artifact.digest -notmatch '^(sha256:)?[0-9a-f]{64}$') {
+              $valid = $false
+              "Missing upload confirmation for $($artifact.name)" >> $env:GITHUB_STEP_SUMMARY
+            } else {
+              "* $($artifact.name) · ID $($artifact.id) · SHA-256 $($artifact.digest)" >> $env:GITHUB_STEP_SUMMARY
+            }
+          }
+          if (!$valid) { throw 'Required acceptance checks or upload confirmations missing' }
+      # This independent SDK/PDH probe runs only after the primary uploads.
+      # A blocked or partial result remains visible in its own report.
+      - name: Compare system commit with PDH and the process limit
+        id: commitComparison
+        if: always() && !cancelled() && steps.approved.outcome == 'success' && steps.previewUpload.outcome == 'success' && steps.symbolsUpload.outcome == 'success'
+        shell: pwsh
+        timeout-minutes: 3
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          $path = Join-Path $env:RUNNER_TEMP 'commit-comparison.json'
+          ./scripts/test-monitoring-commit.ps1 -UseInheritedToolchain -ReportPath $path
+          $report = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
+          if ($report.schema -cne 'memreduct-commit-reference/1' -or
+              $report.status -cnotin 'passed','partial','blocked','inconclusive' -or
+              $report.rows.Count -ne 2 -or ($report.rows.mode -join ',') -cne 'baseline,limited' -or
+              @($report.rows | Where-Object architecture -CNE $env:MR_ARCH).Count -or
+              $report.sourceSha256 -ine (Get-FileHash -LiteralPath 'tests/monitoring_commit.c').Hash) {
+            throw 'Unexpected commit comparison report'
+          }
+          "System commit comparison on $env:MR_ARCH · $($report.status)" >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload the separate commit comparison
+        id: commitUpload
+        if: always() && !cancelled() && (steps.commitComparison.outcome == 'success' || steps.commitComparison.outcome == 'failure')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: commit-${{ matrix.arch }}
+          path: ${{ runner.temp }}/commit-comparison.json
           if-no-files-found: error
           retention-days: 7

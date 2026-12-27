@@ -1,0 +1,132 @@
+name: Windows memory trials
+on:
+  push:
+    branches: [codex/rust-windows-preview]
+    paths: ['.github/workflows/preview-trials.yml']
+
+permissions:
+  contents: read
+
+# A separate experiment on public, standard Windows runners. No rerun,
+# pull request, manual dispatch or self-hosted execution can start a trial.
+jobs:
+  build:
+    if: >-
+      github.repository == 'MrRazull/memreduct' &&
+      github.event.repository.private == false &&
+      github.event_name == 'push' && github.event.forced == false &&
+      github.event.before == '3e5e4c12706c7a35d015f6cdc598e1536a035772' &&
+      github.run_attempt == 1
+    runs-on: windows-2022
+    timeout-minutes: 12
+    outputs:
+      cli: ${{ steps.freeze.outputs.cli }}
+      trials: ${{ steps.freeze.outputs.trials }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        with:
+          arch: x64
+      - name: Validate the fixed design and build the measured CLI
+        id: freeze
+        shell: pwsh
+        env:
+          MR_HOST_TYPE: ${{ runner.environment }}
+          MR_PUSH_BASE: ${{ github.event.before }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:MR_HOST_TYPE -cne 'github-hosted' -or $env:RUNNER_ARCH -ne 'X64' -or
+              (git rev-parse HEAD) -cne $env:GITHUB_SHA -or
+              (git show -s --format=%P HEAD) -cne $env:MR_PUSH_BASE) { throw 'Unexpected host or revision' }
+          if ((Get-FileHash scripts/preview-trial-plan.csv).Hash -ine '25330456f726b318e249dff44d1e97a98a7d6762ebed3579b0fa4c4cfe24d5e2') {
+            throw 'Unexpected trial design'
+          }
+          $rows = @(Import-Csv scripts/preview-trial-plan.csv)
+          if ($rows.Count -ne 84 -or ($rows.run -join ',') -cne ((1..84) -join ',') -or
+              @($rows | Where-Object action -eq no_call).Count -ne 24) { throw 'Unexpected trial rows' }
+          $pin = [regex]::Match((Get-Content 'rust/rust-toolchain.toml' -Raw), '(?m)^channel\s*=\s*"([0-9.]+)"')
+          if (!$pin.Success) { throw 'Missing Rust pin' }
+          $env:RUSTUP_TOOLCHAIN = "$($pin.Groups[1].Value)-x86_64-pc-windows-msvc"
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dir = Join-Path $env:RUNNER_TEMP 'trial-build'
+          ./scripts/test-rust.ps1 -Offline -UseInheritedToolchain -OutputDirectory (Join-Path $env:RUNNER_TEMP 'trial-unit')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/build-rust.ps1 -Profile Release -Offline -UseInheritedToolchain -Component cli -OutputDirectory $dir
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $cli = Join-Path $dir 'memreduct-rs.exe'
+          $sha = (Get-FileHash -LiteralPath $cli).Hash.ToLowerInvariant()
+          $info = Get-Content -Raw -LiteralPath (Join-Path $dir 'build-info.json') | ConvertFrom-Json
+          if (!$info.success -or $info.artifact.sha256 -cne $sha) { throw 'Bad CLI build' }
+          "cli=$sha" >> $env:GITHUB_OUTPUT
+          "trials=$(ConvertTo-Json -InputObject @(1..84) -Compress)" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: trial-cli
+          path: ${{ runner.temp }}/trial-build/memreduct-rs.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  trial:
+    name: Trial ${{ matrix.row }}
+    needs: build
+    if: >-
+      needs.build.result == 'success' && github.run_attempt == 1 &&
+      github.repository == 'MrRazull/memreduct' && github.event.repository.private == false &&
+      github.event_name == 'push' && github.event.forced == false &&
+      github.event.before == '3e5e4c12706c7a35d015f6cdc598e1536a035772'
+    runs-on: windows-2022
+    timeout-minutes: 6
+    strategy:
+      max-parallel: 12
+      fail-fast: true
+      matrix:
+        row: ${{ fromJSON(needs.build.outputs.trials) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: trial-cli
+          path: ${{ runner.temp }}/preview-trial-app
+      - name: Observe one fixed workload on a fresh VM
+        shell: pwsh
+        env:
+          MR_HOST_TYPE: ${{ runner.environment }}
+          MR_PUSH_BASE: ${{ github.event.before }}
+          MR_ARCH: x64
+          MR_TRIAL: ${{ matrix.row }}
+          MR_CLI: ${{ needs.build.outputs.cli }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:MR_HOST_TYPE -cne 'github-hosted' -or $env:MR_CLI -cnotmatch '^[a-f0-9]{64}$') { throw 'Unapproved trial' }
+          $cli = Join-Path $env:RUNNER_TEMP 'preview-trial-app/memreduct-rs.exe'
+          $out = Join-Path $env:RUNNER_TEMP 'preview-trial-results'
+          if ((Get-FileHash scripts/preview-trial-plan.csv).Hash -ine '25330456f726b318e249dff44d1e97a98a7d6762ebed3579b0fa4c4cfe24d5e2') {
+            throw 'Unexpected schedule'
+          }
+          ./scripts/measure-preview-trial.ps1 -Trial ([int]$env:MR_TRIAL) -CliPath $cli -CliSha256 $env:MR_CLI -OutputDirectory $out
+          $r = Get-Content -Raw -LiteralPath (Join-Path $out 'trial.json') | ConvertFrom-Json
+          if (!$r.passed -or $r.trial -ne [int]$env:MR_TRIAL -or $r.cliSha256 -ine $env:MR_CLI -or
+              $r.commit -cne $env:GITHUB_SHA) { throw 'Incomplete trial' }
+          exit 0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: trial-${{ matrix.row }}
+          path: ${{ runner.temp }}/preview-trial-results/trial.json
+          if-no-files-found: error
+          retention-days: 7

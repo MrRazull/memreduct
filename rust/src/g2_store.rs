@@ -212,6 +212,13 @@ fn statistic_from_section(section: &ConfigSection) -> StatisticRead {
 /// This is the same algorithm as the private `config::parse_c_integer64`; it
 /// is repeated here because G2 settings are not `G2Settings` fields.
 fn parse_c_integer64(text: &str) -> Option<i64> {
+    parse_integer64(text, false)
+}
+
+// Keep C's wrapping conversions for its compatibility readers. Starting a
+// real scheduled job requires a nonnegative timestamp with at least one
+// digit. Overflow must not turn a corrupt timestamp into a zero seed.
+fn parse_integer64(text: &str, strict_timestamp: bool) -> Option<i64> {
     let bytes = text.as_bytes();
     let mut index = 0;
     let mut negative = false;
@@ -238,6 +245,9 @@ fn parse_c_integer64(text: &str) -> Option<i64> {
         }
     }
 
+    if strict_timestamp && (negative || index == bytes.len()) {
+        return None;
+    }
     let mut result: u64 = 0;
     for &byte in &bytes[index..] {
         let digit = match byte {
@@ -249,9 +259,16 @@ fn parse_c_integer64(text: &str) -> Option<i64> {
         if digit >= base {
             return None;
         }
-        result = result.wrapping_mul(u64::from(base)).wrapping_add(u64::from(digit));
+        result = if strict_timestamp {
+            result.checked_mul(u64::from(base))?.checked_add(u64::from(digit))?
+        } else {
+            result.wrapping_mul(u64::from(base)).wrapping_add(u64::from(digit))
+        };
     }
 
+    if strict_timestamp {
+        return i64::try_from(result).ok();
+    }
     Some(if negative {
         (result as i64).wrapping_neg()
     } else {
@@ -501,6 +518,41 @@ pub fn read_desktop_cleanup_history(
     let section = parse_config_section(&text);
     let history = stored_auto_history(&section).map(|stored| stored.scheduler_history());
     Ok((statistic_from_section(&section), history))
+}
+
+/// A malformed value cannot mean "first run" for interval or retry decisions.
+/// The compatibility readers above deliberately keep their original defaults.
+#[cfg(any(test, feature = "gui"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryProblem {
+    Unreadable,
+    InvalidStatistic,
+    InvalidAutoHistory,
+}
+
+#[cfg(any(test, feature = "gui"))]
+pub(crate) type StartupHistory = Result<(Option<u64>, Option<PersistedAutoHistory>), HistoryProblem>;
+
+/// The settings read establishes whether this is a fresh profile. If a
+/// previously readable file disappears before the history read, fail closed.
+#[cfg(any(test, feature = "gui"))]
+pub(crate) fn read_scheduling_history(path: &Path, settings_error: Option<&ProfileError>) -> StartupHistory {
+    match settings_error {
+        Some(ProfileError::NotFound) => return Ok((None, None)),
+        Some(_) => return Err(HistoryProblem::Unreadable),
+        None => {}
+    }
+    let text = read_profile_file(path).map_err(|_| HistoryProblem::Unreadable)?;
+    let section = parse_config_section(&text);
+    let seed = config_value(&section, STATISTIC_LAST_REDUCT_KEY)
+        .map(|raw| parse_integer64(raw, true).map(|s| s as u64).ok_or(HistoryProblem::InvalidStatistic))
+        .transpose()?;
+    let history = if config_value(&section, AUTO_HISTORY_KEY).is_some() {
+        Some(stored_auto_history(&section).ok_or(HistoryProblem::InvalidAutoHistory)?.scheduler_history())
+    } else {
+        None
+    };
+    Ok((seed, history))
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -2286,6 +2338,41 @@ mod tests {
             );
             assert_eq!(restarted.scheduler().consecutive_failures(), expected_failures);
             assert_eq!(restarted.scheduler().pause_remaining_ms(5), expected_pause);
+        }
+    }
+
+    #[test]
+    fn schedule_distinguishes_fresh_profiles_broken_history_and_read_failures() {
+        let dir = TempDir::new("schedule-read");
+        let profile = dir.file("memreduct.ini");
+        assert_eq!(read_scheduling_history(&profile, Some(&ProfileError::NotFound)), Ok((None, None)));
+        // The settings snapshot existed. Its disappearance is an error.
+        assert_eq!(read_scheduling_history(&profile, None), Err(HistoryProblem::Unreadable));
+        fs::write(&profile, b"[memreduct]\nAutoreductIntervalEnable=1\n").unwrap();
+        assert_eq!(read_scheduling_history(&profile, None), Ok((None, None)));
+        assert_eq!(read_scheduling_history(&profile, Some(&ProfileError::InvalidEncoding("UTF-8"))),
+            Err(HistoryProblem::Unreadable));
+        fs::write(&profile, [0xfe, 0xff, 0, 0]).unwrap();
+        assert_eq!(read_scheduling_history(&profile, None), Err(HistoryProblem::Unreadable));
+
+        for invalid in ["", "broken", "1:0:2:1", "3:0:0", "9:42:0:1"] {
+            let original = format!("[memreduct]\nStatisticLastReduct=42\nRustPreviewAutoHistory={invalid}\n");
+            fs::write(&profile, &original).unwrap();
+            assert_eq!(read_scheduling_history(&profile, None), Err(HistoryProblem::InvalidAutoHistory));
+            assert_eq!(read_auto_history(&profile).unwrap(), None);
+            assert_eq!(read_statistic_last_reduct(&profile).unwrap().unix_seconds, 42);
+            assert_eq!(fs::read_to_string(&profile).unwrap(), original);
+        }
+        for invalid in ["", "oops", "-1", "+", "0x", "9223372036854775808", "18446744073709551616"] {
+            fs::write(&profile, format!("[memreduct]\nStatisticLastReduct={invalid}\n")).unwrap();
+            assert_eq!(read_scheduling_history(&profile, None), Err(HistoryProblem::InvalidStatistic));
+        }
+        for (value, expected) in [("0", 0), ("+42", 42), ("0x2a", 42), ("0o52", 42)] {
+            let good = format!("[memreduct]\nStatisticLastReduct={value}\nRustPreviewAutoHistory=1:60000:0:2\n");
+            fs::write(&profile, good).unwrap();
+            let (seed, history) = read_scheduling_history(&profile, None).unwrap();
+            assert_eq!(seed, Some(expected));
+            assert_eq!(history.unwrap().consecutive_failures, 2);
         }
     }
 

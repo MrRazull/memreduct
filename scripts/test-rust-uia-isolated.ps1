@@ -134,16 +134,20 @@ if ($exitCode -or !$result.passed -or !$result.isolatedDesktop -or
 }
 if ($Diagnostics) {
     if ($result.schema -cne 'memreduct-diagnostics-uia/1' -or $result.status -cne 'passed' -or !$result.guiLaunched -or
-        $result.launches -ne 3 -or $result.exits -ne 3 -or $result.controls.Count -ne 5 -or
+        $result.launches -ne 4 -or $result.exits -ne 4 -or $result.controls.Count -ne 5 -or
         ($result.controls.language -join ',') -cne 'English,English,Русский,Русский,Русский' -or
         ($result.controls.checked -join ',') -cne '0,0,1,1,0' -or
-        $result.event.schema -ne 1 -or $result.event.event -cne 'diagnostic_enabled' -or $result.event.lines -ne 1) {
+        $result.event.schema -ne 2 -or $result.event.event -cne 'diagnostic_enabled' -or $result.event.lines -ne 1 -or
+        $result.probe.schema -ne 2 -or $result.probe.event -cne 'diagnostic_check' -or $result.probe.lines -ne 2) {
         throw 'Incomplete diagnostic logging verification'
     }
     foreach ($name in @(
         'catalogMatches', 'absentByDefault', 'cancelUnchanged', 'profile_enable', 'oneLine', 'enabledEvent',
         'onlyDiagnosticFlagChanged', 'profile_repeat', 'repeatUnchanged', 'languageUnchangedLog',
-        'restartUnchangedLog', 'profile_disable', 'disablePreservesLog', 'finalLogUnchanged', 'noCleanupLog'
+        'restartUnchangedLog', 'profile_disable', 'disablePreservesLog', 'finalLogUnchanged', 'noCleanupLog',
+        'watchControl', 'observeOnly', 'observeOff', 'compareTool', 'testButton', 'lockedNoWrite',
+        'probeWritten', 'v1Preserved', 'draftOptOut', 'draftCompared', 'compareUnchanged',
+        'incompletePreserved', 'limitPreserved', 'lowObserved', 'blockedHistory', 'historyPreserved'
     )) {
         if ($result.checks.$name -ne $true) { throw "Missing or failed diagnostic check $name" }
     }
@@ -153,7 +157,7 @@ if ($Diagnostics) {
             throw 'Unexpected diagnostics controls'
         }
     }
-    Write-Host "PASS isolated diagnostics UIA, English and Russian, 3 launches and one JSONL event. Report: $outputPath"
+    Write-Host "PASS isolated diagnostics UIA, observation, history interlock, English and Russian, 4 launches and two JSONL events. Report: $outputPath"
     exit 0
 }
 if ($Plan) {

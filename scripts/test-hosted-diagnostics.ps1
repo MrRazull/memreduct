@@ -4,7 +4,7 @@
 param()
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$base = 'f6a387d7cbc91f4e5c90b5aa22e001db95b43752'
+$base = '3e5e4c12706c7a35d015f6cdc598e1536a035772'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or
     $env:MR_HOST_TYPE -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
     $env:GITHUB_REPOSITORY -cne 'MrRazull/memreduct' -or
@@ -45,7 +45,8 @@ $dir = Join-Path $work 'desktop-log-check'
 $null = New-Item -ItemType Directory -Path $dir
 $exe = Join-Path $dir 'memreduct-rs-gui.exe'
 $ini = Join-Path $dir 'memreduct-rs-preview.ini'
-$journal = Join-Path $dir 'memreduct-rs-preview.diagnostics.jsonl'
+$journal = Join-Path $dir 'memreduct-rs-preview.diagnostics.v2.jsonl'
+$v1 = Join-Path $dir 'memreduct-rs-preview.diagnostics.jsonl'
 Copy-Item -LiteralPath (Join-Path $work 'memreduct-rs-gui.exe') -Destination $exe
 if ((Get-MrSha256 $exe) -cne $receipt.gui -or (Get-MrPeHeader $exe).architecture -cne $arch) {
     throw 'Unexpected desktop image'
@@ -59,7 +60,7 @@ if ((Get-MrSha256 $exe) -cne $receipt.gui -or (Get-MrPeHeader $exe).architecture
 ), [Text.Encoding]::ASCII)
 
 $result = [ordered]@{
-    schema='memreduct-desktop-diagnostics/1'; arch=$arch; commit=$head
+    schema='memreduct-desktop-diagnostics/2'; arch=$arch; commit=$head
     run=$env:GITHUB_RUN_ID; runAttempt=$env:GITHUB_RUN_ATTEMPT; sha256=$receipt.gui
     osVersion=[Environment]::OSVersion.Version.ToString(); profileBefore=Get-MrSha256 $ini
     stage='preflight'; startedUtc=[DateTime]::UtcNow.ToString('o'); commands=0; passed=$false
@@ -94,7 +95,7 @@ try {
     $clean = [MemReductDesktopTest]::GetDlgItem($window,165)
     if (!$result.elevated -or !$clean -or ![MemReductDesktopTest]::IsWindowVisible($clean) -or
         (Get-MrSha256 $ini) -cne $result.profileBefore -or (Get-MrSha256 $exe) -cne $receipt.gui -or
-        (Test-Path -LiteralPath $journal)) { throw 'Refusing unexpected desktop state' }
+        (Test-Path -LiteralPath $journal) -or (Test-Path -LiteralPath $v1)) { throw 'Refusing unexpected desktop state' }
     $result.stage = 'manual'
     $result.commandUtc = [DateTime]::UtcNow.ToString('o')
     $timer.Restart()
@@ -117,7 +118,7 @@ try {
         throw 'Expected exactly one path-free JSON event'
     }
     $event = ConvertFrom-Json -InputObject $lines[0] -NoEnumerate
-    if ($event -isnot [pscustomobject] -or $event.schema -ne 1 -or
+    if ($event -isnot [pscustomobject] -or $event.schema -isnot [long] -or $event.schema -ne 2 -or
         $event.event -cnotin 'cleanup_completion','cleanup_start_failure') {
         throw 'Expected one desktop cleanup event'
     }
@@ -137,7 +138,7 @@ try {
         $report.regions[0].key -cne 'workingSet' -or !$report.regions[0].attempted -or !$report.regions[0].succeeded -or
         $report.regions[0].status -cne '0x00000000' -or $report.regions[0].duration_ms -isnot [long] -or
         $report.regions[0].duration_ms -lt 0 -or $report.first_error -cne '0x00000000' -or
-        $report.elevation_required -or $null -ne $report.volume_flush -or
+        $report.elevation_required -or $null -ne $report.volume_flush -or (Test-Path -LiteralPath $v1) -or
         (Test-Path -LiteralPath (Join-Path $dir 'memreduct-rs-preview.cleanup.log'))) {
         throw 'Unexpected live diagnostic event or legacy log'
     }
@@ -146,11 +147,9 @@ try {
         throw 'Privilege acquisition or restoration not confirmed'
     }
     $result.stage = 'memory'
-    if ($report.bytes_before -isnot [long] -or $report.bytes_after -isnot [long] -or
-        $report.bytes_released -ne [Math]::Max([long]0, [long]($report.bytes_before - $report.bytes_after))) {
-        throw 'Memory measurement missing or inconsistent'
-    }
+    & "$PSScriptRoot/test-rust-ci-memory.ps1" -Report $report
     $result.signedUsedDecreaseBytes = $report.bytes_before - $report.bytes_after
+    $result.signedAvailableChangeBytes = $report.available_delta
     $result.stage = 'history'
     $result.profileAfter = Get-MrSha256 $ini
     if ($result.profileBefore -ceq $result.profileAfter -or (Get-MrSha256 $exe) -cne $result.sha256) {

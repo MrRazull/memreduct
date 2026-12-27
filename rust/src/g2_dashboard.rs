@@ -1,15 +1,18 @@
 //! Native controls for the desktop memory dashboard. The host owns the window,
-//! timers and commands. This view consumes the host's existing heavy snapshot.
+//! timers and commands. This view consumes the same history as the tray.
 
 use std::cell::Cell;
 
 use crate::g2_locale::{Labels, PreviewText, ids};
+pub(crate) use crate::g2_icon::memory_amount;
+use crate::g2_icon::stale_text;
 use crate::g2_win_gui::{self as win, Font, Hwnd, Lparam, Lresult, Rect, TextAlignment, Wparam};
-use crate::status::{MemoryMetrics, MemorySnapshot, Reading};
+use crate::status::{MemoryMetrics, MemoryMonitor, MetricHistory, Reading};
 use crate::win::Win32Error;
 
-pub(crate) const DEFAULT_SIZE: (i32, i32) = (536, 480);
+pub(crate) const DEFAULT_SIZE: (i32, i32) = (548, 558);
 pub(crate) const MINIMUM_SIZE: (i32, i32) = (510, 452);
+const BODY_UNITS: i32 = 418;
 
 // Child IDs are shared with the desktop smoke and locale probes.
 const TITLE_ID: u32 = 1100;
@@ -18,9 +21,12 @@ const DETAIL_ID: u32 = 1120;
 const PHYSICAL_AVAILABLE_ID: u32 = 1130;
 const COMMIT_TITLE_ID: u32 = 1140;
 const COMMIT_VALUE_ID: u32 = 1141;
+const HEADROOM_ID: u32 = 1142;
+const COMMIT_PEAK_ID: u32 = 1143;
 const BAR_ID: u32 = 1150;
 const STATUS_ID: u32 = 1160;
 pub(crate) const DETAILS_COMMAND: u32 = 1161;
+const RULE_ID: u32 = 1170;
 
 struct Text {
     hwnd: Hwnd,
@@ -84,8 +90,11 @@ pub(crate) struct Dashboard {
     parent: Hwnd,
     metrics: [Metric; 3],
     physical_available: Text,
+    headroom: Text,
     commit_title: Text,
     commit_value: Text,
+    commit_peak: Text,
+    rules: [Text; 2],
     status: Text,
     details: Option<Hwnd>,
     showing_details: bool,
@@ -111,8 +120,14 @@ impl Dashboard {
                 Metric::new(parent, 2, false)?,
             ],
             physical_available: Text::new(parent, PHYSICAL_AVAILABLE_ID, TextAlignment::End)?,
+            headroom: Text::new(parent, HEADROOM_ID, TextAlignment::End)?,
             commit_title: Text::new(parent, COMMIT_TITLE_ID, TextAlignment::Start)?,
             commit_value: Text::new(parent, COMMIT_VALUE_ID, TextAlignment::End)?,
+            commit_peak: Text::new(parent, COMMIT_PEAK_ID, TextAlignment::Start)?,
+            rules: [
+                Text::new(parent, RULE_ID, TextAlignment::Start)?,
+                Text::new(parent, RULE_ID + 1, TextAlignment::Start)?,
+            ],
             status: Text::new(parent, STATUS_ID, TextAlignment::Wrapped)?,
             details,
             showing_details: false,
@@ -140,8 +155,13 @@ impl Dashboard {
             win::set_control_font(metric.detail.hwnd, &fonts.body);
         }
         win::set_control_font(self.physical_available.hwnd, &fonts.heading);
+        win::set_control_font(self.headroom.hwnd, &fonts.heading);
         win::set_control_font(self.commit_title.hwnd, &fonts.heading);
         win::set_control_font(self.commit_value.hwnd, &fonts.heading);
+        win::set_control_font(self.commit_peak.hwnd, &fonts.body);
+        for rule in &self.rules {
+            win::set_control_font(rule.hwnd, &fonts.body);
+        }
         win::set_control_font(self.status.hwnd, &fonts.body);
         if let Some(details) = self.details {
             win::set_control_font(details, &fonts.body);
@@ -157,7 +177,8 @@ impl Dashboard {
                 win::set_rtl_layout(hwnd, rtl);
             }
         }
-        for text in [&self.physical_available, &self.commit_title, &self.commit_value, &self.status] {
+        for text in [&self.physical_available, &self.headroom, &self.commit_title, &self.commit_value,
+            &self.commit_peak, &self.rules[0], &self.rules[1], &self.status] {
             win::set_rtl_layout(text.hwnd, rtl);
         }
         if let Some(details) = self.details {
@@ -196,16 +217,14 @@ impl Dashboard {
         let right = view.right;
         let content_width = right - left;
         let place = |hwnd, x, top, w, h| win::place_child(hwnd, x, y(top), w, y(top + h) - y(top));
-        let bar = |hwnd, top, h| win::place_memory_bar(hwnd, left, y(top), content_width, px(h));
-
-        // Keep the normal type sizes down to the minimum window. Only shrink
-        // text when Windows caps the entire window to a smaller work area.
-        let limit = px(304).max(1);
-        let font_dpi = if view.body >= limit {
-            dpi
-        } else {
-            (dpi * view.body as u32 / limit as u32 / 12 * 12).max(48)
+        let bar = |hwnd, top, h| {
+            let thickness = px(h).min(y(top + h) - y(top)).max(1);
+            win::place_memory_bar(hwnd, left, y(top), content_width, thickness)
         };
+        // The action footer is reserved first, even on a short work area.
+        // Scale the readings to their actual space, including high DPI.
+        let font_dpi = view.font_dpi(dpi);
+        let glyph = |value| win::scale_for_dpi(value, font_dpi);
         self.set_fonts(font_dpi)?;
         let columns = view.reading_widths(dpi, self.rtl);
         let status_y = view.end - px(90);
@@ -219,9 +238,9 @@ impl Dashboard {
             state.set(Some(Paint {
                 parent: self.parent,
                 palette: self.palette.unwrap_or(Palette::LIGHT),
-                cards: [view.card(12, 144), view.card(154, 344)],
-                rules: [view.rule(228), view.rule(300)],
-                icon: Rect::new(left, center - px(10), left + px(22), center + px(10)),
+                cards: [view.card(12, 148), view.card(158, BODY_UNITS)],
+                rules: [view.rule(234), view.rule(306), view.rule(363)],
+                icon: Rect::new(left, center - glyph(10), left + glyph(22), center + glyph(10)),
                 split: self.elevated.then_some(actions),
                 pressure: self.pressure,
                 percent: physical.percent.hwnd,
@@ -230,25 +249,29 @@ impl Dashboard {
                 settings,
                 plan: (!self.elevated).then_some(primary),
                 details: self.details,
-                dpi,
+                dpi: font_dpi,
             }));
         });
 
-        let icon_space = px(32).min(content_width);
+        let icon_space = glyph(32).min(content_width);
         place(physical.title.hwnd, left + icon_space, 20, content_width - icon_space, 26)?;
         place(physical.percent.hwnd, left, 46, columns.percent, 71)?;
-        place(physical.detail.hwnd, right - columns.text, 54, columns.text, 22)?;
-        place(self.physical_available.hwnd, right - columns.text, 78, columns.text, 24)?;
-        bar(physical.bar, 120, 8)?;
+        place(physical.detail.hwnd, right - columns.text, 46, columns.text, 23)?;
+        place(self.physical_available.hwnd, right - columns.text, 69, columns.text, 24)?;
+        place(self.headroom.hwnd, right - columns.text, 93, columns.text, 25)?;
+        bar(physical.bar, 127, 8)?;
 
-        for (metric, top) in [(pagefile, 162), (cache, 234)] {
+        for (metric, top) in [(pagefile, 168), (cache, 240)] {
             place(metric.title.hwnd, left, top, columns.text, 23)?;
             place(metric.percent.hwnd, right - columns.percent, top, columns.percent, 23)?;
             place(metric.detail.hwnd, left, top + 23, content_width, 22)?;
             bar(metric.bar, top + 49, 5)?;
         }
-        place(self.commit_title.hwnd, left, 310, columns.commit_title, 24)?;
-        place(self.commit_value.hwnd, right - columns.commit_value, 310, columns.commit_value, 24)?;
+        place(self.commit_title.hwnd, left, 310, columns.commit_title, 25)?;
+        place(self.commit_value.hwnd, right - columns.commit_value, 310, columns.commit_value, 25)?;
+        place(self.commit_peak.hwnd, left, 335, content_width, 23)?;
+        place(self.rules[0].hwnd, left, 368, content_width, 22)?;
+        place(self.rules[1].hwnd, left, 390, content_width, 22)?;
 
         let mut status_width = content_width;
         if let Some(details) = self.details && self.showing_details {
@@ -267,9 +290,12 @@ impl Dashboard {
     }
 
     pub(crate) fn show_readings(
-        &mut self, snapshot: Option<&MemorySnapshot>, labels: &Labels, levels: [u32; 2],
+        &mut self, monitor: &MemoryMonitor, labels: &Labels, levels: [u32; 2],
     ) {
-        let percent = snapshot.and_then(MemorySnapshot::physical_metrics).and_then(|m| m.usage_percent);
+        let now = monitor.now_ms;
+        let ru = labels.language() == "Русский";
+        let percent = monitor.physical.value().and_then(|m| m.usage_percent)
+            .filter(|_| monitor.physical.stale_age_ms(now).is_none());
         let pressure = Pressure::from_percent(percent, levels);
         if pressure != self.pressure {
             self.pressure = pressure;
@@ -290,14 +316,15 @@ impl Dashboard {
             "Русский" => "Системный кэш",
             _ => labels.text(ids::IDS_GROUP_3),
         };
-        let physical_title = if labels.language() == "Русский" { "Оперативная память" }
+        let physical_title = if ru { "Оперативная память" }
             else { labels.text(ids::IDS_GROUP_1) };
-        self.metrics[0].title.set(physical_title);
-        self.metrics[1].title.set(labels.text(ids::IDS_GROUP_2));
-        self.metrics[2].title.set(cache_title);
-        self.commit_title.set(PreviewText::Commit.get(labels));
+        let pagefile_title = match labels.language() {
+            "English" => "Pagefile on disk",
+            "Русский" => "Файл подкачки на диске",
+            _ => labels.text(ids::IDS_GROUP_2),
+        };
 
-        let amount = |bytes| memory_amount(bytes, labels.language() == "Русский");
+        let amount = |bytes| memory_amount(bytes, ru);
         let available = |bytes| available_text(labels.text(ids::IDS_ITEM_2), &amount(bytes), self.rtl);
         let of = PreviewText::Of.get(labels);
         let current = PreviewText::Current.get(labels);
@@ -305,11 +332,16 @@ impl Dashboard {
         let pending = PreviewText::ReadingMemory.get(labels);
         let unavailable = PreviewText::Unavailable.get(labels);
 
-        let readings = snapshot.map(|snapshot| [&snapshot.physical, &snapshot.pagefile, &snapshot.system_cache]);
+        let readings = [
+            (physical_title, &monitor.physical),
+            (pagefile_title, &monitor.pagefile),
+            (cache_title, &monitor.system_cache),
+        ];
         let suffix = format!(" {}", PreviewText::OfPeak.get(labels));
         for (index, metric) in self.metrics.iter_mut().enumerate() {
-            let reading = readings.map(|readings| readings[index]);
-            let value = reading.and_then(Reading::as_ref);
+            let (title, reading) = readings[index];
+            metric.title.set(&marked(title, reading.stale_age_ms(now), ru));
+            let value = reading.value();
             metric.show_percent(value.and_then(|m| m.usage_percent), if index == 2 { &suffix } else { "" });
             let detail = reading_text(reading, pending, unavailable, |m: &MemoryMetrics| {
                 let (used, total) = (amount(m.used_bytes), amount(m.total_bytes));
@@ -322,12 +354,42 @@ impl Dashboard {
             });
             metric.detail.set(&detail);
         }
-        let free = snapshot.and_then(MemorySnapshot::physical_metrics)
+        let free = monitor.physical.value()
             .map_or_else(String::new, |m| available(m.available_bytes));
         self.physical_available.set(&free);
-        let commit = reading_text(snapshot.map(|snapshot| &snapshot.commit), pending, unavailable,
+        let age = monitor.commit.stale_age_ms(now);
+        let headroom_label = match (ru, age.is_some()) {
+            (true, false) => "Запас до лимита выделения",
+            (true, true) => "Запас",
+            (false, false) => "Commit headroom",
+            (false, true) => "Headroom",
+        };
+        let headroom = monitor.commit.value().map_or_else(
+            || if monitor.commit.latest().is_some() { unavailable } else { "—" }.to_owned(),
+            |m| amount(m.available_bytes),
+        );
+        self.headroom.set(&marked(&available_text(headroom_label, &headroom, self.rtl), age, ru));
+        let title = if age.is_some() {
+            if ru { "Выделено" } else { "Commit" }
+        } else { PreviewText::Commit.get(labels) };
+        self.commit_title.set(&marked(title, age, ru));
+        let commit = reading_text(&monitor.commit, pending, unavailable,
             |m| format!("{} {of} {}", amount(m.committed_bytes), amount(m.limit_bytes)));
         self.commit_value.set(&commit);
+        let peak = monitor.commit.value().and_then(|value| value.peak_bytes);
+        let title = match (ru, monitor.between_peak_bytes().is_some()) {
+            (true, true) => "Новый пик выделения между опросами",
+            (false, true) => "New commit peak between readings",
+            (true, false) => "Пик выделения с запуска Windows",
+            (false, false) => "Commit peak since startup",
+        };
+        let peak = peak.map_or_else(|| "—".to_owned(), amount);
+        self.commit_peak.set(&marked(&format!("{title} · {peak}"), age, ru));
+    }
+
+    pub(crate) fn show_rules(&mut self, threshold: &str, interval: &str) {
+        self.rules[0].set(threshold);
+        self.rules[1].set(interval);
     }
 
     /// Only a change in the space reserved for the button needs a relayout.
@@ -365,27 +427,24 @@ fn available_text(label: &str, amount: &str, rtl: bool) -> String {
     format!("{label} {mark}{amount}")
 }
 
-fn reading_text<T>(
-    reading: Option<&Reading<T>>, pending: &str, unavailable: &str, display: impl FnOnce(&T) -> String,
-) -> String {
-    match reading {
-        Some(Reading::Available(value)) => display(value),
-        Some(Reading::ApiError { code, .. }) => format!("{unavailable} (0x{code:08X})"),
-        Some(Reading::Unavailable) => unavailable.to_owned(),
-        None => pending.to_owned(),
+fn marked(text: &str, age_ms: Option<u64>, russian: bool) -> String {
+    match age_ms {
+        Some(age) => format!("{text} · {}", stale_text(age, russian)),
+        None => text.to_owned(),
     }
 }
 
-pub(crate) fn memory_amount(bytes: u64, russian: bool) -> String {
-    let mib = bytes as f64 / (1024.0 * 1024.0);
-    let amount = if mib >= 1024.0 {
-        let unit = if russian { "ГиБ" } else { "GiB" };
-        format!("{:.2} {unit}", mib / 1024.0)
-    } else {
-        let unit = if russian { "МиБ" } else { "MiB" };
-        format!("{mib:.1} {unit}")
-    };
-    if russian { amount.replace('.', ",") } else { amount }
+fn reading_text<T: Copy>(
+    reading: &MetricHistory<T>, pending: &str, unavailable: &str, display: impl FnOnce(&T) -> String,
+) -> String {
+    if let Some(value) = reading.value() {
+        return display(value);
+    }
+    match reading.latest() {
+        Some(Reading::ApiError { code, .. }) => format!("{unavailable} (0x{code:08X})"),
+        Some(_) => unavailable.to_owned(),
+        None => pending.to_owned(),
+    }
 }
 
 struct ReadingWidths {
@@ -411,7 +470,7 @@ impl Layout {
     fn new(width: i32, height: i32, dpi: u32) -> Self {
         let px = |value| win::scale_for_dpi(value, dpi);
         let stage = width.min(px(768));
-        let height_used = height.min(px(552));
+        let height_used = height.min(px(624));
         let top = (height - height_used) / 2;
         let inset = px(16).min(stage / 4);
         let margin = px(12).min(stage / 4);
@@ -420,6 +479,18 @@ impl Layout {
             left, right: width - left, inset, top,
             body: (height_used - px(96)).max(0), end: top + height_used,
         }
+    }
+
+    fn font_dpi(self, dpi: u32) -> u32 {
+        let width = self.right - self.left;
+        let by_height = (self.body * 96 / 368).max(48) as u32;
+        let by_width = (width * 96 / 432).max(48) as u32;
+        // A 15 px Segoe UI Semibold heading with the longest Russian
+        // headroom value measures 318 px. Keep a little rounding margin on
+        // tall, narrow windows where the height alone permits full-size type.
+        let column = self.reading_widths(dpi, false).text;
+        let by_headroom = (column * 96 / 324).max(48) as u32;
+        dpi.min(by_height).min(by_width).min(by_headroom)
     }
 
     fn reading_widths(self, dpi: u32, rtl: bool) -> ReadingWidths {
@@ -437,7 +508,7 @@ impl Layout {
     }
 
     fn y(self, unit: i32) -> i32 {
-        self.top + (unit * self.body + 172) / 344
+        self.top + (unit * self.body + BODY_UNITS / 2) / BODY_UNITS
     }
 
     fn card(self, start: i32, end: i32) -> Rect {
@@ -552,7 +623,7 @@ struct Paint {
     parent: Hwnd,
     palette: Palette,
     cards: [Rect; 2],
-    rules: [Rect; 2],
+    rules: [Rect; 3],
     icon: Rect,
     split: Option<Rect>,
     pressure: Pressure,
@@ -701,8 +772,8 @@ mod tests {
             let px = |value| win::scale_for_dpi(value, dpi);
             for (w, h) in [(494, 413), (520, 441), (800, 590), (1920, 1040)] {
                 let view = Layout::new(px(w), px(h), dpi);
-                let top = view.card(12, 144);
-                let lower = view.card(154, 344);
+                let top = view.card(12, 148);
+                let lower = view.card(158, BODY_UNITS);
                 assert!(top.top > 0 && top.bottom < lower.top);
                 assert_eq!(top.left, lower.left);
                 assert_eq!(top.right, lower.right);
@@ -710,15 +781,87 @@ mod tests {
                 assert!(view.right <= lower.right - px(16));
                 assert!(view.right - view.left >= px(436));
                 assert!(view.right - view.left <= px(714));
-                assert!(view.y(120) + px(8) < top.bottom);
-                assert!(view.y(211) + px(5) < view.rule(228).top);
-                assert!(view.y(283) + px(5) < view.rule(300).top);
-                assert!(view.y(334) < lower.bottom);
+                assert!(view.y(127) + px(8) < top.bottom);
+                assert!(view.y(217) + px(5) < view.rule(234).top);
+                assert!(view.y(289) + px(5) < view.rule(306).top);
+                assert!(view.y(358) < view.rule(363).top);
+                assert!(view.y(412) < lower.bottom);
                 assert!(lower.bottom + px(6) <= view.end - px(90) + 1);
                 assert!(view.end <= px(h));
                 assert!(((px(h) - view.end) - view.top).abs() <= 1);
             }
         }
+    }
+
+    #[test]
+    fn work_area_caps_keep_both_rules_and_action_footer_visible() {
+        for dpi in [96, 120, 144, 168, 192] {
+            let px = |value| win::scale_for_dpi(value, dpi);
+            for (screen_w, screen_h) in [(1024, 768), (1280, 720), (1366, 768), (1920, 1080)] {
+                for (outer_w, outer_h) in [MINIMUM_SIZE, DEFAULT_SIZE] {
+                    // Bound the client by the monitor, a taskbar, the sizing
+                    // frame and title bar. All dimensions below are pixels.
+                    let width = px(outer_w).min(screen_w) - px(16);
+                    let height = px(outer_h).min(screen_h - px(48)) - px(39);
+                    let view = Layout::new(width, height, dpi);
+                    let action_top = view.end - px(50);
+                    let status_top = view.end - px(90);
+                    assert!(view.y(412) < view.y(BODY_UNITS));
+                    assert!(view.y(BODY_UNITS) <= status_top);
+                    assert!(status_top < action_top);
+                    assert!(action_top + px(40) <= height);
+                    let font_dpi = view.font_dpi(dpi);
+                    assert!(font_dpi <= dpi && font_dpi >= 48);
+                    let text_height = win::scale_for_dpi(14, font_dpi);
+                    assert!(view.y(390) - view.y(368) >= text_height);
+                    assert!(view.y(412) - view.y(390) >= text_height);
+                    assert!(view.y(118) - view.y(93) >= win::scale_for_dpi(15, font_dpi));
+                    assert!(view.reading_widths(dpi, true).text >= win::scale_for_dpi(260, font_dpi));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn headroom_and_two_line_privilege_warning_fit_a_tall_narrow_window() {
+        // GDI GetTextExtentPoint32W, Segoe UI normal 14 DIP / semibold 15.
+        // Account for the 4 DIP inset on each side of the details button.
+        for (dpi, save_failed, restart) in [
+            (96, 80, 313), (120, 102, 404), (144, 121, 479),
+            (168, 146, 568), (192, 160, 634),
+        ] {
+            let px = |value| win::scale_for_dpi(value, dpi);
+            for width in [494, 532, 600] {
+                let view = Layout::new(px(width), px(624), dpi);
+                let font_dpi = view.font_dpi(dpi);
+                let column = view.reading_widths(dpi, false).text;
+                assert!(column >= win::scale_for_dpi(318, font_dpi));
+                let content = view.right - view.left;
+                let button = px(92).min(content / 4);
+                assert!(button - 2 * px(4) >= save_failed);
+                assert!(content - button - px(6) >= restart);
+            }
+        }
+    }
+
+    #[test]
+    fn first_failure_kept_value_and_recovery_have_distinct_captions() {
+        use crate::status::Sample;
+        let mut monitor = MemoryMonitor::default();
+        let detail = |m: &MemoryMonitor| reading_text(&m.physical, "pending", "no data",
+            |value| format!("{}%", value.usage_percent.unwrap()));
+        assert_eq!(detail(&monitor), "pending");
+        monitor.observe_light(Sample::api_error(0, "test", 5), 0, 1500);
+        assert_eq!(detail(&monitor), "no data (0x00000005)");
+        monitor.observe_light(Sample::available(100, MemoryMetrics::from_total_used(100, 0)), 100, 1500);
+        assert_eq!(detail(&monitor), "0%");
+        monitor.observe_light(Sample::unavailable(1100), 1100, 1500);
+        assert_eq!(detail(&monitor), "0%");
+        let age = monitor.physical.stale_age_ms(monitor.now_ms);
+        assert_eq!(marked("RAM", age, false), "RAM · stale 1s");
+        assert_eq!(marked("ОЗУ", age, true), "ОЗУ · устар. 1с");
+        monitor.observe_light(Sample::available(1200, MemoryMetrics::from_total_used(100, 0)), 1200, 1500);
+        assert_eq!(marked("RAM", monitor.physical.stale_age_ms(1200), false), "RAM");
     }
 
     #[test]

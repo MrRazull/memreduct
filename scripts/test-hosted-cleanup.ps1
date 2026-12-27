@@ -4,7 +4,7 @@
 param()
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$base = 'f6a387d7cbc91f4e5c90b5aa22e001db95b43752'
+$base = '3e5e4c12706c7a35d015f6cdc598e1536a035772'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or
     $env:MR_HOST_TYPE -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
     $env:GITHUB_REPOSITORY -cne 'MrRazull/memreduct' -or
@@ -31,9 +31,10 @@ try {
 . (Join-Path $PSScriptRoot 'rust-preview-artifacts.ps1')
 $arch = $env:RUNNER_ARCH.ToLowerInvariant()
 $triple = Get-MrRustTarget $arch
-$package = Join-Path $env:RUNNER_TEMP 'memreduct-rs-preview-package'
+$package = Join-Path $env:RUNNER_TEMP 'memreduct-rs-cleanup-package'
 $pins = @{
     Architecture=$arch; PackageDirectory=$package; Commit=$head
+    BuildDirectory=Join-Path $env:RUNNER_TEMP 'memreduct-rs-build'
     PackageSha256=$env:MR_PACKAGE_SHA; SourceSha256=$env:MR_SOURCE_SHA; PeSha256=$env:MR_PE_SHA
 }
 $null = & "$PSScriptRoot/test-rust-ci-pins.ps1" @pins

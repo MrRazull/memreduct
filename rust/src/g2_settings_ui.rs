@@ -380,6 +380,10 @@ impl SettingsControls {
 
     /// Display the host's destination without touching the file. The editor
     /// never reads the path back as input to a settings transaction.
+    pub(crate) fn diagnostics_checked(&self) -> bool {
+        native::checked(self.field(Field::DiagnosticLogging))
+    }
+
     pub fn set_diagnostic_path(&self, path: &std::path::Path) -> Result<(), String> {
         win::set_window_text(self.field(Field::DiagnosticPath), &path.to_string_lossy())
             .map_err(|error| error.to_string())

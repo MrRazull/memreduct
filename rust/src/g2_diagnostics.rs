@@ -5,7 +5,7 @@
 
 use std::fmt::Write as _;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::g2_coordinator::{AcceptedCompletion, StartFailure};
@@ -14,10 +14,21 @@ use crate::plan::CleanReport;
 use crate::status::AttemptOutcome;
 
 const LIMIT: u64 = 1024 * 1024;
-const HEADER: &str = r#"{"schema":1,"event":""#;
+const HEADER: &str = r#"{"schema":2,"event":""#;
+
+/// Schema 1 readers require their own prefix. Never append to, truncate
+/// or migrate their file, even when it is full or inaccessible.
+pub(crate) fn path(profile: &Path) -> PathBuf {
+    profile.with_extension("diagnostics.v2.jsonl")
+}
 
 pub(crate) fn append_enabled(profile: &Path) -> io::Result<()> {
     append(profile, header("diagnostic_enabled"))
+}
+
+/// An explicit write check is neither a settings change nor a cleanup.
+pub(crate) fn append_check(profile: &Path) -> io::Result<()> {
+    append(profile, header("diagnostic_check"))
 }
 
 pub(crate) fn append_start_failure(
@@ -106,8 +117,21 @@ fn write_report(line: &mut String, report: &CleanReport) {
     );
     let _ = write!(
         line,
-        r#","bytes_before":{},"bytes_after":{},"bytes_released":{},"privileges_status":"0x{:08X}","privileges_restore_status":{},"first_error":"0x{:08X}","regions":["#,
+        r#","bytes_before":{},"bytes_after":{},"bytes_released":{}"#,
         nullable(report.bytes_before), nullable(report.bytes_after), nullable(report.bytes_released),
+    );
+    // Keep raw pairs even if the driver returned inconsistent numbers. The
+    // corresponding used value and the signed delta are then unavailable.
+    let _ = write!(
+        line,
+        r#","total_before":{},"available_before":{},"total_after":{},"available_after":{},"available_delta":{}"#,
+        nullable(report.memory_before.map(|m| m.total)), nullable(report.memory_before.map(|m| m.available)),
+        nullable(report.memory_after.map(|m| m.total)), nullable(report.memory_after.map(|m| m.available)),
+        nullable(report.available_delta()),
+    );
+    let _ = write!(
+        line,
+        r#","privileges_status":"0x{:08X}","privileges_restore_status":{},"first_error":"0x{:08X}","regions":["#,
         report.privileges_status, status(report.privileges_restore_status), report.first_error,
     );
     for (index, region) in report.regions.iter().enumerate() {
@@ -235,7 +259,7 @@ mod destination {
         }
         let file = OpenOptions::new().read(true).append(true).create(true)
             .share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(profile.with_extension("diagnostics.jsonl"))?;
+            .open(super::path(profile))?;
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(invalid());
@@ -261,12 +285,11 @@ mod destination {
 mod tests {
     use super::*;
     use crate::g2_coordinator::{ActiveJob, JobSource};
-    use crate::plan::{self, CleanupRequest, CleanupSource, FakeBackend};
+    use crate::plan::{self, CleanupRequest, CleanupSource, FakeBackend, PhysicalMemory};
     use crate::status::Triggers;
     use crate::{mask, win};
     use std::fs::{self, OpenOptions};
     use std::os::windows::fs::{OpenOptionsExt, symlink_dir};
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     struct Scratch {
@@ -283,7 +306,7 @@ mod tests {
             ));
             fs::create_dir(&dir).unwrap();
             let profile = dir.join("private-name.ini");
-            let log = dir.join("private-name.diagnostics.jsonl");
+            let log = dir.join("private-name.diagnostics.v2.jsonl");
             Self { dir, profile, log }
         }
     }
@@ -291,6 +314,7 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.profile);
+            let _ = fs::remove_file(self.profile.with_extension("diagnostics.jsonl"));
             let _ = fs::remove_file(&self.log);
             let _ = fs::remove_dir(self.dir.join("link"));
             let _ = fs::remove_dir(&self.dir);
@@ -337,11 +361,77 @@ mod tests {
         }
         assert!(lines[1].ends_with(concat!(
             r#","source":"manual","attempt":"success","not_started":null,"history_saved":true,"job_id":8,"generation":3,"started_ms":100,"finished_ms":123,"duration_ms":23,"triggers":{"interval":false,"threshold":false},"report":{"requested_mask":1,"effective_mask":1,"completed":true,"elevation_required":false,"region_count":1,"succeeded_count":1,"failed_count":0,"skipped_count":0,"#,
-            r#""bytes_before":0,"bytes_after":null,"bytes_released":null,"privileges_status":"0x00000000","privileges_restore_status":null,"first_error":"0x00000000","regions":[{"key":"workingSet","attempted":true,"succeeded":true,"status":"0x00000000","duration_ms":1}],"volume_flush":null}}"#,
+            r#""bytes_before":0,"bytes_after":null,"bytes_released":null,"total_before":null,"available_before":null,"total_after":null,"available_after":null,"available_delta":null,"#,
+            r#""privileges_status":"0x00000000","privileges_restore_status":null,"first_error":"0x00000000","regions":[{"key":"workingSet","attempted":true,"succeeded":true,"status":"0x00000000","duration_ms":1}],"volume_flush":null}}"#,
         )));
         assert!(lines[2].ends_with(
             r#","source":"auto","attempt":"failure","not_started":"thread_start","history_saved":false}"#
         ));
+    }
+
+    #[test]
+    fn upgrade_reopen_and_rollback_keep_each_schema_in_its_own_file() {
+        let temp = Scratch::new();
+        let v1_path = temp.profile.with_extension("diagnostics.jsonl");
+        let v1_line = "{\"schema\":1,\"event\":\"diagnostic_enabled\"}\n";
+        assert_eq!(path(&temp.profile), temp.log);
+        assert_ne!(v1_path, temp.log);
+        fs::write(&v1_path, v1_line).unwrap();
+        append_check(&temp.profile).unwrap();
+        let v2 = fs::read_to_string(&temp.log).unwrap();
+        assert!(v2.starts_with(r#"{"schema":2,"event":"diagnostic_check","unix_ms":"#));
+        assert!(v2.ends_with(&format!(",\"version\":\"{}\"}}\n", crate::VERSION)));
+        assert_eq!(v2.lines().count(), 1);
+        assert!(!v2.contains("job_id") && !v2.contains("attempt") && !v2.contains("report"));
+        assert_eq!(fs::read_to_string(&v1_path).unwrap(), v1_line);
+
+        // Simulate the old writer after rollback, then reopen the updated
+        // writer. No old record can change the new file or block its use.
+        OpenOptions::new().append(true).open(&v1_path).unwrap().write_all(v1_line.as_bytes()).unwrap();
+        assert_eq!(fs::read_to_string(&temp.log).unwrap(), v2);
+        append_enabled(&temp.profile).unwrap();
+        let reopened = fs::read_to_string(&temp.log).unwrap();
+        assert!(reopened.starts_with(&v2));
+        assert!(reopened[v2.len()..].starts_with(r#"{"schema":2,"event":"diagnostic_enabled""#));
+        assert_eq!(fs::read_to_string(&v1_path).unwrap(), v1_line.repeat(2));
+    }
+
+    #[test]
+    fn full_unavailable_or_misplaced_v1_never_gets_a_v2_record() {
+        let temp = Scratch::new();
+        let v1_path = temp.profile.with_extension("diagnostics.jsonl");
+        let v1 = "{\"schema\":1,\"event\":\"diagnostic_enabled\"}\n";
+        let full = format!("{}{}\n", v1.trim_end(), " ".repeat(LIMIT as usize - v1.len()));
+        assert_eq!(full.len() as u64, LIMIT);
+        fs::write(&v1_path, &full).unwrap();
+        {
+            let _lock = OpenOptions::new().read(true).share_mode(0).open(&v1_path).unwrap();
+            append_check(&temp.profile).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&v1_path).unwrap(), full);
+        fs::write(&temp.log, v1).unwrap();
+        assert_eq!(append_check(&temp.profile).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&temp.log).unwrap(), v1);
+    }
+
+    #[test]
+    fn v2_records_raw_physical_bytes_and_unclipped_signed_changes() {
+        let mut report = accepted().report.unwrap();
+        let pair = |total, available| Some(PhysicalMemory { total, available });
+        for (before, after, expected) in [
+            (pair(8, 2), pair(10, 3), r#""bytes_before":6,"bytes_after":7,"bytes_released":0,"total_before":8,"available_before":2,"total_after":10,"available_after":3,"available_delta":1,"#),
+            (pair(10, 3), pair(8, 2), r#""bytes_before":7,"bytes_after":6,"bytes_released":1,"total_before":10,"available_before":3,"total_after":8,"available_after":2,"available_delta":-1,"#),
+            (pair(1, 0), pair(2, 0), r#""bytes_before":1,"bytes_after":2,"bytes_released":0,"total_before":1,"available_before":0,"total_after":2,"available_after":0,"available_delta":0,"#),
+            (None, pair(2, 0), r#""bytes_before":null,"bytes_after":2,"bytes_released":null,"total_before":null,"available_before":null,"total_after":2,"available_after":0,"available_delta":null,"#),
+            (pair(2, 0), pair(1, 2), r#""bytes_before":2,"bytes_after":null,"bytes_released":null,"total_before":2,"available_before":0,"total_after":1,"available_after":2,"available_delta":null,"#),
+            (pair(0, 0), pair(1, 1), r#""bytes_before":null,"bytes_after":0,"bytes_released":null,"total_before":0,"available_before":0,"total_after":1,"available_after":1,"available_delta":null,"#),
+            (pair(u64::MAX, u64::MAX), pair(1, 0), r#""available_delta":-18446744073709551615,"#),
+        ] {
+            report.set_memory_samples(before, after);
+            let mut json = String::new();
+            write_report(&mut json, &report);
+            assert!(json.contains(expected), "{json}");
+        }
     }
 
     #[test]

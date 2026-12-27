@@ -22,7 +22,8 @@
 //!   stays `false`. (Open point for the integrator; C wrote it on partial
 //!   success.)
 //! * `bytes_released = bytes_before - bytes_after` only when `after < before`,
-//!   otherwise zero (C semantics).
+//!   otherwise zero (C semantics). These are used bytes. A signed change in
+//!   available RAM instead requires the original physical memory readings.
 
 use crate::mask::{self, Region};
 
@@ -254,6 +255,25 @@ impl RegionResult {
     }
 }
 
+/// One physical memory reading in bytes. Keep the two raw values together
+/// even for an inconsistent sample, so diagnostics can distinguish it from
+/// a failed read. Only a checked reading may contribute to a measurement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalMemory {
+    pub total: u64,
+    pub available: u64,
+}
+
+impl PhysicalMemory {
+    pub fn checked(self) -> Option<Self> {
+        (self.total != 0 && self.available <= self.total).then_some(self)
+    }
+
+    fn used(self) -> Option<u64> {
+        self.checked().map(|sample| sample.total - sample.available)
+    }
+}
+
 /// Full result of a cleanup plan attempt.
 ///
 /// `requested_mask` and `effective_mask` preserve the original and applied
@@ -275,6 +295,11 @@ pub struct CleanReport {
     pub succeeded_count: u32,
     pub failed_count: u32,
     pub skipped_count: u32,
+    /// Original readings, if collected. Total physical RAM can change during
+    /// a job. Never infer these values from the legacy used-byte counters.
+    pub memory_before: Option<PhysicalMemory>,
+    pub memory_after: Option<PhysicalMemory>,
+    /// Used physical bytes and their saturating decrease (CLI contract).
     pub bytes_before: Option<u64>,
     pub bytes_after: Option<u64>,
     pub bytes_released: Option<u64>,
@@ -290,11 +315,36 @@ pub struct CleanReport {
 }
 
 impl CleanReport {
-    /// Records a delta only when both measurements are available.
+    /// Accept legacy used-byte samples only. Invalidate any previous raw
+    /// readings so a later report cannot display a stale available delta.
     pub fn set_memory_bounds(&mut self, before: Option<u64>, after: Option<u64>) {
+        self.memory_before = None;
+        self.memory_after = None;
         self.bytes_before = before;
         self.bytes_after = after;
         self.bytes_released = before.zip(after).map(|(before, after)| before.saturating_sub(after));
+    }
+
+    /// Derive the CLI and desktop results from the very same two reads.
+    pub fn set_memory_samples(&mut self, before: Option<PhysicalMemory>, after: Option<PhysicalMemory>) {
+        self.set_memory_bounds(before.and_then(PhysicalMemory::used), after.and_then(PhysicalMemory::used));
+        self.memory_before = before;
+        self.memory_after = after;
+    }
+
+    /// Signed bytes. The entire difference of two u64 readings fits in i128.
+    pub fn available_delta(&self) -> Option<i128> {
+        let before = self.memory_before?.checked()?;
+        let after = self.memory_after?.checked()?;
+        Some(i128::from(after.available) - i128::from(before.available))
+    }
+
+    /// Simulate a fixed-size machine for desktop fixtures expressed in used bytes.
+    #[cfg(all(test, feature = "gui"))]
+    pub(crate) fn set_test_used_memory(&mut self, before: Option<u64>, after: Option<u64>) {
+        let total = before.max(after).unwrap_or(0).max(1);
+        let sample = |used| PhysicalMemory { total, available: total - used };
+        self.set_memory_samples(before.map(sample), after.map(sample));
     }
 
     pub fn record_privilege_restore(&mut self, status: u32) {
@@ -331,6 +381,17 @@ pub fn execute_with<B: CleanBackend + ?Sized>(
     context: &ExecutionContext,
     backend: &mut B,
 ) -> CleanReport {
+    execute_with_progress(plan, context, backend, |_, _, _| {})
+}
+
+/// Notify the worker immediately before dispatching each planned region.
+/// Indices start at 1. The backend still decides whether to skip a region.
+pub fn execute_with_progress<B: CleanBackend + ?Sized>(
+    plan: &CleanupPlan,
+    context: &ExecutionContext,
+    backend: &mut B,
+    mut on_region: impl FnMut(usize, usize, Region),
+) -> CleanReport {
     if context.elevation_required {
         return CleanReport {
             requested_mask: plan.requested_mask(),
@@ -340,6 +401,8 @@ pub fn execute_with<B: CleanBackend + ?Sized>(
             succeeded_count: 0,
             failed_count: 0,
             skipped_count: 0,
+            memory_before: None,
+            memory_after: None,
             bytes_before: None,
             bytes_after: None,
             bytes_released: None,
@@ -359,7 +422,8 @@ pub fn execute_with<B: CleanBackend + ?Sized>(
     let mut skipped_count = 0u32;
     let mut first_error = 0u32;
 
-    for &region in &plan.regions {
+    for (index, &region) in plan.regions.iter().enumerate() {
+        on_region(index + 1, plan.regions.len(), region);
         let outcome = backend.clean_region(region);
         let attempted = outcome.attempted;
         let succeeded = outcome.succeeded();
@@ -393,6 +457,8 @@ pub fn execute_with<B: CleanBackend + ?Sized>(
         succeeded_count,
         failed_count,
         skipped_count,
+        memory_before: None,
+        memory_after: None,
         bytes_before: None,
         bytes_after: None,
         bytes_released: None,
@@ -843,6 +909,33 @@ mod tests {
         assert_eq!(report.bytes_before, None);
         assert_eq!(report.bytes_after, None);
         assert_eq!(report.bytes_released, None);
+    }
+
+    #[test]
+    fn available_delta_checks_both_raw_readings_and_never_uses_stale_samples() {
+        let mut report = execute(&full_plan(CleanupSource::Manual), &mut FakeBackend::all_success());
+        let min = Some(PhysicalMemory { total: 1, available: 0 });
+        let max = Some(PhysicalMemory { total: u64::MAX, available: u64::MAX });
+        for (before, after, change) in [
+            (min, max, i128::from(u64::MAX)), (max, min, -i128::from(u64::MAX)), (min, min, 0),
+        ] {
+            report.set_memory_samples(before, after);
+            assert_eq!(report.available_delta(), Some(change));
+        }
+        report.set_memory_bounds(Some(100), Some(30));
+        assert_eq!(report.available_delta(), None);
+        assert_eq!(report.bytes_released, Some(70));
+        for bad in [None, Some(PhysicalMemory { total: 0, available: 0 }),
+                     Some(PhysicalMemory { total: 2, available: 3 })] {
+            for (before, after) in [(bad, min), (min, bad)] {
+                report.set_memory_samples(before, after);
+                assert_eq!(report.available_delta(), None);
+                assert_eq!(report.bytes_released, None);
+                assert_eq!(report.bytes_before, (before == min).then_some(1));
+                assert_eq!(report.bytes_after, (after == min).then_some(1));
+                assert!(report.is_success() && !report.stats_updated);
+            }
+        }
     }
 
     #[test]

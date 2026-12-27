@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use crate::g2_dashboard::memory_amount;
 use crate::g2_locale::{Labels, PreviewText};
 use crate::g2_plan_preview::region_name;
-use crate::plan::CleanReport;
+use crate::plan::{CleanReport, PhysicalMemory};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CleanupOutcome {
@@ -77,16 +77,14 @@ fn amount(bytes: u64, russian: bool) -> String {
 }
 
 fn available_change(report: &CleanReport, russian: bool) -> String {
-    // Both samples are *used* physical bytes. A decrease means more RAM is
-    // available. Compare first to avoid signed overflow and unsigned clipping.
-    let Some((before, after)) = report.bytes_before.zip(report.bytes_after) else {
+    let Some(delta) = report.available_delta() else {
         return if russian {
             "Изменение доступной RAM неизвестно"
         } else {
             "Available RAM change unavailable"
         }.to_owned();
     };
-    let sign = match before.cmp(&after) {
+    let sign = match delta.cmp(&0) {
         std::cmp::Ordering::Greater => "+",
         std::cmp::Ordering::Less => "−",
         std::cmp::Ordering::Equal => return if russian {
@@ -96,7 +94,8 @@ fn available_change(report: &CleanReport, russian: bool) -> String {
         }.to_owned(),
     };
     let label = if russian { "Доступная RAM" } else { "Available RAM" };
-    format!("{label} {sign}{}", amount(before.abs_diff(after), russian))
+    // The difference between two u64 samples has magnitude at most u64::MAX.
+    format!("{label} {sign}{}", amount(delta.unsigned_abs() as u64, russian))
 }
 
 pub(crate) fn cleanup_outcome(labels: &Labels, report: &CleanReport) -> CleanupOutcome {
@@ -133,6 +132,16 @@ pub(crate) fn cleanup_outcome(labels: &Labels, report: &CleanReport) -> CleanupO
     let reading = |bytes: Option<u64>| bytes.map_or_else(
         || PreviewText::Unavailable.get(labels).to_owned(), |value| amount(value, russian),
     );
+    let before = report.memory_before.and_then(PhysicalMemory::checked);
+    let after = report.memory_after.and_then(PhysicalMemory::checked);
+    lines.push(format!("{} {} → {}",
+        text("RAM available before and after", "Доступно RAM до и после"),
+        reading(before.map(|m| m.available)), reading(after.map(|m| m.available))));
+    if let Some((before, after)) = before.zip(after).filter(|(a, b)| a.total != b.total) {
+        lines.push(format!("{} {} → {}",
+            text("Total RAM before and after", "Всего RAM до и после"),
+            amount(before.total, russian), amount(after.total, russian)));
+    }
     lines.push(format!("{} {} → {}",
         text("RAM used before and after", "Занято RAM до и после"),
         reading(report.bytes_before), reading(report.bytes_after)));
@@ -214,10 +223,10 @@ mod tests {
             (18, 18, "unchanged"),
             (1 << 30, (1 << 30) + 4096, "−4.0 KiB"),
             (u64::MAX, u64::MAX - 1, "+1 B"),
-            (0, u64::MAX, "−17179869184.00 GiB"),
-            (u64::MAX, 0, "+17179869184.00 GiB"),
+            (0, u64::MAX, "−16.00 EiB"),
+            (u64::MAX, 0, "+16.00 EiB"),
         ] {
-            report.set_memory_bounds(Some(before), Some(after));
+            report.set_test_used_memory(Some(before), Some(after));
             let result = cleanup_outcome(&labels, &report);
             assert!(!result.warning);
             assert_eq!(result.summary, format!("Completed 1 of 1\r\nAvailable RAM {change}"));
@@ -225,6 +234,50 @@ mod tests {
             assert_eq!(report.bytes_released, Some(before.saturating_sub(after)));
             assert!(!result.details.contains("released"));
         }
+    }
+
+    #[test]
+    fn changing_total_can_reverse_or_remove_the_used_byte_signal_in_both_ui_surfaces() {
+        let mut report = manual(mask::WORKING_SET, FakeBackend::all_success());
+        let labels = russian();
+        let before = PhysicalMemory { total: 8 << 30, available: 2 << 30 };
+        for (total, available, change, released) in [
+            (10_u64, 3_u64, "+1,00 ГиБ", 0_u64),
+            (6, 1, "−1,00 ГиБ", 1),
+            (6, 2, "без изменений", 2),
+        ] {
+            report.set_memory_samples(Some(before), Some(PhysicalMemory {
+                total: total << 30, available: available << 30,
+            }));
+            let result = cleanup_outcome(&labels, &report);
+            assert!(!result.warning);
+            assert_eq!(report.bytes_released, Some(released << 30));
+            let expected = format!("Выполнено 1 из 1\r\nДоступная RAM {change}");
+            assert_eq!(result.summary, expected);
+            assert_eq!(result.notification_text(&labels), expected);
+            assert!(result.details.contains(&format!("Доступно RAM до и после 2,00 ГиБ → {available},00 ГиБ")));
+            assert!(result.details.contains(&format!("Всего RAM до и после 8,00 ГиБ → {total},00 ГиБ")));
+        }
+    }
+
+    #[test]
+    fn bad_or_absent_raw_readings_never_fall_back_to_the_change_in_used_ram() {
+        let labels = Labels::english();
+        let mut report = manual(mask::WORKING_SET, FakeBackend::all_success());
+        let valid = Some(PhysicalMemory { total: 4096, available: 1024 });
+        for invalid in [None, Some(PhysicalMemory { total: 0, available: 0 }),
+                        Some(PhysicalMemory { total: 1, available: 2 })] {
+            for (before, after) in [(valid, invalid), (invalid, valid)] {
+                report.set_memory_samples(before, after);
+                let result = cleanup_outcome(&labels, &report);
+                assert!(result.summary.ends_with("Available RAM change unavailable"));
+                assert!(result.details.contains("1.0 KiB"));
+                assert!(result.details.contains(PreviewText::Unavailable.get(&labels)));
+                assert!(!result.details.contains("Total RAM before and after"));
+            }
+        }
+        report.set_memory_bounds(Some(10), Some(5));
+        assert!(cleanup_outcome(&labels, &report).summary.ends_with("Available RAM change unavailable"));
     }
 
     #[test]
@@ -243,7 +296,7 @@ mod tests {
             assert!(result.details.contains(expected), "{}", result.details);
             assert_eq!(report.bytes_released, None);
         }
-        report.set_memory_bounds(Some(0), Some(0));
+        report.set_test_used_memory(Some(0), Some(0));
         let result = cleanup_outcome(&labels, &report);
         assert_eq!(result.summary, "Выполнено 1 из 1\r\nДоступная RAM без изменений");
     }
@@ -268,7 +321,7 @@ mod tests {
             backend.set(Region::CombineMemoryLists, FakeBehavior::Skip);
             let plan = CleanupRequest::new(mask::DEFAULT, source).plan();
             let mut report = plan::execute(&plan, &mut backend);
-            report.set_memory_bounds(Some(12 << 20), Some(0));
+            report.set_test_used_memory(Some(12 << 20), Some(0));
             assert!(report.is_success());
             let completion = coordinator.complete(
                 JobOutcome::from_report(job.id, report, 200), 200, None, &mut launch,
@@ -288,7 +341,7 @@ mod tests {
     #[test]
     fn mixed_report_preserves_the_execution_order_and_all_errors_even_when_ram_falls() {
         let mut report = manual(mask::FULL, FakeBackend::mixed());
-        report.set_memory_bounds(Some(1 << 30), Some(2 << 30));
+        report.set_test_used_memory(Some(1 << 30), Some(2 << 30));
         report.volume_flush = Some(VolumeFlushReport {
             volumes_seen: 5, volumes_opened: 4, volumes_flushed: 2,
             open_failures: 1, flush_failures: 2, first_error: Some(STATUS_ACCESS_DENIED as i32),
@@ -337,7 +390,7 @@ mod tests {
     fn privilege_diagnostic_and_restore_failure_do_not_change_region_counts() {
         let mut report = manual(mask::WORKING_SET, FakeBackend::all_success());
         report.privileges_status = STATUS_NOT_ALL_ASSIGNED as u32;
-        report.set_memory_bounds(Some(0), Some(4096));
+        report.set_test_used_memory(Some(0), Some(4096));
         let labels = russian();
         let result = cleanup_outcome(&labels, &report);
         assert!(!result.warning);
@@ -365,7 +418,7 @@ mod tests {
         let catalog = LocaleCatalog::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../bin/memreduct.lng")).unwrap();
         let mut report = manual(mask::FULL, FakeBackend::mixed());
-        report.set_memory_bounds(Some(u64::MAX), Some(0));
+        report.set_test_used_memory(Some(u64::MAX), Some(0));
         for language in catalog.language_names().chain(["English", "missing"]) {
             let labels = catalog.select(Some(language));
             let normal = cleanup_outcome(&labels, &report);

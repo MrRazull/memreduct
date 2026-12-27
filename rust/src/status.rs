@@ -277,6 +277,9 @@ pub struct CommitMetrics {
     pub available_bytes: u64,
     /// `floor(committed / limit * 100)`; `None` when `limit_bytes == 0`.
     pub usage_percent: Option<u32>,
+    /// System-wide maximum since boot. It may exceed a subsequently lowered
+    /// limit. A missing or inconsistent peak never invalidates the headroom.
+    pub peak_bytes: Option<u64>,
 }
 
 impl CommitMetrics {
@@ -287,7 +290,31 @@ impl CommitMetrics {
             committed_bytes,
             available_bytes: limit_bytes.saturating_sub(committed_bytes),
             usage_percent: usage_percent(committed_bytes, limit_bytes),
+            peak_bytes: None,
         }
+    }
+
+    /// Convert one GetPerformanceInfo result. Never clamp an impossible
+    /// charge to a plausible "no headroom", or combine fields from two calls.
+    pub fn from_system_pages(total: u64, limit: u64, peak: u64, page_size: u64) -> Option<Self> {
+        if limit == 0 || !Self::valid_page_size(page_size) {
+            return None;
+        }
+        let available_bytes = limit.checked_sub(total)?.checked_mul(page_size)?;
+        let limit_bytes = limit.checked_mul(page_size)?;
+        let committed_bytes = total.checked_mul(page_size)?;
+        Some(Self {
+            limit_bytes,
+            committed_bytes,
+            available_bytes,
+            usage_percent: usage_percent(committed_bytes, limit_bytes),
+            peak_bytes: peak.checked_mul(page_size).filter(|bytes| *bytes >= committed_bytes),
+        })
+    }
+
+    /// Base pages on the supported Windows architectures, in bytes.
+    pub(crate) fn valid_page_size(bytes: u64) -> bool {
+        (4096..=65_536).contains(&bytes) && bytes.is_power_of_two()
     }
 }
 
@@ -322,6 +349,147 @@ impl MemorySnapshot {
             observed_at_ms: self.observed_at_ms,
             physical: self.physical,
         }
+    }
+}
+
+/// One display channel. A failed read and a skipped read have distinct
+/// effects. Only a successful sample can move the age anchor or lift a
+/// stale marker. The previous good value is never fed to the scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MetricHistory<T> {
+    latest: Option<Reading<T>>,
+    last_good: Option<(T, MonoMillis)>,
+    fresh_until_ms: Option<MonoMillis>,
+}
+
+impl<T: Copy> MetricHistory<T> {
+    fn record(&mut self, reading: Reading<T>, at_ms: MonoMillis, validity_ms: u64) {
+        self.latest = Some(reading);
+        self.fresh_until_ms = None;
+        if let Reading::Available(value) = reading {
+            self.last_good = Some((value, at_ms));
+            self.fresh_until_ms = Some(at_ms.saturating_add(validity_ms));
+        }
+    }
+
+    pub fn latest(&self) -> Option<&Reading<T>> {
+        self.latest.as_ref()
+    }
+
+    pub fn value(&self) -> Option<&T> {
+        self.last_good.as_ref().map(|(value, _)| value)
+    }
+
+    pub fn last_success_ms(&self) -> Option<MonoMillis> {
+        self.last_good.map(|(_, at)| at)
+    }
+
+    /// An immediate error may mark a zero-age value stale. No previous
+    /// measurement means there is no number or age to display.
+    pub fn stale_age_ms(&self, now: MonoMillis) -> Option<u64> {
+        let at = self.last_success_ms()?;
+        if at <= now && self.fresh_until_ms.is_some_and(|until| now <= until) {
+            return None;
+        }
+        Some(now.saturating_sub(at))
+    }
+}
+
+/// Read-only display history shared by the dashboard and tray. Physical
+/// samples are stamped before the heavy queries, so a slow query cannot
+/// make the earlier physical result appear younger.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryMonitor {
+    pub physical: MetricHistory<MemoryMetrics>,
+    pub pagefile: MetricHistory<MemoryMetrics>,
+    pub system_cache: MetricHistory<MemoryMetrics>,
+    pub commit: MetricHistory<CommitMetrics>,
+    pub now_ms: MonoMillis,
+    previous_peak: Option<(MonoMillis, u64, u64)>,
+    between_peak_bytes: Option<u64>,
+}
+
+impl MemoryMonitor {
+    /// A short, newly recorded system peak visible between two consecutive,
+    /// trustworthy full snapshots. Other spikes cannot be inferred here.
+    pub fn between_peak_bytes(&self) -> Option<u64> {
+        self.between_peak_bytes
+    }
+
+    fn break_chain(&mut self) {
+        self.previous_peak = None;
+        self.between_peak_bytes = None;
+    }
+
+    /// Before Explorer re-registration and on each monitoring tick, age
+    /// previous values without fabricating a failed query or advancing time
+    /// of last success. A missed full reading ends a peak comparison.
+    pub fn refresh_age(&mut self, now: MonoMillis) {
+        if now < self.now_ms || self.commit.stale_age_ms(now).is_some() {
+            self.break_chain();
+        }
+        self.now_ms = now;
+    }
+
+    /// A short suspend may fit inside an ordinary sampling interval. Treat
+    /// the pre-sleep data as stale even if the monotonic clock hardly moved.
+    pub fn note_resume(&mut self, now: MonoMillis) {
+        self.now_ms = now;
+        self.physical.fresh_until_ms = None;
+        self.pagefile.fresh_until_ms = None;
+        self.system_cache.fresh_until_ms = None;
+        self.commit.fresh_until_ms = None;
+        self.break_chain();
+    }
+
+    /// Record a base tick or a physical reading already made by an automatic
+    /// deadline or a worker completion. The other three channels are skipped.
+    pub fn observe_light(&mut self, sample: Sample, now: MonoMillis, validity_ms: u64) {
+        self.refresh_age(now);
+        let reading = match sample.physical {
+            Reading::Available(_) if !sample.is_valid() => Reading::Unavailable,
+            other => other,
+        };
+        self.physical.record(reading, sample.observed_at_ms, validity_ms);
+        if !reading.is_available() || self.physical.stale_age_ms(now).is_some() {
+            self.break_chain();
+        }
+    }
+
+    /// No API calls. The host supplies the freshness allowances for its
+    /// current base and full cadence, including timer scheduling tolerance.
+    pub fn observe_full(
+        &mut self, snapshot: &MemorySnapshot, now: MonoMillis, base_ms: u64, full_ms: u64,
+    ) {
+        self.observe_light(snapshot.sample(), now, base_ms);
+        let at = snapshot.observed_at_ms;
+        self.pagefile.record(snapshot.pagefile, at, full_ms);
+        self.system_cache.record(snapshot.system_cache, at, full_ms);
+        let commit = match snapshot.commit {
+            Reading::Available(value) if value.limit_bytes == 0
+                || value.committed_bytes > value.limit_bytes => Reading::Unavailable,
+            other => other,
+        };
+        self.commit.record(commit, at, full_ms);
+        let previous = self.previous_peak;
+        self.break_chain();
+        if !snapshot.sample().is_valid() || !snapshot.pagefile.is_available()
+            || !snapshot.system_cache.is_available() || self.physical.stale_age_ms(now).is_some()
+            || self.commit.stale_age_ms(now).is_some()
+        {
+            return;
+        }
+        let Some(value) = commit.available() else { return; };
+        let Some(peak) = value.peak_bytes.filter(|bytes| *bytes >= value.committed_bytes) else {
+            return;
+        };
+        if let Some((prev_at, prev_peak, prev_total)) = previous
+            && prev_at < at && at - prev_at <= full_ms
+            && peak > prev_peak && peak > prev_total && peak > value.committed_bytes
+        {
+            self.between_peak_bytes = Some(peak);
+        }
+        self.previous_peak = Some((at, peak, value.committed_bytes));
     }
 }
 
@@ -364,9 +532,12 @@ impl Sample {
         }
     }
 
-    /// Borrow physical metrics if the reading is available.
+    /// Borrow physical metrics only for a consistent RAM pair. The generic
+    /// metrics constructor retains malformed raw values for diagnostics.
     pub fn metrics(&self) -> Option<&MemoryMetrics> {
-        self.physical.as_ref()
+        self.physical.as_ref().filter(|value| {
+            value.total_bytes > 0 && value.available_bytes <= value.total_bytes
+        })
     }
 
     /// Usage percent if the reading is available and the total is non-zero.
@@ -1243,6 +1414,152 @@ mod tests {
         // u64 multiplication by 100 would overflow here; u128 keeps it exact.
         assert_eq!(usage_percent(max, max / 2), Some(100));
         assert_eq!(usage_percent(max / 100 * 99, max / 100), Some(100));
+    }
+
+    #[test]
+    fn system_commit_bounds_and_peak_are_checked_before_display() {
+        let from = CommitMetrics::from_system_pages;
+        const PAGE: u64 = 4096;
+        for size in [0, 1, 2048, 4095, 6000, 131_072, u64::MAX] {
+            assert!(from(1, 2, 1, size).is_none());
+        }
+        assert!(from(0, 0, 0, PAGE).is_none());
+        assert!(from(3, 2, 3, PAGE).is_none());
+        assert!(from(0, u64::MAX, 1, PAGE).is_none());
+        assert!(from(u64::MAX, u64::MAX, u64::MAX, PAGE).is_none());
+        let full = from(5, 5, 9, PAGE).unwrap();
+        assert_eq!(full.usage_percent, Some(100));
+        assert_eq!(full.available_bytes, 0);
+        assert_eq!(full.peak_bytes, Some(9 * PAGE), "limit may have fallen since the peak");
+        for peak in [0, 3, u64::MAX] {
+            let valid = from(4, 6, peak, PAGE).unwrap();
+            assert_eq!(valid.available_bytes, 2 * PAGE);
+            assert_eq!(valid.peak_bytes, None);
+        }
+        for size in [PAGE, 8192, 16_384, 65_536] {
+            let empty = from(0, 5, 0, size).unwrap();
+            assert_eq!(empty.available_bytes, 5 * size);
+            assert_eq!(empty.usage_percent, Some(0));
+        }
+    }
+
+    fn full_reading(at: u64, total: u64, peak: u64) -> MemorySnapshot {
+        MemorySnapshot {
+            observed_at_ms: at,
+            physical: Reading::Available(MemoryMetrics::from_total_available(100, 25)),
+            pagefile: Reading::Available(MemoryMetrics::from_total_used(100, 100)),
+            system_cache: Reading::Available(MemoryMetrics::from_total_used(100, 50)),
+            commit: Reading::Available(CommitMetrics::from_system_pages(total, 500, peak, 4096).unwrap()),
+        }
+    }
+
+    #[test]
+    fn system_limit_is_independent_of_ram_pagefile_and_process_limit() {
+        let mut monitor = MemoryMonitor::default();
+        let mut snapshot = full_reading(0, 100, 110);
+        for limit in [500, 300, 100] {
+            snapshot.commit = Reading::Available(
+                CommitMetrics::from_system_pages(100, limit, 110, 4096).unwrap());
+            snapshot.observed_at_ms += 2000;
+            monitor.observe_full(&snapshot, snapshot.observed_at_ms, 1500, 2500);
+            assert_eq!(monitor.physical.value().unwrap().available_bytes, 25);
+            assert_eq!(monitor.pagefile.value().unwrap().usage_percent, Some(100));
+            let headroom = monitor.commit.value().unwrap().available_bytes;
+            assert_eq!(headroom, (limit - 100) * 4096);
+        }
+    }
+
+    #[test]
+    fn monitor_keeps_errors_independent_and_skips_do_not_refresh_heavy_fields() {
+        let mut monitor = MemoryMonitor::default();
+        let failure = Reading::ApiError { api: "physical", code: 5 };
+        let mut snapshot = full_reading(0, 100, 120);
+        snapshot.physical = failure;
+        monitor.observe_full(&snapshot, 0, 1500, 2500);
+        assert_eq!(monitor.physical.latest(), Some(&failure));
+        assert_eq!(monitor.physical.last_success_ms(), None);
+        assert_eq!(monitor.physical.stale_age_ms(0), None);
+        assert!(monitor.physical.value().is_none());
+
+        monitor.observe_light(sample_pct(1000, 75), 1000, 1500);
+        assert_eq!(monitor.physical.last_success_ms(), Some(1000));
+        assert_eq!(monitor.pagefile.last_success_ms(), Some(0));
+        assert_eq!(monitor.commit.last_success_ms(), Some(0));
+        assert_eq!(monitor.system_cache.last_success_ms(), Some(0));
+        let malformed = Sample::available(1200, MemoryMetrics::from_total_available(100, 101));
+        assert!(!malformed.is_valid());
+        assert_eq!(malformed.fresh_usage_percent(1200, 5000), None);
+        assert_eq!(delta_between(&sample_pct(1000, 75), &malformed), None);
+        monitor.observe_light(malformed, 1200, 1500);
+        assert_eq!(monitor.physical.value().unwrap().usage_percent, Some(75));
+        assert_eq!(monitor.physical.stale_age_ms(1200), Some(200));
+        assert_eq!(monitor.pagefile.stale_age_ms(1200), None);
+
+        monitor.observe_light(sample_pct(2000, 75), 2000, 1500);
+        assert_eq!(monitor.physical.stale_age_ms(2000), None);
+        monitor.refresh_age(2501);
+        assert_eq!(monitor.physical.stale_age_ms(2501), None);
+        assert_eq!(monitor.system_cache.stale_age_ms(2501), Some(2501));
+        let mut next = full_reading(2600, 100, 120);
+        next.system_cache = Reading::Unavailable;
+        next.pagefile = Reading::Available(MemoryMetrics::default());
+        monitor.observe_full(&next, 2600, 1500, 2500);
+        assert_eq!(monitor.pagefile.last_success_ms(), Some(2600));
+        assert_eq!(monitor.pagefile.value().unwrap().total_bytes, 0);
+        assert_eq!(monitor.system_cache.last_success_ms(), Some(0));
+        assert_eq!(monitor.system_cache.latest(), Some(&Reading::Unavailable));
+        assert_eq!(monitor.system_cache.stale_age_ms(2600), Some(2600));
+        assert_eq!(monitor.commit.stale_age_ms(2600), None);
+    }
+
+    #[test]
+    fn only_a_new_record_strictly_above_both_adjacent_totals_is_a_between_peak() {
+        for (total, peak, expected) in [(99, 130, Some(130)), (99, 120, None),
+            (99, 119, None), (130, 130, None), (140, 130, None)]
+        {
+            let mut monitor = MemoryMonitor::default();
+            monitor.observe_full(&full_reading(0, 110, 120), 0, 1500, 2500);
+            assert_eq!(monitor.between_peak_bytes(), None);
+            monitor.observe_light(sample_pct(1000, 75), 1000, 1500);
+            monitor.observe_full(&full_reading(2000, total, peak), 2000, 1500, 2500);
+            assert_eq!(monitor.between_peak_bytes(), expected.map(|n| n * 4096));
+            monitor.observe_light(sample_pct(3000, 75), 3000, 1500);
+            assert_eq!(monitor.between_peak_bytes(), expected.map(|n| n * 4096));
+            monitor.observe_full(&full_reading(4000, total, peak), 4000, 1500, 2500);
+            assert_eq!(monitor.between_peak_bytes(), None);
+        }
+    }
+
+    #[test]
+    fn suspend_gap_malformed_peak_or_failed_queries_break_peak_continuity() {
+        for interruption in 0..7 {
+            let mut monitor = MemoryMonitor::default();
+            monitor.observe_full(&full_reading(0, 110, 120), 0, 1500, 2500);
+            match interruption {
+                0 => {
+                    monitor.note_resume(1000);
+                    assert_eq!(monitor.physical.stale_age_ms(1000), Some(1000));
+                    assert_eq!(monitor.commit.stale_age_ms(1000), Some(1000));
+                }
+                1 => monitor.observe_light(Sample::unavailable(1000), 1000, 1500),
+                2 => monitor.observe_full(&full_reading(1000, 150, 100), 1000, 1500, 2500),
+                3 | 4 => {
+                    let mut failed = full_reading(1000, 110, 120);
+                    if interruption == 3 {
+                        failed.commit = Reading::ApiError { api: "GetPerformanceInfo", code: 5 };
+                    } else {
+                        failed.system_cache = Reading::Unavailable;
+                    }
+                    monitor.observe_full(&failed, 1000, 1500, 2500);
+                }
+                _ => {}
+            }
+            let at = match interruption { 5 => 2600, 6 => 0, _ => 2000 };
+            monitor.observe_full(&full_reading(at, 100, 130), at, 1500, 2500);
+            assert_eq!(monitor.between_peak_bytes(), None, "case {interruption}");
+            monitor.observe_full(&full_reading(at + 2000, 100, 140), at + 2000, 1500, 2500);
+            assert_eq!(monitor.between_peak_bytes(), Some(140 * 4096));
+        }
     }
 
     #[test]

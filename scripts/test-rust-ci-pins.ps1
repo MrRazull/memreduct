@@ -8,6 +8,7 @@
 param(
     [Parameter(Mandatory)][ValidateSet('x64','arm64')][string]$Architecture,
     [Parameter(Mandatory)][string]$PackageDirectory,
+    [string]$BuildDirectory,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}\z')][string]$Commit,
     [Parameter(Mandatory,ParameterSetName='Capture')][switch]$Capture,
     [Parameter(Mandatory,ParameterSetName='Verify')][ValidatePattern('^[0-9a-f]{64}\z')][string]$PackageSha256,
@@ -75,6 +76,15 @@ foreach ($key in $symbols.Keys) {
         !(Test-MrPinnedText $images[0].pdbSha256 $pdb) -or !(Test-MrPinnedText $manifest.buildInfo.$key.symbolsSha256 $pdb)) {
         throw "PE or PDB mismatch for $key"
     }
+    if ($BuildDirectory) {
+        $exe = if ($key -eq 'gui') { 'memreduct-rs-gui.exe' } else { 'memreduct-rs.exe' }
+        $image = Get-Item -LiteralPath (Join-Path $BuildDirectory "$key/$exe") -Force
+        if ($image.PSIsContainer -or ($image.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            !(Test-MrPinnedText $images[0].sha256 (Get-MrSha256 $image.FullName))) {
+            throw "Build image differs from the native package for $key"
+        }
+    }
+    $pins["${key}Sha256"] = $images[0].sha256
 }
 if (@(Get-ChildItem -LiteralPath (Join-Path $PackageDirectory 'symbols') -File -Filter '*.pdb').Count -ne 2 -or
     @(Get-ChildItem -LiteralPath $PackageDirectory -File -Filter '*.msi').Count -ne [int]$Hosted.IsPresent) {
@@ -83,6 +93,8 @@ if (@(Get-ChildItem -LiteralPath (Join-Path $PackageDirectory 'symbols') -File -
 if ($Hosted) {
     $msi = Get-MrArtifactDigest "$base-unsigned.msi"
     $recipe = Get-MrArtifactDigest "$base-msi-source.zip"
+    $pins.MsiSha256 = $msi
+    $pins.RecipeSha256 = $recipe
     $receipts = @('msi-basic.json','msi-source.json')
     if (Test-Path -LiteralPath (Join-Path $PackageDirectory 'msi-owner.json')) { $receipts += 'msi-owner.json' }
     foreach ($name in $receipts) {

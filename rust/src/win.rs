@@ -114,6 +114,28 @@ pub struct MemoryStatusEx {
     pub avail_extended_virtual: u64,    // DWORDLONG ullAvailExtendedVirtual
 }
 
+/// Windows SDK psapi.h PERFORMANCE_INFORMATION, returned by
+/// GetPerformanceInfo. SIZE_T fields count pages except for PageSize itself.
+/// This is distinct from the NT class 2 SYSTEM_PERFORMANCE_INFORMATION.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct PerformanceInformation {
+    cb: u32,
+    commit_total: usize,
+    commit_limit: usize,
+    commit_peak: usize,
+    physical_total: usize,
+    physical_available: usize,
+    system_cache: usize,
+    kernel_total: usize,
+    kernel_paged: usize,
+    kernel_nonpaged: usize,
+    page_size: usize,
+    handle_count: u32,
+    process_count: u32,
+    thread_count: u32,
+}
+
 /// `TOKEN_ELEVATION` (4 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -558,6 +580,13 @@ const _: () = {
     assert!(offset_of!(SystemBasicInformation, active_processors_affinity_mask) == 48);
     assert!(offset_of!(SystemBasicInformation, number_of_processors) == 56);
 
+    assert!(size_of::<PerformanceInformation>() == 104);
+    assert!(offset_of!(PerformanceInformation, commit_total) == 8);
+    assert!(offset_of!(PerformanceInformation, commit_limit) == 16);
+    assert!(offset_of!(PerformanceInformation, commit_peak) == 24);
+    assert!(offset_of!(PerformanceInformation, page_size) == 80);
+    assert!(offset_of!(PerformanceInformation, thread_count) == 96);
+
     assert!(size_of::<SystemPerformanceInformation>() == 376);
     assert!(offset_of!(SystemPerformanceInformation, available_pages) == 44);
     assert!(offset_of!(SystemPerformanceInformation, committed_pages) == 48);
@@ -603,6 +632,11 @@ unsafe extern "system" {
     fn CloseHandle(object: Handle) -> i32;
     fn GetLastError() -> u32;
     fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    // PSAPI_VERSION >= 2. Kernel32 exports K32GetPerformanceInfo on Windows 7+.
+    #[link_name = "K32GetPerformanceInfo"]
+    fn GetPerformanceInfo(buffer: *mut PerformanceInformation, size: u32) -> i32;
+    fn CreateMemoryResourceNotification(notification_type: i32) -> Handle;
+    fn QueryMemoryResourceNotification(notification: Handle, state: *mut i32) -> i32;
     fn GetCurrentProcess() -> Handle;
     fn GetCurrentThread() -> Handle;
     fn CreateFileW(
@@ -863,6 +897,36 @@ pub fn is_elevated() -> bool {
 // 2. Memory snapshot.
 // ---------------------------------------------------------------------------
 
+/// An observation-only LowMemoryResourceNotification. Keep one instance for
+/// the observation session. Dropping it closes the kernel handle. The type
+/// owns no timer or worker and never changes the automatic cleanup policy.
+pub struct LowMemoryNotification(OwnedHandle);
+
+impl LowMemoryNotification {
+    /// Subscribe without blocking or probing the current state.
+    pub fn new() -> Result<Self, Win32Error> {
+        const LOW_MEMORY_RESOURCE_NOTIFICATION: i32 = 0;
+        // SAFETY: this is a valid MEMORY_RESOURCE_NOTIFICATION_TYPE. A
+        // successful call transfers one handle, owned only by OwnedHandle.
+        let raw = unsafe { CreateMemoryResourceNotification(LOW_MEMORY_RESOURCE_NOTIFICATION) };
+        OwnedHandle::new(raw).map(Self).ok_or_else(last_error)
+    }
+
+    /// Read the current signal once, without waiting. Two true readings do
+    /// not imply continuous pressure between them. An error is never false.
+    pub fn query(&self) -> Result<bool, Win32Error> {
+        let mut state = 0;
+        // SAFETY: self retains the live notification handle for this call.
+        // state is a writable Win32 BOOL. No pointer is retained.
+        let ok = unsafe { QueryMemoryResourceNotification(self.0.0, &mut state) };
+        Self::decode(ok, state, last_error)
+    }
+
+    fn decode(ok: i32, state: i32, error: impl FnOnce() -> Win32Error) -> Result<bool, Win32Error> {
+        if ok == 0 { Err(error()) } else { Ok(state != 0) }
+    }
+}
+
 /// Memory snapshot for `--status`, built from `GlobalMemoryStatusEx`.
 ///
 /// `total_pagefile` / `avail_pagefile` keep the C JSON/field names but are
@@ -1100,6 +1164,11 @@ pub fn light_memory_reading() -> Reading<MemoryMetrics> {
 
 fn light_reading_from_result(result: Result<LightMemory, NtStatus>) -> Reading<MemoryMetrics> {
     match result {
+        // Preserve the raw low-level snapshot contract, but never let an
+        // inconsistent cross-query pair look like a real 0% to G2 or auto.
+        Ok(light) if light.total_bytes == 0 || light.available_bytes > light.total_bytes => {
+            Reading::Unavailable
+        }
         Ok(light) => Reading::Available(MemoryMetrics {
             total_bytes: light.total_bytes,
             available_bytes: light.available_bytes,
@@ -1293,7 +1362,11 @@ impl PagefileBuffer {
             return nt_query_error(status);
         }
 
-        self.reading_with(basic.page_size, |buffer| {
+        self.reading_with_page_size(basic.page_size)
+    }
+
+    fn reading_with_page_size(&mut self, page_size: u32) -> Reading<MemoryMetrics> {
+        self.reading_with(page_size, |buffer| {
             let mut returned = u32::MAX;
             // SAFETY: the live buffer holds up to 64 KiB and `returned`
             // is a writable ULONG. The kernel writes both synchronously.
@@ -1415,21 +1488,42 @@ pub fn system_cache_reading() -> Reading<MemoryMetrics> {
     }
 }
 
-/// Commit reading from `GlobalMemoryStatusEx`, exactly as the G2 host already
-/// computes it: commit limit = `ullTotalPageFile`, committed = limit −
-/// available commit. Commit is a separate metric from pagefile occupancy.
-fn commit_reading() -> Reading<CommitMetrics> {
-    match global_memory_status() {
-        Ok(status) => {
-            let limit = status.commit_limit();
-            let committed = limit.saturating_sub(status.available_commit());
-            Reading::Available(CommitMetrics::new(limit, committed))
-        }
-        Err(error) => Reading::ApiError {
-            api: "GlobalMemoryStatusEx",
-            code: error.code(),
-        },
+/// A system-wide charge and limit, including when the calling process is
+/// restricted by a job. GlobalMemoryStatusEx continues to serve the CLI.
+fn query_performance_info() -> Result<PerformanceInformation, Win32Error> {
+    let cb = size_of::<PerformanceInformation>() as u32;
+    let mut info = PerformanceInformation { cb, ..Default::default() };
+    // SAFETY: the aligned writable SDK structure has exactly cb bytes and
+    // lives through the synchronous call. The API retains no pointers.
+    if unsafe { GetPerformanceInfo(&mut info, cb) } == 0 {
+        return Err(last_error());
     }
+    Ok(info)
+}
+
+fn system_commit(
+    result: Result<PerformanceInformation, Win32Error>,
+) -> (Reading<CommitMetrics>, Option<u32>) {
+    let info = match result {
+        Ok(info) => info,
+        Err(error) => return (Reading::ApiError {
+            api: "GetPerformanceInfo",
+            code: error.code(),
+        }, None),
+    };
+    let page_size = info.page_size as u64;
+    if info.cb as usize != size_of::<PerformanceInformation>()
+        || !CommitMetrics::valid_page_size(page_size)
+    {
+        return (Reading::Unavailable, None);
+    }
+    let commit = CommitMetrics::from_system_pages(
+        info.commit_total as u64,
+        info.commit_limit as u64,
+        info.commit_peak as u64,
+        page_size,
+    ).map_or(Reading::Unavailable, Reading::Available);
+    (commit, Some(page_size as u32))
 }
 
 /// The non-physical fields of the G2 heavy snapshot.
@@ -1459,9 +1553,16 @@ pub fn heavy_memory_snapshot() -> HeavyMemorySnapshot {
 pub fn heavy_memory_snapshot_with(
     pagefile_buffer: &mut PagefileBuffer,
 ) -> HeavyMemorySnapshot {
+    let (commit, page_size) = system_commit(query_performance_info());
+    // Reuse the page size from the same API call. A failed performance query
+    // must not suppress the independent, NT-based pagefile and cache readers.
+    let pagefile = match page_size {
+        Some(size) => pagefile_buffer.reading_with_page_size(size),
+        None => pagefile_buffer.reading(),
+    };
     HeavyMemorySnapshot {
-        pagefile: pagefile_buffer.reading(),
-        commit: commit_reading(),
+        pagefile,
+        commit,
         system_cache: system_cache_reading(),
     }
 }
@@ -3109,6 +3210,88 @@ mod tests {
             }
             other => panic!("system cache reading unexpectedly unavailable: {other:?}"),
         }
+    }
+
+    #[test]
+    fn low_memory_notification_never_converts_failed_queries_to_false_or_true() {
+        for state in [0, 1, -1] {
+            assert_eq!(LowMemoryNotification::decode(0, state, || Win32Error(5)), Err(Win32Error(5)));
+            assert_eq!(LowMemoryNotification::decode(1, state, || panic!("success must not read last error")),
+                Ok(state != 0));
+        }
+    }
+
+    #[test]
+    fn read_only_low_memory_notification_can_be_queried_and_dropped() {
+        let notification = LowMemoryNotification::new().expect("create low memory notification");
+        notification.query().expect("query low memory notification");
+        drop(notification);
+    }
+
+    #[test]
+    fn monitoring_rejects_bad_ram_pairs_without_changing_c_rounding() {
+        for bad in [LightMemory::from_pages(4096, 0, 0), LightMemory::from_pages(4096, 4, 5)] {
+            assert_eq!(light_reading_from_result(Ok(bad)), Reading::Unavailable);
+        }
+        let valid = light_reading_from_result(Ok(LightMemory::from_pages(4096, 100, 71)));
+        assert_eq!(valid.available().unwrap().usage_percent, Some(28));
+    }
+
+    #[test]
+    fn sdk_performance_info_validates_layout_errors_and_fields_separately() {
+        let info = PerformanceInformation {
+            cb: 104, commit_total: 100, commit_limit: 500, commit_peak: 200,
+            page_size: 4096, ..Default::default()
+        };
+        assert_eq!(system_commit(Err(Win32Error(5))), (
+            Reading::ApiError { api: "GetPerformanceInfo", code: 5 }, None,
+        ));
+        let (reading, size) = system_commit(Ok(info));
+        assert_eq!(size, Some(4096));
+        let values = reading.available().unwrap();
+        assert_eq!(values.available_bytes, 400 * 4096);
+        assert_eq!(values.peak_bytes, Some(200 * 4096));
+        for bad in [PerformanceInformation { cb: 0, ..info },
+            PerformanceInformation { page_size: 3, ..info }]
+        {
+            assert_eq!(system_commit(Ok(bad)), (Reading::Unavailable, None));
+        }
+        for bad in [PerformanceInformation { commit_limit: 0, ..info },
+            PerformanceInformation { commit_total: 501, ..info },
+            PerformanceInformation { commit_limit: usize::MAX, ..info }]
+        {
+            assert_eq!(system_commit(Ok(bad)), (Reading::Unavailable, Some(4096)));
+        }
+    }
+
+    #[test]
+    fn read_only_system_commit_alongside_nt_and_process_view() {
+        let before = query_performance_info().expect("system commit before NT sample");
+        let mut nt = SystemPerformanceInformation::default();
+        // SAFETY: this test uses the same sized, writable class-2 buffer as
+        // the light physical reader. No names, handles or per-process data.
+        let result = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PERFORMANCE_INFORMATION_CLASS,
+                (&mut nt as *mut SystemPerformanceInformation).cast(),
+                size_of::<SystemPerformanceInformation>() as u32,
+                ptr::null_mut(),
+            )
+        };
+        assert!(nt_success(result));
+        let process = global_memory_status().expect("GlobalMemoryStatusEx");
+        let after = query_performance_info().expect("system commit after NT sample");
+        let system = system_commit(Ok(after)).0.available().expect("valid GetPerformanceInfo");
+        assert_eq!(system.available_bytes, system.limit_bytes - system.committed_bytes);
+        // Limit and charge can both change between the three calls. The NT
+        // counters are narrower. Compare the limit only on a stable bracket.
+        if before.commit_limit == after.commit_limit && after.commit_limit <= u32::MAX as usize {
+            assert_eq!(nt.commit_limit as usize, after.commit_limit);
+        }
+        println!("commit comparison: page_bytes={} system_limit={} system_used={} system_free={} \
+            nt_limit_pages={} nt_used_pages={} process_limit={} process_free={}",
+            after.page_size, system.limit_bytes, system.committed_bytes, system.available_bytes,
+            nt.commit_limit, nt.committed_pages, process.commit_limit(), process.available_commit());
     }
 
     #[test]

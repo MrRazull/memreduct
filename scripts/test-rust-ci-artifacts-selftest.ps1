@@ -7,7 +7,10 @@ Set-StrictMode -Version Latest
 $temp = Get-MrCanonicalPath ([IO.Path]::GetTempPath())
 $root = Join-Path $temp ('mr-ci-evidence-' + [guid]::NewGuid().ToString('N'))
 $version = Get-MrRustVersion (Split-Path -Parent $PSScriptRoot)
-$steps = @{ native='success'; offline='success'; restricted='skipped'; reference='skipped'; isolated='skipped' }
+$steps = @{
+    native='success'; offline='success'; restricted='skipped'; reference='skipped'; isolated='skipped'
+    approved='skipped'; cleanup='skipped'; diagnostics='skipped'; receipts='skipped'; liveUpload='skipped'
+}
 $options = @{ Architecture='x64'; PackageDirectory=$root; Outcomes=$steps; Elevated=$true }
 
 function Assert-MrSummary([string]$Expected, [switch]$Reject) {
@@ -67,6 +70,8 @@ try {
     Set-MrFixture 'desktop-restricted.json'
     Assert-MrSummary 'test-hosted-basic-user.ps1 | NOT_RUN' -Reject
     $steps.reference = $steps.isolated = 'success'
+    $live = 'approved','cleanup','diagnostics','receipts','liveUpload'
+    foreach ($step in $live) { $steps[$step] = 'success' }
     $options.RequireHosted = $true
     foreach ($name in 'desktop-basic.json','desktop-locales-basic.json','desktop-uia-basic.json',
         'worker-latency.json','reference.json','pairs/manifest.json','pairs/stand-noise-v1.json',
@@ -125,6 +130,16 @@ try {
     Assert-MrSummary 'MSI standard user | POLICY_REJECTED (1625)'
     Assert-MrSummary 'MSI hosted owner | PASS'
     Assert-MrSummary 'MSI on client Windows x64 | NOT_RUN'
+    foreach ($step in $live) {
+        foreach ($outcome in 'skipped','failure','cancelled','') {
+            $steps[$step] = $outcome
+            Assert-MrSummary 'MSI hosted owner | PASS' -Reject
+        }
+        $steps[$step] = 'success'
+    }
+    $options.RequireHosted = $false
+    Assert-MrSummary 'MSI hosted owner | PASS' -Reject
+    $options.RequireHosted = $true
     Set-MrFixture 'msi-basic.json' ($receipt | ConvertTo-Json -Depth 6)
     Assert-MrSummary 'MSI standard user | FAIL' -Reject
     Set-MrFixture 'msi-basic.json' '{'
@@ -145,6 +160,25 @@ try {
     Assert-MrSummary 'MSI hosted owner | NOT_RUN'
     Set-MrFixture 'msi-source.json' ''
     Assert-MrSummary 'msi-source.json | INVALID' -Reject
+
+    # Dynamic total RAM: used grows despite an increase in available bytes.
+    $snapshot = @{
+        total_before=8; available_before=2; bytes_before=6
+        total_after=10; available_after=3; bytes_after=7
+        available_delta=1; bytes_released=0
+    }
+    foreach ($change in @(@{}, @{total_before=0}, @{available_after=11}, @{bytes_before=5},
+        @{available_delta=-1}, @{bytes_released=1}, @{bytes_after=$null}, @{total_after='10'})) {
+        $inputData = $snapshot.Clone()
+        foreach ($key in $change.Keys) { $inputData[$key] = $change[$key] }
+        $rejected = $false
+        try {
+            $sample = $inputData | ConvertTo-Json | ConvertFrom-Json
+            & "$PSScriptRoot/test-rust-ci-memory.ps1" -Report $sample
+        } catch { $rejected = $true }
+        if ($rejected -ne [bool]$change.Count) { throw 'Incorrect diagnostic memory validation' }
+        Write-Host "PASS reject=$rejected diagnostic memory $($change.Keys -join ',')"
+    }
 } finally {
     if ((Get-MrCanonicalPath $root) -ceq $root -and (Test-MrChildPath $root $temp) -and
         (Split-Path -Leaf $root) -cmatch '^mr-ci-evidence-[a-f0-9]{32}$') {

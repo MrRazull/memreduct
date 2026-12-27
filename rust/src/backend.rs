@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use crate::g2_lock::{self, AcquireOutcome};
 use crate::mask::Region;
-use crate::plan::{self, CleanBackend, CleanReport, CleanupRequest, RegionOutcome};
+use crate::plan::{self, CleanBackend, CleanReport, CleanupRequest, PhysicalMemory, RegionOutcome};
 use crate::win;
 
 /// A cleanup that could not start.
@@ -35,7 +35,17 @@ pub enum WindowsCleanupError {
 pub fn run_windows_cleanup(
     request: impl FnOnce() -> Result<CleanupRequest, WindowsCleanupError>,
 ) -> Result<CleanReport, WindowsCleanupError> {
-    run_cleanup(&mut WindowsBackend::new(), request)
+    run_windows_cleanup_with_progress(request, |_, _, _| {})
+}
+
+/// Like [`run_windows_cleanup`], with a notification immediately before each
+/// region (one-based index, count, region). This runs on the worker under
+/// the cleanup lock and privilege guard. Do not block or wait for the UI.
+pub fn run_windows_cleanup_with_progress(
+    request: impl FnOnce() -> Result<CleanupRequest, WindowsCleanupError>,
+    on_region: impl FnMut(usize, usize, Region),
+) -> Result<CleanReport, WindowsCleanupError> {
+    run_cleanup(&mut WindowsBackend::new(), request, on_region)
 }
 
 // Keep the real entry point and the side-effect-free tests on the same path.
@@ -46,7 +56,7 @@ trait CleanupSession: CleanBackend {
     type Privileges;
     fn elevated(&self) -> Result<bool, win::Win32Error>;
     fn acquire(&self) -> Result<Self::Lock, WindowsCleanupError>;
-    fn used_memory(&self) -> Option<u64>;
+    fn physical_memory(&self) -> Option<PhysicalMemory>;
     fn enable(&self) -> Result<(Self::Privileges, u32), u32>;
     fn restore(&self, privileges: Self::Privileges) -> u32;
     fn volume_report(&self) -> Option<win::VolumeFlushReport>;
@@ -55,6 +65,7 @@ trait CleanupSession: CleanBackend {
 fn run_cleanup<B: CleanupSession>(
     backend: &mut B,
     request: impl FnOnce() -> Result<CleanupRequest, WindowsCleanupError>,
+    on_region: impl FnMut(usize, usize, Region),
 ) -> Result<CleanReport, WindowsCleanupError> {
     match backend.elevated() {
         Ok(true) => {}
@@ -67,10 +78,10 @@ fn run_cleanup<B: CleanupSession>(
     if ordered.is_empty() {
         return Ok(plan::execute(&ordered, backend));
     }
-    let before = backend.used_memory();
+    let before = backend.physical_memory();
     let privileges = backend.enable();
-    let mut report = plan::execute(&ordered, backend);
-    report.set_memory_bounds(before, backend.used_memory());
+    let mut report = plan::execute_with_progress(&ordered, &plan::ExecutionContext::default(), backend, on_region);
+    report.set_memory_samples(before, backend.physical_memory());
     report.volume_flush = backend.volume_report();
     match privileges {
         Ok((guard, status)) => {
@@ -98,8 +109,9 @@ impl CleanupSession for WindowsBackend {
         }
     }
 
-    fn used_memory(&self) -> Option<u64> {
-        win::global_memory_status().ok()?.checked_used_phys()
+    fn physical_memory(&self) -> Option<PhysicalMemory> {
+        let memory = win::global_memory_status().ok()?;
+        Some(PhysicalMemory { total: memory.total_phys, available: memory.avail_phys })
     }
 
     fn enable(&self) -> Result<(Self::Privileges, u32), u32> {
@@ -198,6 +210,8 @@ mod tests {
         enable: Result<u32, u32>,
         restore: u32,
         backend: plan::FakeBackend,
+        before: Option<PhysicalMemory>,
+        after: Option<PhysicalMemory>,
     }
 
     impl Default for TestSession {
@@ -209,6 +223,8 @@ mod tests {
                 enable: Ok(0),
                 restore: 0,
                 backend: plan::FakeBackend::all_success(),
+                before: Some(PhysicalMemory { total: 1000, available: 500 }),
+                after: Some(PhysicalMemory { total: 1000, available: 650 }),
             }
         }
     }
@@ -231,9 +247,9 @@ mod tests {
             self.trace.borrow_mut().push("lock");
             self.lock.map(|()| TestLock(self.trace.clone()))
         }
-        fn used_memory(&self) -> Option<u64> {
+        fn physical_memory(&self) -> Option<PhysicalMemory> {
             self.trace.borrow_mut().push("snapshot");
-            Some(if self.backend.calls().is_empty() { 500 } else { 350 })
+            if self.backend.calls().is_empty() { self.before } else { self.after }
         }
         fn enable(&self) -> Result<((), u32), u32> {
             self.trace.borrow_mut().push("enable");
@@ -259,7 +275,7 @@ mod tests {
             (Ok(true), Err(LockUnavailable), LockUnavailable),
         ] {
             let mut session = TestSession { elevated, lock, ..TestSession::default() };
-            assert_eq!(run_cleanup(&mut session, || panic!("profile read")), Err(expected));
+            assert_eq!(run_cleanup(&mut session, || panic!("profile read"), |_, _, _| panic!("progress")), Err(expected));
             let expected_trace = if elevated == Ok(true) { &["elevation", "lock"][..] } else { &["elevation"][..] };
             assert_eq!(*session.trace.borrow(), expected_trace);
         }
@@ -269,14 +285,42 @@ mod tests {
     fn profile_error_and_filtered_plan_unlock_without_system_operations() {
         let mut session = TestSession::default();
         let error = WindowsCleanupError::ProfileUnavailable;
-        assert_eq!(run_cleanup(&mut session, || Err(error)), Err(error));
+        assert_eq!(run_cleanup(&mut session, || Err(error), |_, _, _| panic!("progress")), Err(error));
         assert_eq!(*session.trace.borrow(), ["elevation", "lock", "unlock"]);
         session.trace.borrow_mut().clear();
         let report = run_cleanup(&mut session, || {
             Ok(CleanupRequest::new(mask::FREEZES, CleanupSource::Auto))
-        }).unwrap();
+        }, |_, _, _| panic!("progress")).unwrap();
         assert!(report.regions.is_empty() && !report.is_success());
         assert_eq!(*session.trace.borrow(), ["elevation", "lock", "unlock"]);
+    }
+
+    #[test]
+    fn progress_precedes_dispatch_and_does_not_add_memory_reads_or_change_the_result() {
+        let mut session = TestSession {
+            before: Some(PhysicalMemory { total: 8 << 30, available: 2 << 30 }),
+            after: Some(PhysicalMemory { total: 10 << 30, available: 3 << 30 }),
+            backend: plan::FakeBackend::mixed(),
+            ..TestSession::default()
+        };
+        let trace = session.trace.clone();
+        let mut notices = Vec::new();
+        let request = || Ok(CleanupRequest::new(mask::FULL, CleanupSource::Manual));
+        let report = run_cleanup(&mut session, request, |index, count, region| {
+            notices.push((index, count, region));
+            trace.borrow_mut().push("progress");
+        }).unwrap();
+        let expected: Vec<_> = Region::ORDER.iter().enumerate()
+            .map(|(i, &region)| (i + 1, Region::ORDER.len(), region)).collect();
+        assert_eq!(notices, expected);
+        assert_eq!(&trace.borrow()[..4], &["elevation", "lock", "snapshot", "enable"]);
+        assert_eq!(&trace.borrow()[4..20], ["progress", "region"].repeat(8));
+        assert_eq!(&trace.borrow()[20..], &["snapshot", "volumes", "restore", "unlock"]);
+        assert_eq!(report.memory_before, session.before);
+        assert_eq!(report.memory_after, session.after);
+        assert_eq!(report.available_delta(), Some(1 << 30));
+        assert_eq!(report.bytes_released, Some(0));
+        assert_eq!((report.succeeded_count, report.failed_count, report.skipped_count), (4, 2, 2));
     }
 
     #[test]
@@ -296,7 +340,7 @@ mod tests {
             let report = run_cleanup(&mut session, || {
                 trace.borrow_mut().push("profile");
                 Ok(CleanupRequest::new(mask::WORKING_SET | mask::SYSTEM_FILE_CACHE, CleanupSource::Cli))
-            }).unwrap();
+            }, |_, _, _| {}).unwrap();
             assert_eq!(*trace.borrow(), [
                 "elevation", "lock", "profile", "snapshot", "enable", "region", "region",
                 "snapshot", "volumes", "restore", "unlock",
@@ -317,7 +361,7 @@ mod tests {
         let mut session = TestSession { enable: Err(plan::STATUS_ACCESS_DENIED), ..TestSession::default() };
         let report = run_cleanup(&mut session, || {
             Ok(CleanupRequest::new(mask::WORKING_SET, CleanupSource::Manual))
-        }).unwrap();
+        }, |_, _, _| {}).unwrap();
         assert_eq!(report.privileges_status, plan::STATUS_ACCESS_DENIED);
         assert_eq!(report.privileges_restore_status, None);
         assert!(report.is_success());

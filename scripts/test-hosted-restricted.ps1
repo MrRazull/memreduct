@@ -6,7 +6,9 @@ param([switch]$Worker)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$base = '3e5e4c12706c7a35d015f6cdc598e1536a035772'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:MR_HOST_TYPE -cne 'github-hosted' -or
+    $env:MR_PUSH_BASE -cne $base -or $env:RUNNER_ARCH -ine $env:MR_ARCH -or
     $env:MR_STANDARD_USER_TEST -cne 'once' -or $env:GITHUB_REPOSITORY -cne 'MrRazull/memreduct' -or
     $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_RUN_ATTEMPT -cne '1' -or
     $env:GITHUB_REF -cne 'refs/heads/codex/rust-windows-preview' -or $env:RUNNER_OS -cne 'Windows' -or
@@ -32,6 +34,9 @@ if ((Test-Path -LiteralPath $result) -or (Test-Path -LiteralPath "$result.tmp"))
 }
 $binaries = @($cli,$gui)
 $hashes = @((Get-FileHash -LiteralPath $cli).Hash, (Get-FileHash -LiteralPath $gui).Hash)
+if ($hashes[0] -ine $env:MR_CLI_SHA -or $hashes[1] -ine $env:MR_GUI_SHA) {
+    throw 'Restricted test images differ from the approved native build'
+}
 
 function Get-MrWorkerToken {
     # Process.Start inherits the process identity. Reject a thread identity
@@ -146,7 +151,7 @@ if ($Worker) {
 $push = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
 $head = git rev-parse HEAD
 $parents = @((git cat-file -p HEAD) -cmatch '^parent [0-9a-f]{40}$')
-if ($LASTEXITCODE -or $head -cne $env:GITHUB_SHA -or $push.after -cne $head -or
+if ($LASTEXITCODE -or $head -cne $env:GITHUB_SHA -or $push.after -cne $head -or $push.before -cne $base -or
     $push.ref -cne $env:GITHUB_REF -or $push.forced -or $parents.Count -ne 1 -or
     $parents[0] -cne "parent $($push.before)") { throw 'Unexpected push or checkout' }
 $shell = Join-Path $PSHOME 'pwsh.exe'

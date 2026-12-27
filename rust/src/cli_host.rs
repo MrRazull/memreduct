@@ -255,6 +255,8 @@ mod tests {
             succeeded_count: 0,
             failed_count: 0,
             skipped_count: 0,
+            memory_before: None,
+            memory_after: None,
             bytes_before: None,
             bytes_after: None,
             bytes_released: None,
@@ -269,6 +271,24 @@ mod tests {
         let view = clean_view(&empty);
         assert_eq!(view.exit_code, ExitCode::Failure);
         assert!(!view.success());
+    }
+
+    #[test]
+    fn dynamic_physical_memory_does_not_change_the_cli_wire_format() {
+        let ordered = plan_cleanup(&CleanupRequest::new(mask::WORKING_SET, plan::CleanupSource::Cli));
+        let mut report = plan::execute(&ordered, &mut FakeBackend::all_success());
+        report.set_memory_bounds(Some(6 << 30), Some(7 << 30));
+        let legacy = clean_view(&report);
+        report.set_memory_samples(
+            Some(plan::PhysicalMemory { total: 8 << 30, available: 2 << 30 }),
+            Some(plan::PhysicalMemory { total: 10 << 30, available: 3 << 30 }),
+        );
+        assert_eq!(report.available_delta(), Some(1 << 30));
+        let current = clean_view(&report);
+        assert_eq!(current.bytes_released, Some(0));
+        assert_eq!(current.json(), legacy.json());
+        assert_eq!(current.text(), legacy.text());
+        assert_eq!(current.exit_code, legacy.exit_code);
     }
 
     #[test]

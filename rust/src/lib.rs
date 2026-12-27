@@ -38,6 +38,8 @@ mod g2_diagnostics;
 #[cfg(all(windows, feature = "gui"))]
 mod g2_plan_preview;
 #[cfg(all(windows, feature = "gui"))]
+mod g2_rules;
+#[cfg(all(windows, feature = "gui"))]
 mod g2_outcome;
 #[cfg(feature = "gui")]
 #[allow(unsafe_code)]

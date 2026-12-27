@@ -19,7 +19,8 @@
 //!   require no shell write; the 9 list rows are diffed through [`RowDiff`].
 
 use crate::output::format_bytes_size;
-use crate::status::{MemoryMetrics, MemorySnapshot, Reading};
+use crate::g2_timer::{SnapshotKind, TimerCycle, TimerMode};
+use crate::status::{MemoryMetrics, MemoryMonitor, MemorySnapshot, MetricHistory, Reading, Sample};
 
 /// `NOTIFYICONDATAW.szTip` is 128 WCHAR including the terminator.
 pub const TOOLTIP_MAX_UNITS: usize = 127;
@@ -306,6 +307,10 @@ impl TrayMetric {
     #[must_use]
     pub fn from_reading(reading: &Reading<MemoryMetrics>) -> Option<Self> {
         let metrics = reading.as_ref()?;
+        Self::from_value(metrics)
+    }
+
+    fn from_value(metrics: &MemoryMetrics) -> Option<Self> {
         let percent = metrics.usage_percent?;
         Some(Self { percent, free_bytes: metrics.available_bytes, total_bytes: metrics.total_bytes })
     }
@@ -363,6 +368,8 @@ pub struct TooltipLabels {
     /// Text used instead of a value when no good value is known yet, e.g.
     /// "n/a". The locale loader may localise it.
     pub unknown: String,
+    /// Preview-only fields use Russian for that catalog and English otherwise.
+    pub russian: bool,
 }
 
 impl Default for TooltipLabels {
@@ -372,6 +379,7 @@ impl Default for TooltipLabels {
             pagefile: "Pagefile".to_owned(),
             system_cache: "System working set".to_owned(),
             unknown: "n/a".to_owned(),
+            russian: false,
         }
     }
 }
@@ -422,6 +430,54 @@ impl Tooltip {
         Self::from_text(&text)
     }
 
+    /// Do not let a long translation push a stale marker or the fourth
+    /// measurement past the shell's 127-unit limit. Compact labels preserve
+    /// all four values, including an explicit successful empty pagefile.
+    fn from_monitor(labels: &TooltipLabels, monitor: &MemoryMonitor) -> Self {
+        let ru = labels.russian;
+        let missing = if ru { "н/д" } else { "n/a" };
+        let pct = |metric: &MetricHistory<MemoryMetrics>| {
+            format_percent(metric.value().and_then(|m| m.usage_percent), missing)
+        };
+        let pagefile = if monitor.pagefile.value().is_some_and(|m| m.total_bytes == 0) {
+            if ru { "нет" } else { "none" }.to_owned()
+        } else {
+            pct(&monitor.pagefile)
+        };
+        let headroom = monitor.commit.value().map_or_else(
+            || missing.to_owned(), |m| memory_amount(m.available_bytes, ru),
+        );
+        let now = monitor.now_ms;
+        let values = [
+            (pct(&monitor.physical), monitor.physical.stale_age_ms(now)),
+            (pagefile, monitor.pagefile.stale_age_ms(now)),
+            (pct(&monitor.system_cache), monitor.system_cache.stale_age_ms(now)),
+            (headroom, monitor.commit.stale_age_ms(now)),
+        ];
+        let render = |names: [&str; 4]| {
+            let mut text = String::new();
+            for (index, (value, age)) in values.iter().enumerate() {
+                if index > 0 { text.push_str("\r\n"); }
+                text.push_str(names[index]);
+                text.push_str(": ");
+                text.push_str(value);
+                if let Some(age) = age {
+                    text.push_str(" · ");
+                    text.push_str(&stale_text(*age, ru));
+                }
+            }
+            text
+        };
+        let long = render([&labels.physical, &labels.pagefile, &labels.system_cache,
+            if ru { "Запас до лимита" } else { "Commit headroom" }]);
+        if long.encode_utf16().count() <= TOOLTIP_MAX_UNITS {
+            return Self::from_text(&long);
+        }
+        let names = if ru { ["ОЗУ", "Подкачка", "Кэш", "Запас"] }
+            else { ["RAM", "Pagefile", "Cache", "Headroom"] };
+        Self::from_text(&render(names))
+    }
+
     /// UTF-16 code units without a terminator.
     #[must_use]
     pub fn units(&self) -> &[u16] {
@@ -459,6 +515,32 @@ fn format_percent(value: Option<u32>, unknown: &str) -> String {
         Some(percent) => format!("{percent}%"),
         None => unknown.to_owned(),
     }
+}
+
+/// Shared IEC units. A positive sub-MiB headroom must not round to zero.
+pub(crate) fn memory_amount(bytes: u64, russian: bool) -> String {
+    let units = if russian { ["Б", "КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ", "ЭиБ"] }
+        else { ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"] };
+    let mut value = bytes as f64;
+    let mut index = 0;
+    while value >= 1024.0 && index + 1 < units.len() {
+        value /= 1024.0;
+        index += 1;
+    }
+    let digits = match index { 0 => 0, 1 | 2 => 1, _ => 2 };
+    let amount = format!("{value:.digits$} {}", units[index]);
+    if russian { amount.replace('.', ",") } else { amount }
+}
+
+pub(crate) fn stale_text(age: u64, russian: bool) -> String {
+    let (value, en, ru) = match age / 1000 {
+        s @ 0..=59 => (s, "s", "с"),
+        s @ 60..=3599 => (s / 60, "m", "м"),
+        s @ 3600..=86_399 => (s / 3600, "h", "ч"),
+        s => (s / 86_400, "d", "д"),
+    };
+    let value = if value > 99 { "99+".to_owned() } else { value.to_string() };
+    if russian { format!("устар. {value}{ru}") } else { format!("stale {value}{en}") }
 }
 
 /// One value row of the 9-row list. The static row label and the group header
@@ -720,6 +802,7 @@ struct InstalledIcon {
 pub struct TrayPresenter {
     settings: IconSettings,
     labels: TooltipLabels,
+    monitor: MemoryMonitor,
     values: TrayValues,
     key: IconKey,
     tooltip: Tooltip,
@@ -751,6 +834,7 @@ impl TrayPresenter {
         Self {
             settings,
             labels,
+            monitor: MemoryMonitor::default(),
             values,
             key,
             tooltip,
@@ -852,11 +936,7 @@ impl TrayPresenter {
     #[must_use]
     pub fn set_labels(&mut self, labels: TooltipLabels) -> RowDiff {
         self.labels = labels;
-        self.tooltip = Tooltip::from_values(&self.labels, &self.values);
-        let next = ListRows::from_values(&self.labels, &self.values);
-        let diff = RowDiff::between(&self.rows, &next);
-        self.rows = next;
-        diff
+        self.update_text()
     }
 
     /// Show or hide the tray icon. On exit call `set_visible(false)` and
@@ -872,7 +952,68 @@ impl TrayPresenter {
     pub fn observe(&mut self, snapshot: &MemorySnapshot) -> RowDiff {
         self.values.observe(snapshot);
         self.recompute_key();
-        self.tooltip = Tooltip::from_values(&self.labels, &self.values);
+        self.update_text()
+    }
+
+    /// Shared, read-only view. Rendering a window or tooltip never performs
+    /// a system read and cannot refresh a timestamp.
+    pub fn monitor(&self) -> &MemoryMonitor {
+        &self.monitor
+    }
+
+    /// Allow half a base period of timer jitter before marking a skipped
+    /// reading out of date. Failure and resume take effect immediately.
+    fn validity(mode: TimerMode) -> (u64, u64) {
+        let base = u64::from(mode.base_period_ms());
+        let full = base * u64::from(mode.heavy_every_ticks());
+        (base + base / 2, full + base / 2)
+    }
+
+    pub fn observe_cycle(&mut self, snapshot: &MemorySnapshot, cycle: TimerCycle, now: u64) {
+        let (base, full) = Self::validity(cycle.mode);
+        match cycle.snapshot {
+            SnapshotKind::Light => self.monitor.observe_light(snapshot.sample(), now, base),
+            SnapshotKind::Heavy => self.monitor.observe_full(snapshot, now, base, full),
+        }
+        self.sync_monitor();
+    }
+
+    pub fn observe_light(&mut self, sample: Sample, mode: TimerMode, now: u64) {
+        self.monitor.observe_light(sample, now, Self::validity(mode).0);
+        self.sync_monitor();
+    }
+
+    pub fn refresh_age(&mut self, now: u64) {
+        self.monitor.refresh_age(now);
+        self.sync_monitor();
+    }
+
+    pub fn note_resume(&mut self, now: u64) {
+        self.monitor.note_resume(now);
+        self.sync_monitor();
+    }
+
+    fn sync_monitor(&mut self) {
+        if self.monitor.physical.latest().is_none() {
+            return;
+        }
+        // A successful empty pagefile replaces any prior percentage. A
+        // failed read keeps the last value with its own stale indication.
+        self.values = TrayValues {
+            physical: self.monitor.physical.value().and_then(TrayMetric::from_value),
+            pagefile: self.monitor.pagefile.value().and_then(TrayMetric::from_value),
+            system_cache: self.monitor.system_cache.value().and_then(TrayMetric::from_value),
+        };
+        self.recompute_key();
+        let _ = self.update_text();
+    }
+
+    fn update_text(&mut self) -> RowDiff {
+        self.tooltip = if self.monitor.physical.latest().is_some() {
+            Tooltip::from_monitor(&self.labels, &self.monitor)
+        } else {
+            Tooltip::from_values(&self.labels, &self.values)
+        };
         let next = ListRows::from_values(&self.labels, &self.values);
         let diff = RowDiff::between(&self.rows, &next);
         self.rows = next;
@@ -988,7 +1129,9 @@ impl TrayPresenter {
     }
 
     fn recompute_key(&mut self) {
-        self.key = IconKey::from_settings(&self.settings, self.values.physical_percent());
+        let fresh = self.monitor.physical.stale_age_ms(self.monitor.now_ms).is_none();
+        let percent = self.values.physical_percent().filter(|_| fresh);
+        self.key = IconKey::from_settings(&self.settings, percent);
     }
 
     fn reset_retry(&mut self) {
@@ -1442,6 +1585,121 @@ mod tests {
     }
 
     #[test]
+    fn cycle_marks_each_failed_channel_and_recovers_at_the_same_percent() {
+        let mut presenter = TrayPresenter::default();
+        let cycle = crate::g2_timer::TimerCycle {
+            at_ms: 0,
+            mode: crate::g2_timer::TimerMode::WindowVisible,
+            kind: crate::g2_timer::CycleKind::Periodic { tick: 2 },
+            snapshot: crate::g2_timer::SnapshotKind::Heavy,
+            auto_decision: false,
+        };
+        let mut reading = full(42);
+        reading.commit = Reading::Available(crate::status::CommitMetrics::new(8 * GIB, 6 * GIB));
+        presenter.observe_cycle(&reading, cycle, 0);
+        let first = presenter.tooltip().text();
+        assert!(first.contains("Commit headroom: 2.00 GiB"), "{first}");
+        assert_eq!(presenter.key().percent, Some(42));
+        let failed = Reading::ApiError { api: "physical", code: 5 };
+        let light = crate::g2_timer::TimerCycle {
+            snapshot: crate::g2_timer::SnapshotKind::Light,
+            at_ms: 1000, ..cycle
+        };
+        let mut bad = snap(failed, Reading::Unavailable, Reading::Unavailable);
+        bad.observed_at_ms = 1000;
+        presenter.observe_cycle(&bad, light, 1000);
+        assert_eq!(presenter.key().percent, None);
+        let old = presenter.tooltip().text();
+        assert!(old.contains("42% · stale 1s"), "{old}");
+        assert_eq!(old.matches("stale").count(), 1);
+        assert_eq!(presenter.values().physical_percent(), Some(42));
+        assert_eq!(presenter.monitor().pagefile.last_success_ms(), Some(0));
+        presenter.taskbar_created();
+        let _ = presenter.set_settings(IconSettings::for_dpi(192));
+        assert_eq!(presenter.key().percent, None);
+        assert_eq!(presenter.tooltip().text(), old);
+
+        reading.observed_at_ms = 2000;
+        presenter.observe_cycle(&reading, cycle, 2000);
+        assert_eq!(presenter.key().percent, Some(42));
+        assert_eq!(presenter.tooltip().text(), first);
+        let mut failed_commit = reading.clone();
+        failed_commit.observed_at_ms = 2200;
+        failed_commit.commit = Reading::ApiError { api: "GetPerformanceInfo", code: 5 };
+        failed_commit.system_cache = Reading::Unavailable;
+        presenter.observe_cycle(&failed_commit, cycle, 2200);
+        let text = presenter.tooltip().text();
+        assert_eq!(text.matches("stale").count(), 2, "{text}");
+        assert!(text.contains("2.00 GiB · stale 0s"), "{text}");
+        assert_eq!(presenter.key().percent, Some(42));
+        reading.observed_at_ms = 2300;
+        presenter.observe_cycle(&reading, cycle, 2300);
+        assert_eq!(presenter.tooltip().text(), first);
+
+        reading.observed_at_ms = 2500;
+        reading.pagefile = Reading::Available(MemoryMetrics::default());
+        presenter.observe_cycle(&reading, cycle, 2500);
+        assert_eq!(presenter.values().pagefile, None);
+        assert!(presenter.tooltip().text().contains("Pagefile: none"));
+    }
+
+    #[test]
+    fn monitor_tray_handles_first_error_missing_ticks_and_short_resume() {
+        for mode in crate::g2_timer::TimerMode::ALL {
+            let mut presenter = TrayPresenter::default();
+            let cycle = crate::g2_timer::TimerCycle {
+                at_ms: 0, mode,
+                kind: crate::g2_timer::CycleKind::Periodic { tick: 0 },
+                snapshot: crate::g2_timer::SnapshotKind::Heavy,
+                auto_decision: false,
+            };
+            let missing = snap(Reading::Unavailable, Reading::Unavailable, Reading::Unavailable);
+            presenter.observe_cycle(&missing, cycle, 0);
+            assert!(!presenter.tooltip().text().contains("0%"));
+            assert!(!presenter.tooltip().text().contains("stale"));
+            let mut good = full(0);
+            good.commit = Reading::Available(crate::status::CommitMetrics::new(8 * GIB, 8 * GIB));
+            presenter.observe_cycle(&good, cycle, 0);
+            assert_eq!(presenter.key().percent, Some(0));
+            let fresh = presenter.tooltip().text();
+            assert!(fresh.contains("headroom: 0 B"));
+            for tick in 1..mode.heavy_every_ticks() {
+                let at = u64::from(tick * mode.base_period_ms());
+                good.observed_at_ms = at;
+                presenter.observe_light(good.sample(), mode, at);
+                assert_eq!(presenter.tooltip().text(), fresh, "{mode:?} tick {tick}");
+            }
+            presenter.refresh_age(10_000);
+            presenter.taskbar_created();
+            assert_eq!(presenter.key().percent, None);
+            assert_eq!(presenter.tooltip().text().matches("stale").count(), 4);
+            good.observed_at_ms = 10_010;
+            presenter.observe_cycle(&good, cycle, 10_010);
+            assert_eq!(presenter.tooltip().text(), fresh);
+            presenter.note_resume(10_011);
+            assert_eq!(presenter.tooltip().text().matches("stale").count(), 4);
+            assert_eq!(presenter.key().percent, None);
+            let _ = presenter.set_labels(TooltipLabels {
+                physical: "界".repeat(90), pagefile: "🚀".repeat(80),
+                system_cache: "Ф".repeat(90), unknown: "—".into(), russian: true,
+            });
+            presenter.refresh_age(u64::MAX);
+            let short = presenter.tooltip().text();
+            assert_eq!(short.matches("устар. 99+д").count(), 4, "{short}");
+            assert!(short.contains("Запас: 0 Б"), "{short}");
+            assert!(presenter.tooltip().len() <= TOOLTIP_MAX_UNITS);
+        }
+    }
+
+    #[test]
+    fn tiny_positive_headroom_is_not_displayed_as_zero() {
+        assert_eq!(super::memory_amount(0, false), "0 B");
+        assert_eq!(super::memory_amount(4096, false), "4.0 KiB");
+        assert_eq!(super::memory_amount(4096, true), "4,0 КиБ");
+        assert_eq!(super::memory_amount(GIB, true), "1,00 ГиБ");
+    }
+
+    #[test]
     fn tooltip_matches_c_three_line_format() {
         let values = TrayValues {
             physical: Some(TrayMetric { percent: 42, free_bytes: 0, total_bytes: 0 }),
@@ -1501,6 +1759,7 @@ mod tests {
             pagefile: "P".repeat(80),
             system_cache: "S".repeat(80),
             unknown: "n/a".to_owned(),
+            russian: true,
         };
         let tooltip = Tooltip::from_values(&labels, &TrayValues::default());
         assert!(tooltip.len() <= TOOLTIP_MAX_UNITS);
@@ -1622,6 +1881,7 @@ mod tests {
             pagefile: "Файл подкачки".to_owned(),
             system_cache: "Кэш".to_owned(),
             unknown: "н/д".to_owned(),
+            russian: true,
         });
         assert!(no_diff.is_empty(), "all-available rows do not depend on label text");
         assert_eq!(presenter.tooltip().text(), "Физпамять: 42%\r\nФайл подкачки: 10%\r\nКэш: 5%");

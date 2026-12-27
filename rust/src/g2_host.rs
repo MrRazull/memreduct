@@ -18,6 +18,7 @@ use crate::g2_coordinator::{
     ManualRequestResult, StartFailure,
 };
 use crate::backend::{self, WindowsCleanupError};
+use crate::g2_rules::{self, RuleMode, Access};
 use crate::config::{self, ProfileEnvironment};
 use crate::{g2_config, g2_dashboard, g2_desktop, g2_diagnostics, g2_outcome, g2_plan_preview, g2_settings_ui};
 use crate::g2_icon::{
@@ -80,6 +81,9 @@ const SETTINGS_CLOSE_COMMAND: u32 = 200;
 const SETTINGS_APPLY_COMMAND: u32 = 201;
 const SETTINGS_AUTOSTART_COMMAND: u32 = 202;
 const PLAN_COMMAND: u32 = 203;
+const SETTINGS_TOOL_COMMAND: u32 = 205;
+const TRAY_OBSERVE: u32 = 206;
+const TRAY_PAUSE: u32 = 207;
 const CLEAN_HOTKEY_IDS: [i32; 2] = [1, 2];
 const DEFAULT_SMOKE_MS: u64 = 2_500;
 const MIN_SMOKE_MS: u64 = 1_000;
@@ -433,15 +437,16 @@ fn tooltip_labels(labels: &Labels) -> TooltipLabels {
         pagefile: labels.text(IDS_GROUP_2).to_owned(),
         system_cache: labels.text(IDS_GROUP_3).to_owned(),
         unknown: "n/a".to_owned(),
+        russian: labels.language() == "Русский",
     }
 }
 
-/// Text passed to the GDI tray-icon renderer: the last good percentage, or an
-/// empty string while no valid reading exists (never a fabricated 0).
+/// Keep the tray icon visible even on a transparent background while a
+/// reading is missing or stale. Its tooltip carries the last good value.
 fn icon_text(percent: Option<u32>) -> String {
     match percent {
         Some(value) => value.to_string(),
-        None => String::new(),
+        None => "?".to_owned(),
     }
 }
 
@@ -577,8 +582,8 @@ fn read_light_sample(
 ///   the heavy reader and its buffer are not touched.
 /// * `Heavy`: that same physical reading plus `win::heavy_memory_snapshot_with`
 ///   (pagefile, commit and system cache). The heavy reader has no physical
-///   field and its commit is used verbatim, so there is no second light
-///   measurement and no second `GlobalMemoryStatusEx`; a persistent
+///   field and uses a single system-wide `GetPerformanceInfo` result for
+///   charge, limit, peak and page size. No second light reading. A persistent
 ///   `PagefileBuffer` is reused across heavy ticks.
 fn capture_snapshot(
     kind: SnapshotKind,
@@ -595,11 +600,8 @@ fn capture_snapshot(
             system_cache: Reading::Unavailable,
         },
         SnapshotKind::Heavy => {
-            // The heavy reader does not contain physical and does not call
-            // GlobalMemoryStatusEx for a physical reading: it returns pagefile,
-            // commit and system cache only. `physical` above stays the single
-            // light reading of this cycle. `heavy.commit` is used verbatim
-            // (no second commit computation / GlobalMemoryStatusEx call).
+            // The NT sample above remains the only source of physical
+            // readings and C-compatible percentages on this cycle.
             let heavy = win::heavy_memory_snapshot_with(pagefile_buffer);
             MemorySnapshot {
                 observed_at_ms,
@@ -796,7 +798,32 @@ struct WorkerRecord {
     #[allow(dead_code)]
     generation: u64,
     slot: Arc<Mutex<Option<JobOutcome>>>,
+    progress: Option<Arc<Mutex<Option<OperationProgress>>>>,
     handle: Option<JoinHandle<()>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct OperationProgress {
+    step: usize,
+    count: usize,
+    region: mask::Region,
+    since_ms: u64,
+}
+
+impl OperationProgress {
+    fn caption(self, labels: &Labels, now: u64) -> String {
+        let secs = now.saturating_sub(self.since_ms) / 1000;
+        let name = g2_plan_preview::region_name(labels, self.region);
+        let mut text = format!("{} / {}  ·  {}", self.step, self.count, name);
+        if secs >= 1 {
+            text.push_str(&if labels.language() == "Русский" {
+                format!("\r\nЖдём Windows · {secs} с")
+            } else {
+                format!("\r\nWaiting for Windows · {secs} s")
+            });
+        }
+        text
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -846,8 +873,14 @@ fn launch_windows_worker(
     let worker_slot = Arc::clone(&slot);
     let id = job.id;
     let generation = job.generation;
+    let progress = Arc::new(Mutex::new(None));
+    let writer = Arc::clone(&progress);
     let handle = std::thread::Builder::new().name("memreduct-cleanup".to_owned()).spawn(move || {
-        let result = backend::run_windows_cleanup(|| Ok(request));
+        let result = backend::run_windows_cleanup_with_progress(|| Ok(request), |step, count, region| {
+            let since_ms = runtime_ms(origin.elapsed().as_millis() as u64);
+            *writer.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(OperationProgress { step, count, region, since_ms });
+        });
         let finished_ms = runtime_ms(origin.elapsed().as_millis() as u64);
         let outcome = match result {
             Ok(report) => JobOutcome::from_report(id, report, finished_ms),
@@ -863,7 +896,7 @@ fn launch_windows_worker(
         };
         *worker_slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
     }).map_err(|_| StartFailure::ThreadStart)?;
-    *worker = Some(WorkerRecord { id, generation, slot, handle: Some(handle) });
+    *worker = Some(WorkerRecord { id, generation, slot, progress: Some(progress), handle: Some(handle) });
     Ok(())
 }
 
@@ -1214,6 +1247,7 @@ fn launch_fake_worker(
         id,
         generation,
         slot,
+        progress: None,
         handle: Some(handle),
     });
     log.line(&format!(
@@ -1276,6 +1310,7 @@ struct Host {
     settings_pages: [Option<Hwnd>; 5],
     settings_close_button: Option<Hwnd>,
     settings_apply_button: Option<Hwnd>,
+    settings_tool_button: Option<Hwnd>,
     settings_autostart_button: Option<Hwnd>,
     settings_autostart_hint: Option<Hwnd>,
     settings_status: Option<Hwnd>,
@@ -1375,6 +1410,26 @@ struct Host {
     bench_ready_signaled: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LogHealth { Unknown, Written, Full, Failed }
+
+impl LogHealth {
+    fn label(self, ru: bool, enabled: bool) -> &'static str {
+        match (enabled, self, ru) {
+            (false, _, true) => "Для проверки включите диагностику и нажмите «Применить».",
+            (false, _, false) => "To test logging, enable diagnostics and select Apply.",
+            (_, Self::Unknown, true) => "Диагностика включена. В этом сеансе записей ещё нет.",
+            (_, Self::Unknown, false) => "Diagnostics enabled. No events written this session.",
+            (_, Self::Written, true) => "Последняя запись в журнал прошла успешно.",
+            (_, Self::Written, false) => "Last write to the log succeeded.",
+            (_, Self::Full, true) => "Достигнут предел 1 МиБ. Перенесите журнал и повторите проверку.",
+            (_, Self::Full, false) => "Limit of 1 MiB reached. Move the file and test again.",
+            (_, Self::Failed, true) => "Сбой записи. Проверьте доступ, свободное место и целостность журнала.",
+            (_, Self::Failed, false) => "Write failed. Check folder access, disk space and the log file.",
+        }
+    }
+}
+
 struct DesktopRuntime {
     profile: PathBuf,
     settings: G2Settings,
@@ -1383,15 +1438,37 @@ struct DesktopRuntime {
     elevated: bool,
     cleanup_available: bool,
     allow_auto: bool,
+    startup_history: g2_store::StartupHistory,
     start_minimized: bool,
     portable: bool,
     hotkey: Option<(i32, u16)>,
     hotkey_startup_error: Option<String>,
     cleanup_status: DesktopStatus,
+    rule_mode: RuleMode,
+    low_notification: Option<Result<win::LowMemoryNotification, win::Win32Error>>,
+    low_sample: Option<g2_rules::LowSample>,
+    log_health: Cell<LogHealth>,
     modal_action_open: bool,
     tray_available: bool,
     autostart_action: Option<bool>,
     dark: bool,
+}
+
+impl DesktopRuntime {
+    fn record_write(&self, result: std::io::Result<()>) -> std::io::Result<()> {
+        self.log_health.set(match &result {
+            Ok(()) => LogHealth::Written,
+            Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => LogHealth::Full,
+            Err(_) => LogHealth::Failed,
+        });
+        result
+    }
+
+    fn access(&self, busy: bool, menu: bool) -> Access {
+        Access { elevated: self.elevated, opted_in: self.allow_auto, available: self.cleanup_available,
+            history_problem: self.startup_history.err(),
+            busy, modal: menu || self.modal_action_open, mode: self.rule_mode }
+    }
 }
 
 // Current hints follow the selected language. A recorded result stays exactly
@@ -1457,7 +1534,7 @@ enum HostMode<'a> {
 }
 
 fn desktop_policy(desktop: &DesktopRuntime) -> AutoPolicy {
-    if desktop.allow_auto && desktop.elevated && desktop.cleanup_available {
+    if desktop.allow_auto && desktop.elevated && desktop.cleanup_available && desktop.startup_history.is_ok() {
         g2_config::auto_policy(&desktop.settings)
     } else {
         AutoPolicy::default()
@@ -1849,6 +1926,14 @@ extern "system" fn window_proc(
                 }) == Some(true) => run_manual_command(hwnd, ManualEntry::RequireReview, None),
                 g2_dashboard::DETAILS_COMMAND if wparam >> 16 == 0 => run_result_details(hwnd, lparam),
                 SETTINGS_APPLY_COMMAND => run_apply_command(hwnd, lparam),
+                SETTINGS_TOOL_COMMAND if wparam >> 16 == 0 => run_settings_tool(hwnd, lparam),
+                TRAY_OBSERVE | TRAY_PAUSE if wparam >> 16 == 0 && lparam == 0 => {
+                    with_host(|host| {
+                        if host.main_hwnd() == Some(hwnd) {
+                            host.toggle_rule_mode(if command == TRAY_OBSERVE { RuleMode::Observe } else { RuleMode::Paused });
+                        }
+                    });
+                }
                 _ => match TraySetting::from_command(command) {
                     Some(edit) if wparam >> 16 == 0 && lparam == 0 => run_tray_setting(hwnd, edit),
                     _ => { with_host(|host| host.on_command(hwnd, wparam, lparam)); }
@@ -1974,7 +2059,8 @@ fn dispatch_tray_callback(hwnd: Hwnd, wparam: Wparam, lparam: Lparam) {
                 host.desktop.as_ref().map(|desktop| {
                     build_desktop_tray_menu(
                         &desktop.labels, &desktop.settings, desktop.elevated,
-                        win::windows_version().ok(),
+                        win::windows_version().ok(), desktop.rule_mode,
+                        desktop.cleanup_available && !host.coordinator.is_busy() && !desktop.modal_action_open,
                     )
                 })
             }) else { return; };
@@ -2132,11 +2218,21 @@ fn build_desktop_tray_menu(
     settings: &G2Settings,
     elevated: bool,
     version: Option<win::WindowsVersion>,
+    mode: RuleMode,
+    can_clean: bool,
 ) -> Result<PopupMenu, win::Win32Error> {
     let mut menu = PopupMenu::new()?;
     menu.append_item(TrayCommand::ShowWindow.id(), labels.text(ids::IDS_TRAY_SHOW))?;
     menu.append_separator()?;
-    menu.append_item(TrayCommand::Clean.id(), &format!("{}...", labels.text(ids::IDS_CLEAN)))?;
+    let ru = labels.language() == "Русский";
+    let plan = manual_request(settings, None).plan();
+    let action = match manual_route(elevated, ManualEntry::Normal, settings.is_show_reduct_confirmation, &plan) {
+        ManualRoute::Preview => format!("{}…", g2_plan_preview::title(labels)),
+        ManualRoute::Confirm => format!("{}…", labels.text(ids::IDS_CLEAN)),
+        ManualRoute::Start => if ru { "Очистить сейчас" } else { "Clean now" }.to_owned(),
+    };
+    menu.append_item_state(TrayCommand::Clean.id(), if can_clean { &action }
+        else if ru { "Очистка недоступна" } else { "Cleanup unavailable" }, false, can_clean)?;
     menu.append_separator()?;
 
     let mut regions = PopupMenu::new()?;
@@ -2149,7 +2245,9 @@ fn build_desktop_tray_menu(
             TraySetting::Region(entry.region).enabled(elevated, version),
         )?;
     }
-    menu.append_submenu(regions, labels.text(ids::IDS_TRAY_POPUP_1))?;
+    menu.append_submenu(regions, if ru { "Области в профиле" } else if labels.language() == "English" {
+        "Saved memory areas"
+    } else { labels.text(ids::IDS_TRAY_POPUP_1) })?;
 
     let mut threshold = PopupMenu::new()?;
     threshold.append_item_state(
@@ -2179,6 +2277,13 @@ fn build_desktop_tray_menu(
     }
     menu.append_submenu(interval, labels.text(ids::IDS_TRAY_POPUP_3))?;
 
+    menu.append_item_state(TRAY_OBSERVE,
+        if ru { "Наблюдать за правилами без автоочистки" } else { "Observe rules without auto cleanup" },
+        mode == RuleMode::Observe, mode != RuleMode::Paused)?;
+    menu.append_item_state(TRAY_PAUSE,
+        if ru { "Приостановить автоочистку" } else { "Pause auto cleanup" },
+        mode == RuleMode::Paused, mode != RuleMode::Observe)?;
+
     menu.append_separator()?;
     menu.append_item(TRAY_SETTINGS, &format!("{}...", labels.text(ids::IDS_SETTINGS)))?;
     menu.append_separator()?;
@@ -2192,6 +2297,7 @@ fn build_desktop_tray_menu(
 // C's IDM_CLEAN_* commands (180..187) follow the execution order. The
 // separate tray checkboxes (172..179) edit ReductMask2 in a different order.
 const CLEAN_REGION_BASE: u32 = 180;
+const CLEAN_ONCE_HEADING: u32 = 188;
 
 fn cleanup_menu_entry(command: u32) -> Option<TrayRegion> {
     let region = *mask::Region::ORDER.get(command.checked_sub(CLEAN_REGION_BASE)? as usize)?;
@@ -2203,6 +2309,9 @@ fn build_cleanup_dropdown(
 ) -> Result<PopupMenu, win::Win32Error> {
     let mut menu = PopupMenu::new()?;
     let mut entries = TRAY_REGIONS;
+    menu.append_item_state(CLEAN_ONCE_HEADING,
+        if labels.language() == "Русский" { "Очистить один раз" } else { "Clean once" }, false, false)?;
+    menu.append_separator()?;
     entries.sort_unstable_by_key(|entry| entry.region.index());
     for entry in entries {
         menu.append_item_state(
@@ -2554,6 +2663,61 @@ fn run_tray_setting(hwnd: Hwnd, edit: TraySetting) {
     }
 }
 
+fn run_settings_tool(hwnd: Hwnd, control: Lparam) {
+    let prompt = with_host(|host| {
+        if host.exiting || host.settings_window.as_ref().map(Window::hwnd) != Some(hwnd)
+            || host.settings_tool_button.map(|b| b.as_raw() as Lparam) != Some(control)
+            || !g2_win_gui::is_window_visible(hwnd) { return None; }
+        let desktop = host.desktop.as_ref()?;
+        if desktop.modal_action_open { return None; }
+        let ru = desktop.labels.language() == "Русский";
+        match host.active_settings_page {
+            1 => {
+                let draft = match host.settings_editor.as_ref()?.read(&desktop.settings) {
+                    Ok(draft) => draft,
+                    Err(error) => { host.set_settings_status(&error); return None; }
+                };
+                let route = manual_route(desktop.elevated, ManualEntry::Normal,
+                    draft.is_show_reduct_confirmation, &manual_request(&draft, None).plan());
+                let access = desktop.access(host.coordinator.is_busy(), host.menu_open);
+                let content = g2_rules::compare(&desktop.labels, &draft, access, route == ManualRoute::Start);
+                host.desktop.as_mut()?.modal_action_open = true;
+                Some((if ru { "Сравнение команд" } else { "Compare commands" }, content))
+            }
+            3 => { host.toggle_rule_mode(RuleMode::Observe); None }
+            4 => {
+                // A draft never grants permission to write a file. Also respect
+                // a pending opt-out while the user is still editing the page.
+                if desktop.settings.diagnostic_logging && host.settings_editor.as_ref()?.diagnostics_checked() {
+                    let result = desktop.record_write(g2_diagnostics::append_check(&desktop.profile));
+                    let mut text = desktop.log_health.get().label(ru, true).to_owned();
+                    if let Err(error) = result { text.push_str(&format!(" ({error})")); }
+                    host.set_settings_status(&text);
+                } else {
+                    host.set_settings_status(LogHealth::Unknown.label(ru, false));
+                }
+                None
+            }
+            _ => None,
+        }
+    }).flatten();
+    if let Some((title, content)) = prompt {
+        let previous = g2_win_gui::focused_window();
+        g2_win_gui::show_information(hwnd, title, &content);
+        let fallback = with_host(|host| {
+            host.desktop.as_mut()?.modal_action_open = false;
+            if host.exiting || host.settings_window.as_ref().map(Window::hwnd) != Some(hwnd) {
+                return None;
+            }
+            let _ = host.arm_timer(host.now_ms());
+            host.settings_tab
+        }).flatten();
+        if let Some(tab) = fallback && !g2_win_gui::focus_child(hwnd, previous) {
+            g2_win_gui::focus_child(hwnd, tab);
+        }
+    }
+}
+
 fn run_apply_command(hwnd: Hwnd, control: Lparam) {
     let prompt = with_host(|host| {
         if host.exiting || host.settings_window.as_ref().map(Window::hwnd) != Some(hwnd)
@@ -2842,7 +3006,7 @@ impl Host {
             profile: None,
             write_profile: false,
         };
-        let (options, mut desktop) = match mode {
+        let (options, desktop) = match mode {
             HostMode::Smoke(options) => (options, None),
             HostMode::Desktop(desktop) => (&desktop_defaults, Some(desktop)),
         };
@@ -3212,20 +3376,10 @@ impl Host {
                  this is not a startup failure",
             );
         }
-        let (statistic_seed, auto_history) = if let Some(desktop) = desktop.as_mut() {
-            match g2_store::read_desktop_cleanup_history(&desktop.profile) {
-                Ok((statistic, history)) => (statistic_seed_from_read(&statistic), history),
-                Err(config::ProfileError::NotFound) => (None, None),
-                Err(error) => {
-                    // A concurrent profile change can fail after reading settings.
-                    desktop.allow_auto = false;
-                    desktop.cleanup_available = false;
-                    desktop.cleanup_status = DesktopStatus::Message(
-                        PreviewText::CleanupHistoryReadFailed.with_error(&desktop.labels, error),
-                    );
-                    (None, None)
-                }
-            }
+        let (statistic_seed, auto_history) = if let Some(desktop) = desktop.as_ref() {
+            // A failed read blocks only automatic jobs when settings are valid.
+            // The coordinator interlock below survives toggling a session mode.
+            desktop.startup_history.unwrap_or_default()
         } else if let Some(path) = options.profile.as_deref() {
             (read_statistic_seed(path, &log), None)
         } else {
@@ -3270,6 +3424,9 @@ impl Host {
             Coordinator::new(auto_policy)
         };
         coordinator.set_policy(auto_policy);
+        if let Some(desktop) = desktop.as_ref() {
+            coordinator.suspend_auto(desktop.access(false, false).suspends_auto());
+        }
         if options.profile.is_some() {
             log.line(&format!(
                 "statistic: coordinator seeded via with_last_success_from_unix_secs: \
@@ -3370,6 +3527,7 @@ impl Host {
             settings_pages: [None; 5],
             settings_close_button: None,
             settings_apply_button: None,
+            settings_tool_button: None,
             settings_autostart_button: None,
             settings_autostart_hint: None,
             settings_status: None,
@@ -3474,9 +3632,55 @@ impl Host {
 
     fn auto_active(&self) -> bool {
         if self.desktop.is_some() {
-            auto_enabled(self.coordinator.scheduler().policy())
+            !self.coordinator.auto_suspended() && auto_enabled(self.coordinator.scheduler().policy())
         } else {
             self.auto_smoke && self.simulated_elevation
+        }
+    }
+
+    fn show_rule_status(&mut self) {
+        let now = self.now_ms();
+        let (Some(dashboard), Some(desktop)) = (self.dashboard.as_mut(), self.desktop.as_ref()) else { return; };
+        let access = desktop.access(self.coordinator.is_busy(), self.menu_open);
+        let (mut state, mut detail) = g2_rules::describe(&desktop.settings, self.coordinator.scheduler(),
+            self.last_sample.as_ref(), now, access, desktop.labels.language() == "Русский");
+        if desktop.rule_mode == RuleMode::Observe {
+            g2_rules::observation_notes(&desktop.settings, desktop.low_sample, now,
+                desktop.labels.language() == "Русский", &mut state, &mut detail);
+        }
+        dashboard.show_rules(&state, &detail);
+    }
+
+    fn toggle_rule_mode(&mut self, desired: RuleMode) {
+        let Some(desktop) = self.desktop.as_mut() else { return; };
+        if desktop.modal_action_open || self.exiting || self.menu_open { return; }
+        // Observation cannot inadvertently clear a separately selected pause.
+        if desktop.rule_mode != RuleMode::Normal && desktop.rule_mode != desired { return; }
+        let mode = if desktop.rule_mode == desired { RuleMode::Normal } else { desired };
+        desktop.rule_mode = mode;
+        desktop.low_sample = None;
+        desktop.low_notification = (mode == RuleMode::Observe).then(win::LowMemoryNotification::new);
+        self.coordinator.suspend_auto(desktop.access(false, false).suspends_auto());
+        self.auto_timer_deadline = None;
+        // No synthetic success or catch-up run. A subsequent timer uses a new sample.
+        self.refresh_timer_mode();
+        self.show_rule_status();
+        self.refresh_settings_tool();
+        let _ = self.arm_timer(self.now_ms());
+    }
+
+    fn show_operation_progress(&mut self) {
+        if self.exiting || self.timer.mode() != TimerMode::WindowVisible { return; }
+        let (Some(worker), Some(active)) = (self.worker.as_ref(), self.coordinator.active()) else { return; };
+        if worker.id != active.id || worker.generation != active.generation
+            || active.generation != self.coordinator.generation() { return; }
+        // Copy the tiny snapshot and release the lock before any Win32 calls.
+        let progress = worker.progress.as_ref().and_then(|p| p.try_lock().ok().and_then(|slot| *slot));
+        if let (Some(step), Some(desktop)) = (progress, self.desktop.as_ref()) {
+            let caption = step.caption(&desktop.labels, self.now_ms());
+            if let Some(dashboard) = self.dashboard.as_mut() {
+                dashboard.show_status(&caption, None);
+            }
         }
     }
 
@@ -3488,6 +3692,7 @@ impl Host {
     }
 
     fn update_dashboard_status(&mut self) {
+        self.show_rule_status();
         let (Some(dashboard), Some(desktop)) = (self.dashboard.as_mut(), self.desktop.as_ref()) else {
             return;
         };
@@ -3560,7 +3765,7 @@ impl Host {
         }
         for hwnd in [self.clean_button, self.settings_button, self.plan_button, self.settings_tab,
             self.settings_status, self.settings_apply_button, self.settings_close_button,
-            self.settings_autostart_button, self.settings_autostart_hint].into_iter().flatten()
+            self.settings_tool_button, self.settings_autostart_button, self.settings_autostart_hint].into_iter().flatten()
         {
             g2_win_gui::set_rtl_layout(hwnd, rtl);
         }
@@ -3730,6 +3935,7 @@ impl Host {
                 handles.push(button);
             }
             handles.extend(self.settings_apply_button);
+            handles.extend(self.settings_tool_button);
             handles.extend(self.settings_autostart_button);
             handles.extend(self.settings_autostart_hint);
             handles.extend(self.settings_status);
@@ -3930,6 +4136,7 @@ impl Host {
             let status_y = buttons_y - footer + px(4);
             for (control, x, y, w, h) in [
                 (self.settings_autostart_button, margin, buttons_y, auto_w, buttons_h),
+                (self.settings_tool_button, margin, buttons_y, auto_w, buttons_h),
                 (self.settings_autostart_hint, margin + px(2), buttons_y - px(24), auto_w, px(22)),
                 (self.settings_apply_button, apply_x, buttons_y, button_w, buttons_h),
                 (self.settings_close_button, close_x, buttons_y, button_w, buttons_h),
@@ -4180,7 +4387,7 @@ impl Host {
             .map_err(|error| error.to_string())?;
         g2_settings_ui::style_navigation(tab)?;
         let mut editor = g2_settings_ui::SettingsControls::create(hwnd, &desktop.labels)?;
-        editor.set_diagnostic_path(&desktop.profile.with_extension("diagnostics.jsonl"))?;
+        editor.set_diagnostic_path(&g2_diagnostics::path(&desktop.profile))?;
         editor.set_languages(desktop.catalog.language_names())?;
         editor.load(&desktop.settings);
         let button = |id, title| {
@@ -4188,6 +4395,12 @@ impl Host {
         };
         let close = button(SETTINGS_CLOSE_COMMAND, desktop.labels.text(ids::IDS_CLOSE))?;
         let apply = button(SETTINGS_APPLY_COMMAND, PreviewText::Apply.get(&desktop.labels))?;
+        // create_button validates a non-empty accessible name even before the
+        // first tab selection. refresh_settings_tool assigns the page action.
+        let tool = button(SETTINGS_TOOL_COMMAND, if desktop.labels.language() == "Русский" {
+            "Сравнить команды…"
+        } else { "Compare commands…" })?;
+        g2_win_gui::set_control_visible(tool, false);
         g2_win_gui::style_default_button(apply);
         let autostart = button(SETTINGS_AUTOSTART_COMMAND, PreviewText::EnableAutostart.get(&desktop.labels))?;
         let autostart_hint = g2_win_gui::create_display_text(hwnd, 0, g2_win_gui::TextAlignment::Start)
@@ -4202,6 +4415,7 @@ impl Host {
         self.settings_editor = Some(editor);
         self.settings_close_button = Some(close);
         self.settings_apply_button = Some(apply);
+        self.settings_tool_button = Some(tool);
         self.settings_autostart_button = Some(autostart);
         self.settings_autostart_hint = Some(autostart_hint);
         self.settings_status = Some(status);
@@ -4223,6 +4437,45 @@ impl Host {
         if let Some(hwnd) = self.settings_status {
             let _ = g2_win_gui::set_window_text(hwnd, text);
             g2_win_gui::set_control_visible(hwnd, !text.is_empty());
+        }
+    }
+
+    fn refresh_settings_tool(&self) {
+        let (Some(button), Some(desktop)) = (self.settings_tool_button, self.desktop.as_ref()) else { return; };
+        let ru = desktop.labels.language() == "Русский";
+        let t = |r: &'static str, e: &'static str| if ru { r } else { e };
+        let (caption, hint, enabled) = match self.active_settings_page {
+            1 => (t("Сравнить команды…", "Compare commands…"),
+                  t("Можно сравнить черновик без сохранения.", "Compare the draft before applying it."), true),
+            3 if desktop.rule_mode == RuleMode::Observe =>
+                (t("Завершить наблюдение", "Stop observing"),
+                 t("Автоочистка на паузе. Low — сигнал нехватки памяти Windows в момент опроса.",
+                   "Auto cleanup paused. Low is the Windows low memory signal at the time of the sample."), true),
+            3 => (t("Наблюдать за правилами", "Observe rules"),
+                  if desktop.rule_mode == RuleMode::Paused {
+                      t("Сначала снимите паузу в меню значка.", "Resume from the tray menu first.")
+                  } else {
+                      t("Только на этот сеанс. Наблюдение приостанавливает автоочистку.",
+                        "This session only. Observing suspends automatic cleanup.")
+                  }, desktop.rule_mode != RuleMode::Paused),
+            4 => (t("Проверить запись", "Test log write"),
+                  desktop.log_health.get().label(ru, desktop.settings.diagnostic_logging),
+                  desktop.settings.diagnostic_logging),
+            _ => {
+                g2_win_gui::set_control_visible(button, false);
+                self.set_settings_status("");
+                return;
+            }
+        };
+        let _ = g2_win_gui::set_window_text(button, caption);
+        g2_win_gui::enable_control(button, enabled);
+        g2_win_gui::set_control_visible(button, true);
+        if self.active_settings_page == 3 && desktop.rule_mode == RuleMode::Observe
+            && let Some(reason) = desktop.access(self.coordinator.is_busy(), self.menu_open).blocked(ru) {
+            self.set_settings_status(&format!("{hint}\r\n{} {reason}.",
+                t("Дополнительное ограничение —", "Also blocked by")));
+        } else {
+            self.set_settings_status(hint);
         }
     }
 
@@ -4371,6 +4624,9 @@ impl Host {
         }
         let mut message = hotkey_warning.unwrap_or_else(|| {
             if desktop.settings.autoreduct_enable || desktop.settings.autoreduct_interval_enable {
+                if let Err(problem) = desktop.startup_history {
+                    return g2_rules::history_warning(problem, desktop.labels.language() == "Русский").to_owned();
+                }
                 if !desktop.allow_auto || !desktop.elevated {
                     return PreviewText::AutoOptIn.get(&desktop.labels).to_owned();
                 }
@@ -4379,10 +4635,16 @@ impl Host {
         });
         // Never create a journal for a cancelled edit or a failed INI transaction.
         // A log failure does not roll back a settings change that was already saved.
-        if enable_diagnostics && let Err(error) = g2_diagnostics::append_enabled(&desktop.profile) {
-            diagnostic_error(&error).append_error(&desktop.labels, &mut message, error);
+        if enable_diagnostics {
+            if let Err(error) = desktop.record_write(g2_diagnostics::append_enabled(&desktop.profile)) {
+                diagnostic_error(&error).append_error(&desktop.labels, &mut message, error);
+            } else if self.active_settings_page == 4 {
+                message.push(' ');
+                message.push_str(desktop.log_health.get().label(desktop.labels.language() == "Русский", true));
+            }
         }
         self.refresh_desktop_appearance();
+        self.refresh_settings_tool();
         self.layout_main("Apply");
         self.layout_settings("Apply");
         self.update_autostart_button();
@@ -4434,6 +4696,7 @@ impl Host {
             editor.set_page(index);
             let footer_changed = (self.active_settings_page == 0) != (index == 0);
             self.active_settings_page = index;
+            self.refresh_settings_tool();
             for control in [self.settings_autostart_button, self.settings_autostart_hint].into_iter().flatten() {
                 g2_win_gui::set_control_visible(control, index == 0);
             }
@@ -4884,11 +5147,14 @@ impl Host {
             }
         }
         if desktop.settings.diagnostic_logging
-            && let Err(error) = g2_diagnostics::append_start_failure(
+            && let Err(error) = desktop.record_write(g2_diagnostics::append_start_failure(
                 &desktop.profile, is_auto, reason, history_saved,
-            )
+            ))
         {
             diagnostic_error(&error).append_error(&desktop.labels, &mut text, error);
+        }
+        if desktop.settings.diagnostic_logging && self.active_settings_page == 4 {
+            self.refresh_settings_tool();
         }
         self.set_cleanup_status(text);
     }
@@ -4961,6 +5227,7 @@ impl Host {
         let WorkerRecord {
         id,
         generation: _,
+            progress: _,
             slot,
             handle,
         } = record;
@@ -4997,6 +5264,7 @@ impl Host {
         };
         let finished_ms = outcome.finished_ms;
         let result = coordinator.complete(outcome, evaluated_at, Some(&sample), &mut launch);
+        self.show_light_sample(sample);
         match result {
             CompletionResult::Accepted(completion) => {
                 self.jobs_accepted += 1;
@@ -5099,11 +5367,14 @@ impl Host {
             result_save_error(&mut outcome, &desktop.labels, PreviewText::CleanupLogWriteFailed, error);
         }
         if desktop.settings.diagnostic_logging
-            && let Err(error) = g2_diagnostics::append_completion(
+            && let Err(error) = desktop.record_write(g2_diagnostics::append_completion(
                 &desktop.profile, completion, finished_ms, history_saved,
-            )
+            ))
         {
             result_save_error(&mut outcome, &desktop.labels, diagnostic_error(&error), error);
+        }
+        if desktop.settings.diagnostic_logging && self.active_settings_page == 4 {
+            self.refresh_settings_tool();
         }
         if (desktop.settings.balloon_clean_results || restore_failed) && !self.exiting {
             let data = NotifyIconDataW::new(hwnd, TRAY_ICON_ID).with_balloon(
@@ -5206,6 +5477,21 @@ impl Host {
         }
     }
 
+    /// Also surface the existing deadline and worker samples. No new read,
+    /// timer cycle or decision is requested by this presentation step.
+    fn show_light_sample(&mut self, sample: Sample) {
+        if self.exiting || self.desktop.is_none() {
+            return;
+        }
+        let now = self.now_ms();
+        self.last_sample = Some(sample);
+        self.tray.observe_light(sample, self.timer.mode(), now);
+        let _ = self.flush_tray(now);
+        if self.timer.mode() == TimerMode::WindowVisible {
+            self.update_window_status();
+        }
+    }
+
     fn handle_cycle(&mut self, cycle: TimerCycle, now: u64) {
         let origin = self.origin;
         let snapshot = capture_snapshot(
@@ -5261,7 +5547,7 @@ impl Host {
         ));
         }
 
-        let _rows = self.tray.observe(&snapshot);
+        self.tray.observe_cycle(&snapshot, cycle, self.now_ms());
         // Actual presenter state after observe: on a heavy cycle pagefile and
         // system cache must carry real percentages in the tooltip/values; on
         // a later light cycle the tray keeps the last good heavy values even
@@ -5293,15 +5579,23 @@ impl Host {
             self.snapshots_with_physical += 1;
         }
         self.last_sample = Some(snapshot.sample());
+        // Only observe on the existing periodic/refresh cycle. Redrawing the
+        // window or rendering a rule never polls the kernel or starts a job.
+        if let Some(desktop) = self.desktop.as_mut()
+            && let Some(notification) = desktop.low_notification.as_ref() {
+            desktop.low_sample = Some(g2_rules::LowSample {
+                at_ms: runtime_ms(origin.elapsed().as_millis() as u64),
+                mode: cycle.mode,
+                value: match notification { Ok(handle) => handle.query(), Err(error) => Err(*error) },
+            });
+        }
         if cycle.snapshot == SnapshotKind::Heavy {
             self.last_snapshot = Some(snapshot);
         }
-        // Update the preview only on heavy cycles: light carries no pagefile,
-        // cache or commit, and an all-Unavailable heavy snapshot must still
-        // render its physical rows and explicit Unavailable values instead of
-        // leaving the startup text forever.
-        if cycle.snapshot == SnapshotKind::Heavy
-            && (self.smoke.is_some() || self.timer.mode() == TimerMode::WindowVisible)
+        // The dashboard and tray share per-channel history. The legacy smoke
+        // table still receives complete snapshots only.
+        if (self.dashboard.is_some() && self.timer.mode() == TimerMode::WindowVisible)
+            || (self.smoke.is_some() && cycle.snapshot == SnapshotKind::Heavy)
         {
             self.update_window_status();
         }
@@ -5392,8 +5686,9 @@ impl Host {
     /// `last_rows` and call LVM_SETITEMTEXTW only for changed cells; an open or
     /// recreated table (with `last_rows == None`) always receives a full refill.
     fn update_window_status(&mut self) {
+        self.show_rule_status();
         if let (Some(dashboard), Some(desktop)) = (self.dashboard.as_mut(), self.desktop.as_ref()) {
-            dashboard.show_readings(self.last_snapshot.as_ref(), &desktop.labels, [
+            dashboard.show_readings(self.tray.monitor(), &desktop.labels, [
                 u32::from(desktop.settings.tray_level_warning),
                 u32::from(desktop.settings.tray_level_danger),
             ]);
@@ -5513,6 +5808,7 @@ impl Host {
 
     fn prepare_taskbar_refresh(&mut self) {
         self.timer.on_taskbar_created();
+        self.tray.refresh_age(self.now_ms());
         self.tray.taskbar_created();
         if let Some(desktop) = self.desktop.as_ref() {
             let mut icon = icon_settings_for_profile(g2_desktop::taskbar_dpi(), &desktop.settings);
@@ -5530,6 +5826,15 @@ impl Host {
         }
         self.log.line("power resume: heavy refresh queued");
         let now = self.now_ms();
+        self.last_sample = None;
+        if let Some(desktop) = self.desktop.as_mut() { desktop.low_sample = None; }
+        self.tray.note_resume(now);
+        if self.desktop.is_some() && self.last_snapshot.is_some() {
+            let _ = self.flush_tray(now);
+            if self.timer.mode() == TimerMode::WindowVisible {
+                self.update_window_status();
+            }
+        }
         let _ = self.arm_timer(now);
     }
 
@@ -5542,6 +5847,7 @@ impl Host {
         // already published its outcome in the slot before posting, so if the
         // post was lost the timer is still able to complete the active job.
         self.poll_worker_completion();
+        self.show_operation_progress();
         if self.menu_open && self.smoke.is_some() {
             // The menu's modal loop is running; do not take a cycle or exit
             // while the user is looking at the context menu.
@@ -5575,8 +5881,10 @@ impl Host {
                 smoke.observe_cycle(cycle);
             }
         } else if auto_due && self.auto_active() {
-            self.last_sample = Some(read_light_sample(win::light_memory_reading, || self.now_ms()));
+            let sample = read_light_sample(win::light_memory_reading, || self.now_ms());
+            self.last_sample = Some(sample);
             self.evaluate_auto_now(self.now_ms(), "automatic cleanup deadline");
+            self.show_light_sample(sample);
         }
         if self.desktop.is_some() && self.tray.next_attempt_at_ms().is_some_and(|due| now >= due) {
             self.flush_tray(now);
@@ -5981,6 +6289,7 @@ fn run_desktop(options: DesktopOptions) -> i32 {
     });
     let profile_error = loaded.read_error.as_ref()
         .filter(|error| **error != config::ProfileError::NotFound);
+    let startup_history = g2_store::read_scheduling_history(&profile, loaded.read_error.as_ref());
     let catalog = LocaleCatalog::load(&g2_locale::locale_path(&environment.exe_dir)).unwrap_or_default();
     let labels = catalog.select(loaded.settings.language.as_deref());
     let desktop = DesktopRuntime {
@@ -5993,9 +6302,14 @@ fn run_desktop(options: DesktopOptions) -> i32 {
         elevated,
         cleanup_available: profile_error.is_none(),
         allow_auto: options.allow_auto && profile_error.is_none(),
+        startup_history,
         hotkey: None,
         hotkey_startup_error: None,
         cleanup_status: DesktopStatus::Message(profile_error.map_or_else(String::new, ToString::to_string)),
+        rule_mode: RuleMode::Normal,
+        low_notification: None,
+        low_sample: None,
+        log_health: Cell::new(LogHealth::Unknown),
         modal_action_open: false,
         tray_available: false,
         autostart_action: None,
@@ -6334,6 +6648,8 @@ mod tests {
             bytes_before: None,
             bytes_after: None,
             bytes_released: None,
+            memory_before: None,
+            memory_after: None,
             privileges_status: 0,
             privileges_restore_status: None,
             volume_flush: None,
@@ -6352,7 +6668,7 @@ mod tests {
     fn desktop_cleanup_result_separates_counts_change_and_start_refusal() {
         let catalog = LocaleCatalog::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin/memreduct.lng")).unwrap();
         let mut report = report_with(true, 1, 0, 0, 1);
-        report.set_memory_bounds(Some(12 << 20), Some(0));
+        report.set_test_used_memory(Some(12 << 20), Some(0));
         for (language, expected) in [
             ("Русский", "Выполнено 1 из 1\r\nДоступная RAM +12,0 МиБ"),
             ("Türkçe", "Completed 1 of 1\r\nAvailable RAM +12.0 MiB"),
@@ -6374,7 +6690,7 @@ mod tests {
         let mut report = report_with(true, 1, 0, 0, 1);
         let missing = desktop_cleanup_result(&labels, Some(&report), None);
         assert!(!missing.warning && missing.summary.contains("unavailable"));
-        report.set_memory_bounds(Some(0), Some(0));
+        report.set_test_used_memory(Some(0), Some(0));
         let unchanged = desktop_cleanup_result(&labels, Some(&report), None);
         assert!(!unchanged.warning && unchanged.summary.ends_with("Available RAM unchanged"));
         report.record_privilege_restore(0xC000_0022);
@@ -6388,7 +6704,7 @@ mod tests {
     #[test]
     fn failed_writes_keep_the_measurement_and_report_both_errors_without_leaking_paths_in_the_tray() {
         let mut report = report_with(true, 1, 0, 0, 1);
-        report.set_memory_bounds(Some(0), Some(1 << 20));
+        report.set_test_used_memory(Some(0), Some(1 << 20));
         let russian = LocaleCatalog::parse("[Русский]\n017=Очистить\n").select(Some("ru"));
         for (labels, warning, change) in [
             (Labels::english(), "Save failed", "−1.0 MiB"),
@@ -6419,7 +6735,7 @@ mod tests {
         let labels = Labels::english();
         let plan = CleanupRequest::new(mask::FULL, CleanupSource::Manual).plan();
         let mut report = crate::plan::execute(&plan, &mut crate::plan::FakeBackend::mixed());
-        report.set_memory_bounds(Some(0), Some(4096));
+        report.set_test_used_memory(Some(0), Some(4096));
         report.privileges_status = win::STATUS_NOT_ALL_ASSIGNED as u32;
         report.record_privilege_restore(crate::plan::STATUS_UNSUCCESSFUL);
         let mut result = desktop_cleanup_result(&labels, Some(&report), None);
@@ -6516,7 +6832,7 @@ mod tests {
         assert!(status.visible_result(false).is_none());
 
         let mut report = report_with(true, 1, 0, 0, 1);
-        report.set_memory_bounds(Some(12 << 20), Some(0));
+        report.set_test_used_memory(Some(12 << 20), Some(0));
         let mut first = desktop_cleanup_result(&labels, Some(&report), None);
         result_save_error(&mut first, &labels, PreviewText::CleanupLogWriteFailed, "temp.log");
         status = DesktopStatus::completed(first.clone());
@@ -6530,7 +6846,7 @@ mod tests {
         assert!(status.visible_result(true).is_none());
         assert_eq!(status.visible_result(false), Some(&first));
 
-        report.set_memory_bounds(Some(0), Some(0));
+        report.set_test_used_memory(Some(0), Some(0));
         let next = desktop_cleanup_result(&labels, Some(&report), None);
         status = DesktopStatus::completed(next.clone());
         assert_eq!(status.text(&labels, false, true, None), next.summary);
@@ -6567,7 +6883,7 @@ mod tests {
         let russian = catalog.select(Some("Russian"));
         let mut partial = report_with(true, 3, 1, 2, 6);
         partial.first_error = 0xC000_0022;
-        partial.set_memory_bounds(Some(1 << 20), Some(0));
+        partial.set_test_used_memory(Some(1 << 20), Some(0));
         let result = desktop_cleanup_result(&russian, Some(&partial), None);
         assert!(result.warning && result.details.contains("0xC0000022"));
         assert_eq!(result.summary, "Выполнено 3 из 6 · пропущено 2 · ошибок 1\r\nДоступная RAM +1,0 МиБ");
@@ -6655,12 +6971,13 @@ mod tests {
         assert_eq!(settings.reduct_mask, 0x11B);
         let windows = Some(win::WindowsVersion { major: 10, minor: 0, build: 22621 });
         let menu = build_cleanup_dropdown(&Labels::english(), windows).unwrap();
+        assert_eq!(menu.item_state_at(&[0]), Some((CLEAN_ONCE_HEADING, false, false)));
         let request = |auto, only| desktop_cleanup_request(
             settings.reduct_mask, settings.allow_standby_list_cleanup, auto, only,
         );
         for (index, bit) in [0x01, 0x02, 0x80, 0x10, 0x08, 0x04, 0x40, 0x20].into_iter().enumerate() {
             let id = 180 + index as u32;
-            assert_eq!(menu.item_state_at(&[index as i32]), Some((id, false, true)));
+            assert_eq!(menu.item_state_at(&[index as i32 + 2]), Some((id, false, true)));
             assert_eq!(TraySetting::from_command(id), None);
             let region = cleanup_menu_entry(id).unwrap().region;
             assert_eq!(region.bit(), bit);
@@ -6680,24 +6997,37 @@ mod tests {
             assert_eq!(request(true, Some(region)).plan().effective_mask, 0x03);
             assert_eq!(fs::read(profile.path()).unwrap(), original);
         }
-        assert_eq!(menu.item_state_at(&[8]), None);
+        assert_eq!(menu.item_state_at(&[10]), None);
         for id in [0, 165, 172, 179, 188, u32::MAX] {
             assert!(cleanup_menu_entry(id).is_none());
         }
         let old_os = build_cleanup_dropdown(&Labels::english(), None).unwrap();
-        assert_eq!(old_os.item_state_at(&[6]), Some((186, false, false)));
-        assert_eq!(old_os.item_state_at(&[7]), Some((187, false, false)));
+        assert_eq!(old_os.item_state_at(&[8]), Some((186, false, false)));
+        assert_eq!(old_os.item_state_at(&[9]), Some((187, false, false)));
+    }
+
+    #[test]
+    fn progress_uses_the_current_operation_without_simulating_a_percentage() {
+        let step = OperationProgress { step: 3, count: 6, region: mask::Region::ModifiedFileCache, since_ms: 1000 };
+        let labels = Labels::english();
+        let start = step.caption(&labels, 999);
+        assert!(start.starts_with("3 / 6") && !start.contains("Waiting"));
+        assert!(step.caption(&labels, 3100).ends_with("Waiting for Windows · 2 s"));
     }
 
     #[test]
     fn tray_menu_native_order_and_medium_item_states() {
         let settings = G2Settings { reduct_mask: mask::DEFAULT, autoreduct_enable: true, ..G2Settings::default() };
-        let menu = build_desktop_tray_menu(&Labels::english(), &settings, false, None).unwrap();
-        let top_level_items = [(0, 164), (2, 165), (8, 168), (10, 169), (11, 170), (13, 171)];
+        let menu = build_desktop_tray_menu(&Labels::english(), &settings, false, None, RuleMode::Normal, true).unwrap();
+        let locked = build_desktop_tray_menu(&Labels::english(), &settings, true, None, RuleMode::Paused, false).unwrap();
+        assert_eq!(locked.item_state_at(&[2]), Some((TrayCommand::Clean.id(), false, false)));
+        assert_eq!(locked.item_state_at(&[7]), Some((TRAY_OBSERVE, false, false)));
+        assert_eq!(locked.item_state_at(&[8]), Some((TRAY_PAUSE, true, true)));
+        let top_level_items = [(0, 164), (2, 165), (7, TRAY_OBSERVE), (8, TRAY_PAUSE), (10, 168), (12, 169), (13, 170), (15, 171)];
         for (index, id) in top_level_items {
             assert_eq!(menu.item_state_at(&[index]), Some((id, false, true)));
         }
-        assert_eq!(menu.item_state_at(&[14]), None);
+        assert_eq!(menu.item_state_at(&[16]), None);
         for (position, (id, checked)) in [
             (172, true), (173, true), (174, true), (177, true),
             (176, false), (175, false), (178, true), (179, true),
@@ -7148,7 +7478,7 @@ mod tests {
     fn icon_text_never_fabricates_zero() {
         assert_eq!(icon_text(Some(81)), "81");
         assert_eq!(icon_text(Some(0)), "0");
-        assert_eq!(icon_text(None), "");
+        assert_eq!(icon_text(None), "?");
     }
 
     #[test]
