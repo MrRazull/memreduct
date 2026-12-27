@@ -2,7 +2,10 @@
 //! window and the Apply transaction. Every HWND here belongs to that window.
 
 use crate::config::{KEY_ALLOW_STANDBY_LIST_CLEANUP, KEY_REDUCT_MASK2};
-use crate::g2_locale::{ENGLISH, G2Settings, LANGUAGE_ALIASES, Labels, PreviewText, TrayAction, TrayFont, ids};
+use crate::g2_locale::{
+    ENGLISH, G2Settings, KEY_DIAGNOSTIC_LOGGING, LANGUAGE_ALIASES, Labels, PreviewText,
+    TrayAction, TrayFont, ids,
+};
 use crate::g2_win_gui::{self as win, Font, Hwnd, Rect};
 use crate::mask;
 use std::marker::PhantomData;
@@ -51,6 +54,8 @@ enum Field {
     NotificationResult,
     AllowFreeze,
     LogResults,
+    DiagnosticLogging,
+    DiagnosticPath,
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +65,7 @@ enum Kind {
     Language,
     Action,
     Hotkey,
+    ReadOnlyPath,
 }
 
 #[derive(Clone, Copy)]
@@ -75,6 +81,8 @@ impl Description {
     fn text(self, labels: &Labels) -> String {
         let text = labels.text(self.label);
         match self.field {
+            Field::DiagnosticLogging => PreviewText::DiagnosticLogging.get(labels).to_owned(),
+            Field::DiagnosticPath => PreviewText::DiagnosticPath.get(labels).to_owned(),
             Field::TextColor | Field::BackgroundColor | Field::WarningColor | Field::DangerColor => {
                 format!("{text} (#RRGGBB)")
             }
@@ -97,7 +105,7 @@ impl Description {
             (Field::AllowFreeze, "Русский",
                 "Разрешить очищать \"Standby lists\" и \"Modified page list\" при автоочистке") =>
                 "Разрешить автоочистку списка ожидания и изменённых страниц".to_owned(),
-            (Field::Font, _, _) => self.text(labels),
+            (Field::Font | Field::DiagnosticLogging | Field::DiagnosticPath, _, _) => self.text(labels),
             _ => text.to_owned(),
         }
     }
@@ -210,6 +218,8 @@ const PAGES: [&[&[Description]]; 5] = [
     &[
         &[check(Field::AllowFreeze, ids::IDS_ALLOWSTANDBYLISTCLEANUP_CHK)],
         &[check(Field::LogResults, ids::IDS_LOGRESULTS_CHK)],
+        &[check(Field::DiagnosticLogging, 0)],
+        &[Description { field: Field::DiagnosticPath, kind: Kind::ReadOnlyPath, label: 0 }],
     ],
 ];
 
@@ -223,7 +233,7 @@ const GROUPS: [&[(usize, u16)]; 5] = [
     &[(0, ids::IDS_TITLE_3), (4, ids::IDS_TITLE_4)],
     &[(0, ids::IDS_TITLE_6), (3, ids::IDS_TITLE_7)],
     &[(0, ids::IDS_TITLE_7), (2, ids::IDS_TITLE_8), (4, ids::IDS_TITLE_9)],
-    &[(0, ids::IDS_TITLE_4)],
+    &[(0, ids::IDS_TITLE_4), (1, 0)],
 ];
 
 fn group_title(page: usize, title: u16, labels: &Labels) -> String {
@@ -235,6 +245,7 @@ fn group_title(page: usize, title: u16, labels: &Labels) -> String {
         (3, ids::IDS_TITLE_9) if labels.language() == "Русский" && labels.text(title) == "Всплывающие подсказки" =>
             "Уведомления".to_owned(),
         (3, ids::IDS_TITLE_9) if labels.language() == ENGLISH => "Notifications".to_owned(),
+        (4, 0) => PreviewText::Logs.get(labels).to_owned(),
         _ => labels.text(title).to_owned(),
     }
 }
@@ -367,6 +378,13 @@ impl SettingsControls {
         Ok(controls)
     }
 
+    /// Display the host's destination without touching the file. The editor
+    /// never reads the path back as input to a settings transaction.
+    pub fn set_diagnostic_path(&self, path: &std::path::Path) -> Result<(), String> {
+        win::set_window_text(self.field(Field::DiagnosticPath), &path.to_string_lossy())
+            .map_err(|error| error.to_string())
+    }
+
     pub fn set_languages<'a>(
         &self,
         names: impl IntoIterator<Item = &'a str>,
@@ -412,6 +430,8 @@ impl SettingsControls {
                     if matches!(description.kind, Kind::Check) {
                         win::set_window_text(control.hwnd, &description.caption(labels))
                             .map_err(|error| error.to_string())?;
+                    } else if matches!(description.kind, Kind::ReadOnlyPath) {
+                        native::set_accessible_name(control.hwnd, &description.text(labels))?;
                     } else {
                         // Native edit/combo/hotkey controls otherwise publish
                         // their current value as their accessible name. Their
@@ -496,7 +516,7 @@ impl SettingsControls {
         for control in self.controls() {
             // Mirror each row via the page, but keep technical values in
             // logical order. With RTL reading, "#FFFFFF" becomes "FFFFFF#".
-            let technical = matches!(control.description.kind, Kind::Value | Kind::Hotkey);
+            let technical = matches!(control.description.kind, Kind::Value | Kind::Hotkey | Kind::ReadOnlyPath);
             win::set_rtl_layout(control.hwnd, rtl && !technical);
             for label in control.label.into_iter().chain(control.unit) {
                 win::set_rtl_layout(label, rtl);
@@ -520,7 +540,7 @@ impl SettingsControls {
                 let title = page.headings[group];
                 win::set_control_visible(title, grid.heading != 0);
                 let mut title_end = grid.right;
-                if group == 1 && let Some(hint) = page.hint {
+                if group == 1 && matches!(page_index, 1 | 2) && let Some(hint) = page.hint {
                     if grid.heading == 0 && page_index == 2 {
                         // Keep the format next to the first swatch even when
                         // a second tab row leaves no room for section titles.
@@ -553,7 +573,13 @@ impl SettingsControls {
                         if let Some(label) = control.label {
                             move_control(label, grid.left, top, grid.field - grid.left - px(12), grid.row)?;
                         }
-                        let space = grid.right - grid.field;
+                        // Align the full-width path with the checkbox text above it.
+                        let input_x = if matches!(description.kind, Kind::ReadOnlyPath) {
+                            grid.left + px(22)
+                        } else {
+                            grid.field
+                        };
+                        let space = grid.right - input_x;
                         let max_width = match description.field {
                             Field::AutoThreshold | Field::AutoInterval | Field::WarningLevel | Field::DangerLevel => px(92),
                             Field::Hotkey => px(188),
@@ -567,12 +593,12 @@ impl SettingsControls {
                             native::combo_field_height(control.hwnd, input_height);
                             px(180) // Win32 includes the collapsed list's drop-down area.
                         } else {
-                            if matches!(description.kind, Kind::Value) {
+                            if matches!(description.kind, Kind::Value | Kind::ReadOnlyPath) {
                                 native::edit_margins(control.hwnd, px(6));
                             }
                             input_height
                         };
-                        move_control(control.hwnd, grid.field, input_y, input_width, control_height)?;
+                        move_control(control.hwnd, input_x, input_y, input_width, control_height)?;
                         if let Some(unit) = control.unit {
                             let left = grid.field + input_width + px(8);
                             move_control(unit, left, top, grid.right - left, grid.row)?;
@@ -625,6 +651,7 @@ impl SettingsControls {
             (Field::NotificationResult, settings.balloon_clean_results),
             (Field::AllowFreeze, settings.allow_standby_list_cleanup),
             (Field::LogResults, settings.log_clean_results),
+            (Field::DiagnosticLogging, settings.diagnostic_logging),
         ] {
             native::set_checked(self.field(field), checked);
         }
@@ -729,6 +756,7 @@ impl SettingsControls {
         result.balloon_clean_results = checked(Field::NotificationResult);
         result.allow_standby_list_cleanup = checked(Field::AllowFreeze);
         result.log_clean_results = checked(Field::LogResults);
+        result.diagnostic_logging = checked(Field::DiagnosticLogging);
         Ok(result)
     }
 
@@ -893,6 +921,7 @@ pub fn changes(before: &G2Settings, after: &G2Settings) -> Vec<(&'static str, St
     field!("IsNotificationsSound", is_notifications_sound, bool_text);
     field!("BalloonCleanResults", balloon_clean_results, bool_text);
     field!("LogCleanResults", log_clean_results, bool_text);
+    field!(KEY_DIAGNOSTIC_LOGGING, diagnostic_logging, bool_text);
     values
 }
 
@@ -916,6 +945,8 @@ mod native {
     const BS_MULTILINE: u32 = 0x2000;
     const SS_CENTERIMAGE: u32 = 0x0200;
     const ES_AUTOHSCROLL: u32 = 0x0080;
+    const ES_READONLY: u32 = 0x0800;
+    const GWL_STYLE: i32 = -16;
     const CBS_DROPDOWN: u32 = 2;
     const CBS_DROPDOWNLIST: u32 = 3;
     const CBS_HASSTRINGS: u32 = 0x0200;
@@ -1031,6 +1062,7 @@ mod native {
     const UIA_EDIT: usize = 50004;
     const UIA_CUSTOM: usize = 50025;
     const UIA_ELEMENT_NOT_AVAILABLE: i32 = 0x8004_0201u32 as i32;
+    const UIA_INVALID_OPERATION: i32 = 0x8013_1509u32 as i32;
     const VT_EMPTY: u16 = 0;
     const VT_I4: u16 = 3;
     const VT_BOOL: u16 = 11;
@@ -1326,7 +1358,7 @@ mod native {
         get_host_raw_element_provider: provider_host,
     };
 
-    // IValueProvider (UIAutomationCore.h), for standard writable EDITs only.
+    // IValueProvider (UIAutomationCore.h), for standard EDITs only.
     // No registry lock is held while USER32 can re-enter the host.
     #[repr(C)]
     struct ValueProviderVtbl {
@@ -1347,11 +1379,19 @@ mod native {
         get_is_read_only: value_read_only,
     };
 
+    fn edit_read_only(hwnd: Hwnd) -> bool {
+        // SAFETY: GWL_STYLE reads the style bits of this live EDIT. Unlike
+        // keyboard input, SetWindowTextW would bypass ES_READONLY.
+        let style = unsafe { GetWindowLongW(hwnd.as_raw(), GWL_STYLE) } as u32;
+        style & ES_READONLY != 0
+    }
+
     unsafe extern "system" fn value_set(this: *mut NameProvider, text: *const u16) -> i32 {
         if text.is_null() { return E_POINTER; }
         let Some(hwnd) = (unsafe { &*this }).live_window() else { return UIA_ELEMENT_NOT_AVAILABLE; };
         // SAFETY: UIA supplies an LPCWSTR valid for the synchronous call.
         if unsafe { IsWindowEnabled(hwnd.as_raw()) } == 0 { return 0x8004_0200u32 as i32; }
+        if edit_read_only(hwnd) { return UIA_INVALID_OPERATION; }
         if unsafe { SetWindowTextW(hwnd.as_raw(), text) } == 0 { return 0x8000_4005u32 as i32; }
         S_OK
     }
@@ -1372,7 +1412,7 @@ mod native {
     unsafe extern "system" fn value_read_only(this: *mut NameProvider, out: *mut i32) -> i32 {
         if out.is_null() { return E_POINTER; }
         let Some(hwnd) = (unsafe { &*this }).live_window() else { return UIA_ELEMENT_NOT_AVAILABLE; };
-        unsafe { *out = i32::from(IsWindowEnabled(hwnd.as_raw()) == 0) };
+        unsafe { *out = i32::from(IsWindowEnabled(hwnd.as_raw()) == 0 || edit_read_only(hwnd)) };
         S_OK
     }
 
@@ -1651,6 +1691,7 @@ mod native {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn IsWindowEnabled(hwnd: win::HwndRaw) -> i32;
+        fn GetWindowLongW(hwnd: win::HwndRaw, index: i32) -> i32;
         fn GetWindowThreadProcessId(hwnd: win::HwndRaw, pid: *mut u32) -> u32;
         fn SetWindowTextW(hwnd: win::HwndRaw, text: *const u16) -> i32;
         fn NotifyWinEvent(event: u32, hwnd: win::HwndRaw, object: i32, child: i32);
@@ -1735,6 +1776,7 @@ mod native {
     pub fn create_input(parent: Hwnd, id: u32, kind: Kind) -> Result<Hwnd, String> {
         let (class, style, ex_style) = match kind {
             Kind::Value => ("EDIT", ES_AUTOHSCROLL, WS_EX_CLIENTEDGE),
+            Kind::ReadOnlyPath => ("EDIT", ES_AUTOHSCROLL | ES_READONLY, WS_EX_CLIENTEDGE),
             Kind::Language => ("COMBOBOX", CBS_DROPDOWN | CBS_HASSTRINGS | WS_VSCROLL, 0),
             Kind::Action => ("COMBOBOX", CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL, 0),
             Kind::Hotkey => ("msctls_hotkey32", 0, WS_EX_CLIENTEDGE),
@@ -1743,7 +1785,7 @@ mod native {
         let hwnd = create(parent, id, class, "", win::WS_VISIBLE | WS_TABSTOP | style, ex_style)?;
         let control_type = match kind {
             Kind::Language | Kind::Action => UIA_COMBO,
-            Kind::Value => UIA_EDIT,
+            Kind::Value | Kind::ReadOnlyPath => UIA_EDIT,
             Kind::Hotkey | Kind::Check => UIA_CUSTOM,
         };
         // SAFETY: the control and its subclass live on the settings UI thread.
@@ -1865,12 +1907,13 @@ mod tests {
     #[test]
     fn groups_leave_the_native_field_sequence_and_color_slots_intact() {
         let fields = PAGES.iter().flat_map(|page| page.iter().flat_map(|row| row.iter())).collect::<Vec<_>>();
-        assert_eq!(fields.len(), 36);
+        assert_eq!(fields.len(), 38);
         for (id, field) in [
             (2300, Field::AlwaysOnTop), (2303, Field::Language), (2304, Field::Region(mask::WORKING_SET)),
             (2313, Field::AutoThreshold), (2315, Field::AutoInterval), (2317, Field::Hotkey),
             (2318, Field::Transparency), (2327, Field::Font), (2328, Field::WarningLevel),
             (2334, Field::AllowFreeze), (2335, Field::LogResults),
+            (2336, Field::DiagnosticLogging), (2337, Field::DiagnosticPath),
         ] {
             assert!(fields[id - 2300].field == field, "field changed for ID {id}");
         }
@@ -1941,6 +1984,28 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_controls_have_localized_names_and_a_read_only_path() {
+        let catalog = crate::g2_locale::LocaleCatalog::parse(
+            "[Русский]\n090=Результаты очистки\n[Deutsch]\n090=Bereinigung\n"
+        );
+        let checkbox = PAGES[4][2][0];
+        let path = PAGES[4][3][0];
+        assert!(matches!(checkbox.kind, Kind::Check));
+        assert!(matches!(path.kind, Kind::ReadOnlyPath));
+        let russian = catalog.select(Some("ru"));
+        assert_eq!(group_title(4, 0, &russian), "Журналы");
+        assert_eq!(PAGES[4][1][0].caption(&russian), "Результаты очистки");
+        assert_eq!(checkbox.caption(&russian), "Вести подробный журнал диагностики (до 1 МиБ)");
+        assert_eq!(path.text(&russian), "Путь к журналу диагностики");
+        for language in [ENGLISH, "Deutsch", "unknown"] {
+            let labels = catalog.select(Some(language));
+            assert_eq!(group_title(4, 0, &labels), "Logs");
+            assert_eq!(checkbox.caption(&labels), "Record detailed diagnostics (up to 1 MiB)");
+            assert_eq!(path.text(&labels), "Diagnostic log path");
+        }
+    }
+
+    #[test]
     fn navigation_and_headings_use_the_selected_catalog() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin/memreduct.lng");
         let catalog = crate::g2_locale::LocaleCatalog::load(&path).unwrap();
@@ -1952,7 +2017,7 @@ mod tests {
                 for &(_, id) in GROUPS[page] {
                     let heading = group_title(page, id, &labels);
                     assert!(!heading.is_empty());
-                    if !matches!(language, ENGLISH | "Русский") {
+                    if id != 0 && !matches!(language, ENGLISH | "Русский") {
                         assert!(heading.starts_with(labels.text(id)));
                     }
                 }
@@ -1982,6 +2047,22 @@ mod tests {
         assert!(valid_hotkey(0x086F));
         for invalid in [0, 0x027B, 0x1270, 0x0211] {
             assert!(!valid_hotkey(invalid));
+        }
+    }
+
+    #[test]
+    fn changing_diagnostics_only_writes_its_own_flag_and_round_trips() {
+        for legacy_value in ["0", "1"] {
+            let before = G2Settings::from_pairs([("LogCleanResults", legacy_value)]);
+            assert!(changes(&before, &before).is_empty());
+            let enabled = G2Settings { diagnostic_logging: true, ..before.clone() };
+            let mut restored = before.clone();
+            for (target, value) in [(&enabled, "1"), (&before, "0")] {
+                let updates = changes(&restored, target);
+                assert_eq!(updates, [("DiagnosticLogging", value.to_owned())]);
+                restored.apply_pairs(updates);
+                assert_eq!(&restored, target);
+            }
         }
     }
 

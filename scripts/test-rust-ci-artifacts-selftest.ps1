@@ -1,0 +1,153 @@
+#Requires -Version 7.0
+# Synthetic files only. No package builds, account changes or installer calls.
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+. "$PSScriptRoot/rust-preview-artifacts.ps1"
+. "$PSScriptRoot/memreduct-paths.ps1"
+$temp = Get-MrCanonicalPath ([IO.Path]::GetTempPath())
+$root = Join-Path $temp ('mr-ci-evidence-' + [guid]::NewGuid().ToString('N'))
+$version = Get-MrRustVersion (Split-Path -Parent $PSScriptRoot)
+$steps = @{ native='success'; offline='success'; restricted='skipped'; reference='skipped'; isolated='skipped' }
+$options = @{ Architecture='x64'; PackageDirectory=$root; Outcomes=$steps; Elevated=$true }
+
+function Assert-MrSummary([string]$Expected, [switch]$Reject) {
+    $lines = [Collections.Generic.List[string]]::new()
+    $failed = $false
+    try { & "$PSScriptRoot/test-rust-ci-artifacts.ps1" @options | ForEach-Object { $lines.Add($_) } }
+    catch {
+        if ($_.Exception.Message -notlike 'Incomplete preview checks*') { throw }
+        $failed = $true
+    }
+    if ($failed -ne [bool]$Reject -or !($lines | Where-Object { $_.StartsWith("| $Expected |") })) {
+        throw "Unexpected summary or exit status for $Expected"
+    }
+    Write-Host "PASS reject=$failed $Expected"
+}
+
+function Set-MrFixture([string]$Name, [string]$Text = '{}') {
+    [IO.File]::WriteAllText((Join-Path $root $Name),$Text)
+}
+
+function Assert-MrInvalidReceipt([hashtable]$Receipt, [hashtable]$Changes, [switch]$Owner) {
+    $changed = $Receipt.Clone()
+    foreach ($key in $Changes.Keys) { $changed[$key] = $Changes[$key] }
+    $name = if ($Owner) { 'msi-owner.json' } else { 'msi-basic.json' }
+    $row = if ($Owner) { 'MSI hosted owner' } else { 'MSI standard user' }
+    Set-MrFixture $name ($changed | ConvertTo-Json -Depth 6)
+    Assert-MrSummary "$row | FAIL" -Reject
+}
+
+$null = New-Item -ItemType Directory -Path $root
+try {
+    $null = New-Item -ItemType Directory -Path "$root/symbols","$root/pairs"
+    $base = "memreduct-rs-preview-$version-x64"
+    $zip = "$base-20261226T123456000Z"
+    foreach ($name in "$zip.zip",'pe-report.json','symbols/memreduct_rs.pdb','symbols/memreduct_rs_gui.pdb') {
+        Set-MrFixture $name
+    }
+    Assert-MrSummary 'Matching source ZIP | MISSING' -Reject
+    Set-MrFixture "$zip-source.zip"
+    Assert-MrSummary 'MSI standard user | NOT_RUN'
+    $options.RequireHosted = $true
+    Assert-MrSummary 'test-hosted-basic-user.ps1 | NOT_RUN' -Reject
+    $options.RequireHosted = $false
+    Set-MrFixture 'symbols/memreduct_rs_gui.pdb' ''
+    Assert-MrSummary 'symbols/memreduct_rs_gui.pdb | INVALID' -Reject
+    Set-MrFixture 'symbols/memreduct_rs_gui.pdb'
+    $options.Elevated = $false
+    Assert-MrSummary 'Native locales | MISSING' -Reject
+    foreach ($suite in 'locales','uia') { Set-MrFixture "desktop-$suite-$('a' * 32).json" }
+    Assert-MrSummary 'Native standard-token CLI refusal, locales and UIA | PASS'
+    $steps.offline = 'failure'
+    Assert-MrSummary 'test-rust-msi.ps1 | FAIL' -Reject
+    $steps.offline = 'skipped'
+    Assert-MrSummary 'test-rust-msi.ps1 | NOT_RUN' -Reject
+    $steps.offline = 'success'
+    $steps.restricted = 'success'
+    Set-MrFixture 'desktop-restricted.json'
+    Assert-MrSummary 'test-hosted-basic-user.ps1 | NOT_RUN' -Reject
+    $steps.reference = $steps.isolated = 'success'
+    $options.RequireHosted = $true
+    foreach ($name in 'desktop-basic.json','desktop-locales-basic.json','desktop-uia-basic.json',
+        'worker-latency.json','reference.json','pairs/manifest.json','pairs/stand-noise-v1.json',
+        'pairs/thresholds-v1.json','pairs/c-rust.json','msi-source.json',"$base-unsigned.msi","$base-msi-source.zip") {
+        Set-MrFixture $name
+    }
+    Assert-MrSummary 'msi-basic.json | MISSING' -Reject
+    $receipt = @{
+        schema='memreduct-hosted-msi/1'
+        architecture='x64'; standardUser=$true; hostedOwner=$false; elevated=$false; server2022=$true
+        policyRejected=$true; passed=$false; installed=$false; removed=$false; stage='policyRejected'; exit_i=1625
+        osBuild=20348; cleanupErrors=@(); statuses=@(); guiLaunch=$null
+        registrationAbsent=$true; directoryAbsent=$true; shortcutRemoved=$true
+        markerKeyInitiallyAbsent=$true; markerKeyAbsent=$true; markersVerified=$false
+        profilePreserved=$false; occupiedRejected=$false; fixtureRemoved=$false; shortcutVerified=$false
+        foreignShortcutPreserved=$false; occupiedReasonVerified=$false; menuReasonVerified=$false
+    }
+    foreach ($bad in @(
+        @{exit_i='1625'}, @{exit_i=1625.0}, @{exit_x=0}, @{exit_x=$null}, @{exit_profile_i=0},
+        @{cleanupErrors=@('residue')}, @{cleanupErrors=$null}, @{cleanupErrors=@{}},
+        @{markerKeyAbsent=$false}, @{markersVerified=$true}, @{registrationAbsent=$false},
+        @{directoryAbsent=$false}, @{shortcutRemoved=$false}, @{osBuild=26200},
+        @{statuses=@(@{exitCode=0})}, @{guiLaunch=@{passed=$true}}
+    )) { Assert-MrInvalidReceipt $receipt $bad }
+    Set-MrFixture 'msi-basic.json' ($receipt | ConvertTo-Json)
+    Assert-MrSummary 'msi-owner.json | MISSING' -Reject
+    $receipt.policyRejected = $receipt.standardUser = $false
+    $receipt.installed = $receipt.removed = $receipt.passed = $receipt.elevated = $receipt.hostedOwner = $true
+    $receipt.stage = 'finished'
+    $receipt.exit_x = $receipt.exit_i = 0
+    $receipt.exit_profile_i = $receipt.exit_profile_x = 0
+    $receipt.exit_menu_i = $receipt.exit_occupied_i = 1603
+    foreach ($key in 'markersVerified','profilePreserved','occupiedRejected','fixtureRemoved',
+        'shortcutVerified','foreignShortcutPreserved','occupiedReasonVerified','menuReasonVerified') {
+        $receipt[$key] = $true
+    }
+    $receipt.statuses = @(
+        @{binary='memreduct-rs.exe'; command='status'; elevated=$true; exitCode=0}
+        @{binary='memreduct-rs-gui.exe'; command='status'; elevated=$true; exitCode=0}
+    )
+    $receipt.guiLaunch = @{
+        passed=$true; pid=1234; imageVerified=$true; tokenVerified=$true; elevated=$true; noArguments=$true
+        mainVisible=$true; wmNull=$true; f2Settings=$true; settingsTabs=5; settingsClosed=$true
+        exitCode=0; forcedStop=$false; filesUnchanged=$true; noProfileOrLog=$true
+    }
+    $forced = $receipt.guiLaunch.Clone()
+    $forced.forcedStop = $true
+    foreach ($bad in @(
+        @{exit_i=$false}, @{exit_i='0'}, @{exit_x=$false}, @{exit_x='0'}, @{exit_x=0.0}, @{exit_x=@(0)},
+        @{cleanupErrors=@('cleanup failed')}, @{registrationAbsent=$false}, @{directoryAbsent='true'},
+        @{markerKeyAbsent=$false}, @{fixtureRemoved=$false}, @{shortcutRemoved=$false},
+        @{exit_menu_i='1603'}, @{exit_profile_x=$false}, @{statuses=@($receipt.statuses[0],$receipt.statuses[0])},
+        @{guiLaunch=$forced}
+    )) { Assert-MrInvalidReceipt $receipt $bad -Owner }
+    Set-MrFixture 'msi-owner.json' ($receipt | ConvertTo-Json -Depth 6)
+    Assert-MrSummary 'MSI standard user | POLICY_REJECTED (1625)'
+    Assert-MrSummary 'MSI hosted owner | PASS'
+    Assert-MrSummary 'MSI on client Windows x64 | NOT_RUN'
+    Set-MrFixture 'msi-basic.json' ($receipt | ConvertTo-Json -Depth 6)
+    Assert-MrSummary 'MSI standard user | FAIL' -Reject
+    Set-MrFixture 'msi-basic.json' '{'
+    Assert-MrSummary 'MSI standard user | FAIL' -Reject
+
+    $options.Architecture = $receipt.architecture = 'arm64'
+    $receipt.hostedOwner = $receipt.elevated = $receipt.server2022 = $false
+    $receipt.standardUser = $true
+    $receipt.osBuild = 26200
+    foreach ($binary in $receipt.statuses) { $binary.elevated = $false }
+    $receipt.guiLaunch.elevated = $false
+    Set-MrFixture 'msi-basic.json' ($receipt | ConvertTo-Json -Depth 6)
+    Remove-Item -LiteralPath "$root/msi-owner.json","$root/$zip.zip","$root/$zip-source.zip","$root/$base-unsigned.msi","$root/$base-msi-source.zip"
+    $base = "memreduct-rs-preview-$version-arm64"
+    $zip = "$base-20261226T123456000Z"
+    foreach ($name in "$zip.zip","$zip-source.zip","$base-unsigned.msi","$base-msi-source.zip") { Set-MrFixture $name }
+    Assert-MrSummary 'MSI standard user | PASS'
+    Assert-MrSummary 'MSI hosted owner | NOT_RUN'
+    Set-MrFixture 'msi-source.json' ''
+    Assert-MrSummary 'msi-source.json | INVALID' -Reject
+} finally {
+    if ((Get-MrCanonicalPath $root) -ceq $root -and (Test-MrChildPath $root $temp) -and
+        (Split-Path -Leaf $root) -cmatch '^mr-ci-evidence-[a-f0-9]{32}$') {
+        Remove-Item -LiteralPath $root -Recurse -Force
+    }
+}

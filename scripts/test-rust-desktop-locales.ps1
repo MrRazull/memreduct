@@ -358,7 +358,7 @@ function Get-LocaleResult([string]$Language, $Expected, [string]$ExpectedSaved, 
         phase = $Phase
         language = $Language
         expected = [ordered]@{
-            elevate = if ($russian) { 'Запустить от администратора' } else { 'Run as administrator' }
+            elevate = if ($russian) { 'План очистки' } else { 'Cleanup plan' }
             apply = if ($russian) { 'Применить' } else { 'Apply' }
             settings = $Expected['004']
             mainRtlStyle = $ExpectedStyle

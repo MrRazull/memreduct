@@ -1076,11 +1076,6 @@ pub fn set_control_visible(hwnd: Hwnd, visible: bool) -> bool {
 }
 
 #[cfg(feature = "gui")]
-pub(crate) fn add_elevation_shield(button: Hwnd) {
-    send_message(button, 0x160C, 0, 1); // BCM_SETSHIELD
-}
-
-#[cfg(feature = "gui")]
 pub(crate) fn style_default_button(button: Hwnd) {
     send_message(button, 0x00F4, 1, 1); // BM_SETSTYLE, BS_DEFPUSHBUTTON
 }
@@ -1121,7 +1116,6 @@ pub(crate) struct ButtonStyle {
     pub edge: ColorRef,
     pub text: ColorRef,
     pub focus: ColorRef,
-    pub shield: bool,
 }
 
 /// Paint a native push button during NM_CUSTOMDRAW. Leave split buttons,
@@ -1137,7 +1131,6 @@ pub(crate) unsafe fn draw_action_button(
     const NM_CUSTOMDRAW: u32 = (-12i32) as u32;
     const CDDS_PREPAINT: u32 = 1;
     const CDRF_SKIPDEFAULT: Lresult = 4;
-    const DT_CALCRECT: u32 = 0x0400;
     const DT_HIDEPREFIX: u32 = 0x0010_0000;
     const DT_END_ELLIPSIS: u32 = 0x0000_8000;
     // SAFETY: the synchronous header is readable by the caller's contract.
@@ -1163,17 +1156,6 @@ pub(crate) unsafe fn draw_action_button(
     if len <= 0 || len as usize >= title.len() - 1 {
         return None;
     }
-    let shield = if style.shield {
-        // SAFETY: IDI_SHIELD is an integer resource ID, not a dereferenced
-        // pointer. Windows owns the shared system icon returned by LoadIconW.
-        let icon = unsafe { LoadIconW(ptr::null_mut(), 32518usize as *const u16) };
-        if icon.is_null() {
-            return None;
-        }
-        Some(icon)
-    } else {
-        None
-    };
     let state = send_message(button, 0x00F2, 0, 0); // BM_GETSTATE
     let cues = send_message(button, 0x0129, 0, 0); // WM_QUERYUISTATE
     let font = send_message(button, 0x0031, 0, 0) as Hfont; // WM_GETFONT
@@ -1194,8 +1176,8 @@ pub(crate) unsafe fn draw_action_button(
         right: bounds.right - gap, bottom: bounds.bottom - gap,
     };
     // SAFETY: dc is borrowed until this notification returns, the font is
-    // owned by the host, and title remains live throughout both DrawTextW
-    // calls. Always restore the DC before returning to the native control.
+    // owned by the host, and title remains live throughout DrawTextW.
+    // Always restore the DC before returning to the native control.
     unsafe {
         let saved = SaveDC(dc);
         if saved == 0 {
@@ -1212,25 +1194,6 @@ pub(crate) unsafe fn draw_action_button(
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, style.text);
         let mut text = inset(px(4));
-        if let Some(icon) = shield {
-            let size = px(16);
-            let advance = size + px(4);
-            let mut measure = text;
-            DrawTextW(dc, title.as_ptr(), len, &mut measure, flags | DT_CALCRECT);
-            let group = (measure.right - measure.left) + advance;
-            let margin = ((text.right - text.left - group) / 2).max(0);
-            let x = text.left + margin;
-            let y = (text.top + text.bottom - size) / 2;
-            // DI_NORMAL | DI_NOMIRROR. Fall back to the real, shielded
-            // button if the system could not draw its privilege indicator.
-            if DrawIconEx(dc, x, y, icon, size, size, 0, ptr::null_mut(), 0x13) == 0 {
-                RestoreDC(dc, saved);
-                return None;
-            }
-            text.left = x + advance;
-            text.right -= margin;
-            flags &= !DT_CENTER;
-        }
         DrawTextW(dc, title.as_ptr(), len, &mut text, flags | DT_END_ELLIPSIS);
         RestoreDC(dc, saved);
     }
@@ -1771,6 +1734,142 @@ fn dispatch_window_messages(
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+/// Native confirmation with an explicit verb. The normal preview button has
+/// no shield. Only the button that requests Windows consent gets one.
+#[cfg(feature = "gui")]
+pub(crate) mod action_dialog {
+    use super::*;
+
+    // CommCtrl.h scopes these two structures under pshpack1.h, including
+    // on ARM64. Both icon unions are unused pointer-sized fields.
+    #[repr(C, packed)]
+    struct Button {
+        id: i32,
+        label: *const u16,
+    }
+
+    #[repr(C, packed)]
+    #[derive(Default)]
+    struct Config {
+        size: u32,
+        owner: HwndRaw,
+        instance: Hinstance,
+        flags: u32,
+        common_buttons: u32,
+        title: *const u16,
+        icon: Hicon,
+        instruction: *const u16,
+        content: *const u16,
+        button_count: u32,
+        buttons: *const Button,
+        default_button: i32,
+        radio_count: u32,
+        radio_buttons: *const Button,
+        default_radio: i32,
+        verification: *const u16,
+        expanded_info: *const u16,
+        expanded_control: *const u16,
+        collapsed_control: *const u16,
+        footer_icon: Hicon,
+        footer: *const u16,
+        callback: Option<unsafe extern "system" fn(HwndRaw, u32, Wparam, Lparam, isize) -> i32>,
+        callback_data: isize,
+        width: u32,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(size_of::<Button>() == 12);
+        assert!(size_of::<Config>() == 160);
+        assert!(offset_of!(Config, owner) == 4);
+        assert!(offset_of!(Config, buttons) == 64);
+        assert!(offset_of!(Config, callback) == 140);
+    };
+
+    type TaskDialogIndirect = unsafe extern "system" fn(*const Config, *mut i32, *mut i32, *mut i32) -> i32;
+
+    const ACTION_ID: i32 = 100;
+    const IDCANCEL: i32 = 2;
+
+    fn plan_content(content: &str, rtl: bool) -> Vec<u16> {
+        if !rtl {
+            return wide_with_nul(content);
+        }
+        // The preview's fallback text, operation numbers and masks are LTR
+        // even in a mirrored TaskDialog. Keep the two edges of each line in
+        // that run so that periods and warning markers stay with the text.
+        let directed = content.lines().map(|line| {
+            if line.is_empty() { String::new() } else { format!("\u{200E}{line}\u{200E}") }
+        }).collect::<Vec<_>>().join("\n");
+        wide_with_nul(&directed)
+    }
+
+    #[test]
+    fn mirrored_plan_keeps_numbering_and_punctuation_inside_each_ltr_line() {
+        let text = "1. Working set *\n\n* Check the plan.";
+        assert_eq!(plan_content(text, false), wide_with_nul(text));
+        assert_eq!(plan_content(text, true), wide_with_nul(
+            "\u{200E}1. Working set *\u{200E}\n\n\u{200E}* Check the plan.\u{200E}"
+        ));
+    }
+
+    unsafe extern "system" fn show_shield(
+        hwnd: HwndRaw, notification: u32, _: Wparam, _: Lparam, _: isize,
+    ) -> i32 {
+        if notification == 0 { // TDN_CREATED
+            // TDM_SET_BUTTON_ELEVATION_REQUIRED_STATE. Both parameters are
+            // integers. Windows owns this dialog throughout the callback.
+            send_message(Hwnd::from_raw(hwnd), 0x0400 + 115, ACTION_ID as Wparam, 1);
+        }
+        0
+    }
+
+    pub(crate) fn confirm(
+        owner: Hwnd, title: &str, instruction: &str, content: &str, action: &str,
+        shield: bool, rtl: bool,
+    ) -> Result<bool, i32> {
+        const TDF_ALLOW_DIALOG_CANCELLATION: u32 = 0x0008;
+        const TDF_POSITION_RELATIVE_TO_WINDOW: u32 = 0x1000;
+        const TDF_RTL_LAYOUT: u32 = 0x2000;
+        const TDCBF_CANCEL_BUTTON: u32 = 0x0008;
+        // The GUI has a common-controls v6 manifest. Static ordinal imports
+        // would also require v6 when loading a manifest-free library test.
+        // Failure to obtain the dialog can never grant consent.
+        let controls = crate::win::SystemModule::common_controls().ok_or(0x8007_007Eu32 as i32)?;
+        let symbol = controls.symbol(c"TaskDialogIndirect").ok_or(0x8007_007Fu32 as i32)?;
+        // SAFETY: this is the signature from CommCtrl.h. The owning module
+        // reference stays in scope until the dialog and its callback return.
+        let show = unsafe { std::mem::transmute::<crate::win::ProcAddress, TaskDialogIndirect>(symbol) };
+        let title = wide_with_nul(title);
+        let instruction = wide_with_nul(instruction);
+        let content = plan_content(content, rtl);
+        let action = wide_with_nul(action);
+        let button = Button { id: ACTION_ID, label: action.as_ptr() };
+        let config = Config {
+            size: size_of::<Config>() as u32,
+            owner: owner.as_raw(),
+            flags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW
+                | if rtl { TDF_RTL_LAYOUT } else { 0 },
+            common_buttons: TDCBF_CANCEL_BUTTON,
+            title: title.as_ptr(),
+            instruction: instruction.as_ptr(),
+            content: content.as_ptr(),
+            button_count: 1,
+            buttons: &button,
+            default_button: IDCANCEL,
+            callback: if shield { Some(show_shield) } else { None },
+            width: 280,
+            ..Config::default()
+        };
+        let mut selected = IDCANCEL;
+        // SAFETY: the GUI manifest activates common controls v6. All strings,
+        // the button and the writable result outlive the synchronous dialog.
+        // The callback has no borrowed state. No optional outputs are used.
+        let hr = unsafe { show(&config, &mut selected, ptr::null_mut(), ptr::null_mut()) };
+        if hr < 0 { Err(hr) } else { Ok(selected == ACTION_ID) }
     }
 }
 
@@ -3800,11 +3899,6 @@ unsafe extern "system" {
     fn GetWindowTextW(hwnd: HwndRaw, text: *mut u16, count: i32) -> i32;
     #[cfg(feature = "gui")]
     fn LoadIconW(instance: Hinstance, name: *const u16) -> Hicon;
-    #[cfg(feature = "gui")]
-    fn DrawIconEx(
-        dc: Hdc, x: i32, y: i32, icon: Hicon, width: i32, height: i32,
-        step: u32, brush: Hbrush, flags: u32,
-    ) -> i32;
     fn SendMessageW(
         hwnd: HwndRaw,
         message: u32,

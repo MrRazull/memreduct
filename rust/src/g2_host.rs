@@ -19,7 +19,7 @@ use crate::g2_coordinator::{
 };
 use crate::backend::{self, WindowsCleanupError};
 use crate::config::{self, ProfileEnvironment};
-use crate::{g2_config, g2_dashboard, g2_desktop, g2_settings_ui};
+use crate::{g2_config, g2_dashboard, g2_desktop, g2_diagnostics, g2_outcome, g2_plan_preview, g2_settings_ui};
 use crate::g2_icon::{
     FlushOutcome, IconKey, IconSettings, IconToken, TooltipLabels, TrayChange, TrayPresenter, TraySink,
 };
@@ -79,7 +79,7 @@ const SETTINGS_TITLES: [&str; 5] = ["General", "Memory", "Appearance", "Tray", "
 const SETTINGS_CLOSE_COMMAND: u32 = 200;
 const SETTINGS_APPLY_COMMAND: u32 = 201;
 const SETTINGS_AUTOSTART_COMMAND: u32 = 202;
-const ELEVATE_COMMAND: u32 = 203;
+const PLAN_COMMAND: u32 = 203;
 const CLEAN_HOTKEY_IDS: [i32; 2] = [1, 2];
 const DEFAULT_SMOKE_MS: u64 = 2_500;
 const MIN_SMOKE_MS: u64 = 1_000;
@@ -485,9 +485,18 @@ fn append_desktop_cleanup_log(
     if file.metadata()?.file_attributes() & 0x400 != 0 {
         return Err(std::io::Error::other("The cleanup log is a reparse point."));
     }
-    let mut entry = format!("{} {text}\r\n", unix_now_secs());
+    // Keep a single timestamped header even for the two-line GUI result.
+    // Subsequent lines belong to this event and are always indented.
+    let heading = text.lines().collect::<Vec<_>>().join(" · ");
+    let mut entry = format!("{} {heading}\r\n", unix_now_secs());
     if let Some(report) = report {
         use std::fmt::Write as _;
+        let restore = report.privileges_restore_status
+            .map_or_else(|| "n/a".to_owned(), |status| format!("0x{status:08X}"));
+        let _ = write!(entry, "  operations: succeeded={} skipped={} failed={}\r\n",
+            report.succeeded_count, report.skipped_count, report.failed_count);
+        let _ = write!(entry, "  privileges: enable=0x{:08X} restore={restore}\r\n",
+            report.privileges_status);
         for region in &report.regions {
             let _ = write!(entry, "  {}: attempted={} status=0x{:08X} duration={} ms\r\n",
                 region.key(), region.attempted, region.status, region.duration_ms);
@@ -1281,7 +1290,7 @@ struct Host {
     commit_label: Option<Hwnd>,
     clean_button: Option<Hwnd>,
     settings_button: Option<Hwnd>,
-    elevate_button: Option<Hwnd>,
+    plan_button: Option<Hwnd>,
     last_commit_text: Option<String>,
     /// Last nine cell pairs actually written to the ListView. `None` means a
     /// full refill is required (first heavy snapshot or failed update).
@@ -1390,15 +1399,50 @@ struct DesktopRuntime {
 enum DesktopStatus {
     Hint(PreviewText),
     Message(String),
+    Result {
+        outcome: g2_outcome::CleanupOutcome,
+        notice: Option<String>,
+    },
 }
 
 impl DesktopStatus {
+    fn completed(outcome: g2_outcome::CleanupOutcome) -> Self {
+        Self::Result { outcome, notice: None }
+    }
+
+    fn set_message(&mut self, text: String, cleanup_available: bool) {
+        let Self::Result { outcome, notice } = self else {
+            *self = Self::Message(text);
+            return;
+        };
+        // Shell and settings errors share the dashboard's two lines. Keep the
+        // restart instruction visible if cleanup was blocked after the result.
+        *notice = if text.is_empty() {
+            None
+        } else if cleanup_available {
+            Some(text)
+        } else {
+            // A restore failure blocks further jobs. Its first summary line
+            // already contains the compact, localized restart instruction.
+            let restart = outcome.summary.lines().next().unwrap_or_default();
+            Some(format!("{restart}\r\n{text}"))
+        };
+    }
+
+    fn visible_result(&self, busy: bool) -> Option<&g2_outcome::CleanupOutcome> {
+        match self {
+            Self::Result { outcome, .. } if !busy => Some(outcome),
+            _ => None,
+        }
+    }
+
     fn text<'a>(&'a self, labels: &Labels, busy: bool, elevated: bool, hotkey_error: Option<&'a str>) -> &'a str {
         if busy {
             return PreviewText::Cleaning.get(labels);
         }
         match self {
             Self::Hint(hint) => hint.get(labels),
+            Self::Result { outcome, notice } => notice.as_deref().unwrap_or(&outcome.summary),
             Self::Message(text) if !text.is_empty() => text,
             _ => hotkey_error.unwrap_or_else(|| {
                 if elevated { "" } else { PreviewText::NeedsAdministrator.get(labels) }
@@ -1788,14 +1832,22 @@ extern "system" fn window_proc(
         WM_COMMAND => {
             let command = (wparam & 0xFFFF) as u32;
             match command {
-                id if id == TrayCommand::Clean.id() => run_manual_command(hwnd, false, None),
+                id if id == TrayCommand::Clean.id() && with_host(|host| {
+                    is_clean_command(wparam, lparam, host.clean_button)
+                }) == Some(true) => run_manual_command(hwnd, ManualEntry::Normal, None),
                 id if wparam >> 16 == 0 && lparam == 0 && let Some(entry) = cleanup_menu_entry(id) => {
-                    run_manual_command(hwnd, entry.region.bit() & mask::FREEZES != 0, Some(entry));
+                    let origin = if entry.region.bit() & mask::FREEZES != 0 {
+                        ManualEntry::RequireReview
+                    } else { ManualEntry::Normal };
+                    run_manual_command(hwnd, origin, Some(entry.region));
                 }
                 g2_win_gui::ABOUT_COMMAND => run_about_command(hwnd),
                 TRAY_ABOUT if wparam >> 16 == 0 && lparam == 0 => run_about_command(hwnd),
                 TRAY_WEBSITE if wparam >> 16 == 0 && lparam == 0 => run_tray_website(hwnd),
-                ELEVATE_COMMAND => run_elevation_action(hwnd, lparam),
+                PLAN_COMMAND if wparam >> 16 == 0 && with_host(|host| {
+                    host.plan_button.is_some_and(|button| button.as_raw() as Lparam == lparam)
+                }) == Some(true) => run_manual_command(hwnd, ManualEntry::RequireReview, None),
+                g2_dashboard::DETAILS_COMMAND if wparam >> 16 == 0 => run_result_details(hwnd, lparam),
                 SETTINGS_APPLY_COMMAND => run_apply_command(hwnd, lparam),
                 _ => match TraySetting::from_command(command) {
                     Some(edit) if wparam >> 16 == 0 && lparam == 0 => run_tray_setting(hwnd, edit),
@@ -1810,7 +1862,7 @@ extern "system" fn window_proc(
                     && host.desktop.as_ref().and_then(|desktop| desktop.hotkey)
                         .is_some_and(|(id, _)| id as usize == wparam)
             }).unwrap_or(false) {
-                run_manual_command(hwnd, true, None);
+                run_manual_command(hwnd, ManualEntry::RequireReview, None);
             }
             0
         }
@@ -1825,7 +1877,7 @@ extern "system" fn window_proc(
         WM_NOTIFY => {
             // Only style the real desktop push buttons. The native split
             // button retains its entire renderer, including its arrow hit area.
-            if matches!(wparam as u32, ELEVATE_COMMAND | SETTINGS_APPLY_COMMAND
+            if matches!(wparam as u32, PLAN_COMMAND | g2_dashboard::DETAILS_COMMAND | SETTINGS_APPLY_COMMAND
                 | SETTINGS_CLOSE_COMMAND | SETTINGS_AUTOSTART_COMMAND)
                 || wparam == TrayCommand::Settings.id() as usize
             {
@@ -1956,7 +2008,7 @@ fn dispatch_tray_callback(hwnd: Hwnd, wparam: Wparam, lparam: Lparam) {
                 Some(TrayAction::ShowHide) => {
                     with_host(|host| host.toggle_desktop_window_from_tray(hwnd));
                 }
-                Some(TrayAction::Clean) => run_manual_command(hwnd, true, None),
+                Some(TrayAction::Clean) => run_manual_command(hwnd, ManualEntry::RequireReview, None),
                 Some(TrayAction::TaskManager) => run_task_manager_action(hwnd),
                 None => {}
             }
@@ -1996,6 +2048,11 @@ const TRAY_REGIONS: [TrayRegion; 8] = [
     TrayRegion { command: 179, region: mask::Region::CombineMemoryLists, label: ids::IDS_MEMREGION_COMBINEMEMORYLISTS, suffix: " (win10+)" },
 ];
 
+pub(crate) fn region_label_id(region: mask::Region) -> u16 {
+    TRAY_REGIONS.iter().find(|entry| entry.region == region)
+        .expect("every cleanup region has a tray label").label
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TraySetting {
     Region(mask::Region),
@@ -2022,11 +2079,7 @@ impl TraySetting {
     fn enabled(self, elevated: bool, version: Option<win::WindowsVersion>) -> bool {
         match self {
             Self::Threshold(None) | Self::Interval(None) => true,
-            Self::Region(region) => elevated && match region.minimum_windows() {
-                mask::WindowsMinimum::Vista => true,
-                mask::WindowsMinimum::Windows81 => version.is_some_and(win::WindowsVersion::is_windows_8_1_or_newer),
-                mask::WindowsMinimum::Windows10 => version.is_some_and(win::WindowsVersion::is_windows_10_or_newer),
-            },
+            Self::Region(region) => elevated && g2_plan_preview::region_available(region, version),
             Self::Threshold(Some(_)) | Self::Interval(Some(_)) => elevated,
         }
     }
@@ -2200,10 +2253,59 @@ fn show_cleanup_dropdown(hwnd: Hwnd, lparam: Lparam) -> bool {
     true
 }
 
-fn run_manual_command(hwnd: Hwnd, force_confirmation: bool, selection: Option<TrayRegion>) {
-    let only = selection.map(|entry| entry.region);
+// A menu command has no source window. A split button sends BN_CLICKED
+// (zero) with its own HWND. Ignore other notifications carrying the same ID.
+fn is_clean_command(wparam: Wparam, lparam: Lparam, button: Option<Hwnd>) -> bool {
+    wparam == TrayCommand::Clean.id() as Wparam
+        && (lparam == 0 || button.is_some_and(|button| button.as_raw() as Lparam == lparam))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManualEntry {
+    Normal,
+    RequireReview,
+    // Only the new process sees this value. It has already loaded its own
+    // profile and received neither a mask nor consent from the old process.
+    Handoff,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManualRoute {
+    Preview,
+    Confirm,
+    Start,
+}
+
+fn manual_route(
+    elevated: bool, entry: ManualEntry, confirmation: bool, plan: &CleanupPlan,
+) -> ManualRoute {
+    if !elevated {
+        ManualRoute::Preview
+    } else if entry != ManualEntry::Normal || confirmation || plan.defaulted || plan.unknown_bits != 0 {
+        // An imported zero or unknown mask can expand to six operations.
+        // Never silently substitute areas when confirmations are disabled.
+        ManualRoute::Confirm
+    } else {
+        ManualRoute::Start
+    }
+}
+
+fn manual_request(settings: &G2Settings, only: Option<mask::Region>) -> CleanupRequest {
+    desktop_cleanup_request(settings.reduct_mask, settings.allow_standby_list_cleanup, false, only)
+}
+
+struct ManualPrompt {
+    request: CleanupRequest,
+    title: &'static str,
+    content: String,
+    action: &'static str,
+    rtl: bool,
+    elevate: bool,
+}
+
+fn run_manual_command(hwnd: Hwnd, entry: ManualEntry, only: Option<mask::Region>) {
     let prompt = with_host(|host| {
-        if host.main_hwnd() != Some(hwnd) || host.exiting {
+        if host.main_hwnd() != Some(hwnd) || host.exiting || host.menu_open {
             return None;
         }
         let Some(desktop) = host.desktop.as_mut() else {
@@ -2212,50 +2314,144 @@ fn run_manual_command(hwnd: Hwnd, force_confirmation: bool, selection: Option<Tr
             }
             return None;
         };
-        if desktop.modal_action_open {
+        if desktop.modal_action_open || host.coordinator.is_busy() {
             return None;
         }
-        if !desktop.elevated || !desktop.cleanup_available {
-            desktop.cleanup_status = DesktopStatus::Hint(if !desktop.elevated {
-                PreviewText::NeedsAdministrator
-            } else {
-                PreviewText::CleanupUnavailable
-            });
+        if !desktop.cleanup_available {
+            if matches!(&desktop.cleanup_status, DesktopStatus::Message(text) if text.is_empty()) {
+                desktop.cleanup_status = DesktopStatus::Hint(PreviewText::CleanupUnavailable);
+            }
             host.show_window_from_tray(hwnd);
             host.update_dashboard_status();
             return None;
         }
-        if only.is_some_and(|region| !TraySetting::Region(region).enabled(true, win::windows_version().ok())) {
+        let version = win::windows_version().ok();
+        if only.is_some_and(|region| !TraySetting::Region(region).enabled(desktop.elevated, version)) {
             return None;
         }
-        if host.coordinator.is_busy() || !(force_confirmation || desktop.settings.is_show_reduct_confirmation) {
+        let request = manual_request(&desktop.settings, only);
+        let plan = request.plan();
+        let route = manual_route(
+            desktop.elevated, entry, desktop.settings.is_show_reduct_confirmation, &plan,
+        );
+        if route == ManualRoute::Start {
             host.start_manual_clean(hwnd, only);
             return None;
         }
+        let labels = &desktop.labels;
+        let mut content = g2_plan_preview::format_plan(labels, &plan, version);
+        let elevate = route == ManualRoute::Preview;
+        let action = if elevate {
+            content.push_str("\n\n");
+            content.push_str(PreviewText::ElevationPlan.get(labels));
+            PreviewText::Elevate
+        } else {
+            if entry == ManualEntry::Handoff {
+                content.push_str("\n\n");
+                content.push_str(PreviewText::ReviewPlan.get(labels));
+            }
+            PreviewText::ConfirmCleanup
+        };
+        let prompt = ManualPrompt {
+            request, title: g2_plan_preview::title(labels), content, action: action.get(labels),
+            rtl: uses_rtl(labels), elevate,
+        };
         desktop.modal_action_open = true;
-        let mut question = desktop.labels.text(ids::IDS_QUESTION).to_owned();
-        if let Some(entry) = selection {
-            question.push_str("\n\n");
-            question.push_str(desktop.labels.text(entry.label));
-            question.push_str(entry.suffix);
-            if entry.region.bit() & mask::FREEZES != 0 {
-                question.push_str("\n\n");
-                question.push_str(PreviewText::CleanupPause.get(&desktop.labels));
+        if elevate || entry == ManualEntry::Handoff {
+            host.show_window_from_tray(hwnd);
+        }
+        Some(prompt)
+    }).flatten();
+    let Some(prompt) = prompt else { return; };
+    let previous = g2_win_gui::focused_window();
+    let _ = g2_win_gui::set_foreground_window(hwnd);
+    // Both TaskDialog and ShellExecute pump window messages. Never retain a
+    // Host borrow over either call. The modal guard also pauses auto decisions.
+    let mut cancelled = None;
+    loop {
+        let confirmed = g2_win_gui::action_dialog::confirm(
+            hwnd, DESKTOP_WINDOW_TITLE, prompt.title,
+            cancelled.as_deref().unwrap_or(&prompt.content), prompt.action, prompt.elevate, prompt.rtl,
+        );
+        let handoff = with_host(|host| {
+            let desktop = host.desktop.as_mut()?;
+            if host.exiting || !desktop.cleanup_available || host.coordinator.is_busy()
+                || manual_request(&desktop.settings, only) != prompt.request
+            {
+                return None;
+            }
+            match confirmed {
+                Ok(true) if prompt.elevate && !desktop.elevated => return Some(desktop.portable),
+                Ok(true) if !prompt.elevate && desktop.elevated => {
+                    desktop.modal_action_open = false;
+                    host.start_manual_clean(hwnd, only);
+                }
+                Err(hr) => {
+                    let text = PreviewText::PlanFailed.with_error(&desktop.labels, format_args!("0x{hr:08X}"));
+                    host.show_window_from_tray(hwnd);
+                    host.set_cleanup_status(text);
+                }
+                _ => {}
+            }
+            None
+        }).flatten();
+        let Some(portable) = handoff else { break; };
+        let previous_args = portable.then(|| OsString::from("--portable"));
+        match g2_desktop::request_elevated_handoff(hwnd, previous_args) {
+            Ok(g2_desktop::ElevationOutcome::Started) => {
+                with_host(|host| host.request_exit(hwnd, "elevated handoff"));
+                break;
+            }
+            Ok(g2_desktop::ElevationOutcome::Cancelled) => {
+                cancelled = with_host(|host| {
+                    let desktop = host.desktop.as_ref()?;
+                    if host.exiting { return None; }
+                    Some(format!("{}\n\n{}", PreviewText::ElevationCancelled.get(&desktop.labels), prompt.content))
+                }).flatten();
+                if cancelled.is_none() { break; }
+            }
+            Err(error) => {
+                with_host(|host| {
+                    if let Some(desktop) = &host.desktop {
+                        host.set_cleanup_status(PreviewText::ElevationFailed.with_error(&desktop.labels, error));
+                    }
+                });
+                break;
             }
         }
-        Some(question)
+    }
+    finish_modal_action(hwnd, previous);
+}
+
+fn finish_modal_action(hwnd: Hwnd, previous: Hwnd) {
+    let fallback = with_host(|host| {
+        host.desktop.as_mut()?.modal_action_open = false;
+        if host.exiting || host.main_hwnd() != Some(hwnd) { return None; }
+        let _ = host.arm_timer(host.now_ms());
+        host.plan_button.or(host.clean_button)
     }).flatten();
-    if let Some(question) = prompt {
-        let _ = g2_win_gui::set_foreground_window(hwnd);
-        let confirmed = g2_win_gui::confirm(hwnd, DESKTOP_WINDOW_TITLE, &question);
-        with_host(|host| {
-            if let Some(desktop) = host.desktop.as_mut() {
-                desktop.modal_action_open = false;
-            }
-            if confirmed {
-                host.start_manual_clean(hwnd, only);
-            }
-        });
+    if let Some(button) = fallback && !g2_win_gui::focus_child(hwnd, previous) {
+        g2_win_gui::focus_child(hwnd, button);
+    }
+}
+
+fn run_result_details(hwnd: Hwnd, control: Lparam) {
+    let details = with_host(|host| {
+        if host.exiting || host.main_hwnd() != Some(hwnd)
+            || !host.dashboard.as_ref()?.is_details_button(control)
+        {
+            return None;
+        }
+        let desktop = host.desktop.as_mut()?;
+        if desktop.modal_action_open { return None; }
+        let outcome = desktop.cleanup_status.visible_result(host.coordinator.is_busy())?;
+        desktop.modal_action_open = true;
+        Some((PreviewText::CleanupResult.get(&desktop.labels), outcome.details.clone()))
+    }).flatten();
+    if let Some((title, text)) = details {
+        let previous = g2_win_gui::focused_window();
+        g2_win_gui::show_information(hwnd, title, &text);
+        finish_modal_action(hwnd, previous);
     }
 }
 
@@ -2275,40 +2471,6 @@ fn run_task_manager_action(hwnd: Hwnd) {
         if let Some(Err(error)) = result {
             host.show_window_from_tray(hwnd);
             host.set_cleanup_status(format!("Cannot open Task Manager: {error}"));
-        }
-    });
-}
-
-fn run_elevation_action(hwnd: Hwnd, control: Lparam) {
-    let portable = with_host(|host| {
-        if host.exiting || host.main_hwnd() != Some(hwnd)
-            || host.elevate_button.map(|button| button.as_raw() as Lparam) != Some(control)
-        {
-            return None;
-        }
-        let desktop = host.desktop.as_mut()?;
-        if desktop.elevated || desktop.modal_action_open {
-            return None;
-        }
-        desktop.modal_action_open = true;
-        Some(desktop.portable)
-    }).flatten();
-    let Some(portable) = portable else { return; };
-    let previous_args = portable.then(|| OsString::from("--portable"));
-    let result = g2_desktop::request_elevated_handoff(hwnd, previous_args);
-    with_host(|host| {
-        let Some(desktop) = host.desktop.as_mut() else { return; };
-        desktop.modal_action_open = false;
-        match result {
-            Ok(g2_desktop::ElevationOutcome::Started) => host.request_exit(hwnd, "elevated handoff"),
-            Ok(g2_desktop::ElevationOutcome::Cancelled) => {
-                let text = PreviewText::ElevationCancelled.get(&desktop.labels).to_owned();
-                host.set_cleanup_status(text);
-            }
-            Err(error) => {
-                let text = PreviewText::ElevationFailed.with_error(&desktop.labels, error);
-                host.set_cleanup_status(text);
-            }
         }
     });
 }
@@ -2467,31 +2629,39 @@ fn desktop_worker_start_failure(labels: &Labels, is_auto: bool, reason: StartFai
     format!("{action} {}", detail.get(labels))
 }
 
-// Only a successful cleanup with a measured delta can use IDS_STATUS_CLEANED.
-// The .lng template is data. The locale formatter validates its single %s.
 fn desktop_cleanup_result(
     labels: &Labels, report: Option<&CleanReport>, not_started: Option<StartFailure>,
-) -> (bool, String) {
-    let Some(report) = report else {
-        return (true, match not_started {
-            Some(StartFailure::LockBusy) => PreviewText::CleanupLocked.get(labels).to_owned(),
-            Some(StartFailure::NotElevated) => labels.text(ids::IDS_STATUS_NOPRIVILEGES).to_owned(),
-            reason if labels.language() == "Русский" => {
-                desktop_worker_start_failure(labels, false, reason.unwrap_or(StartFailure::Other))
-            }
-            _ => format!("Cleanup could not start. {}", PreviewText::CheckCleanupAccess.get(labels)),
-        });
-    };
-    if !report.is_success() {
-        return (true, g2_locale::format_cleanup_incomplete(
-            labels, report.succeeded_count, report.failed_count, report.skipped_count, report.first_error,
-        ));
+) -> g2_outcome::CleanupOutcome {
+    if let Some(report) = report {
+        return g2_outcome::cleanup_outcome(labels, report);
     }
-    let Some(bytes) = report.bytes_released else {
-        return (false, PreviewText::CleanupUnmeasured.get(labels).to_owned());
+    let summary = match not_started {
+        Some(StartFailure::LockBusy) => PreviewText::CleanupLocked.get(labels).to_owned(),
+        Some(StartFailure::NotElevated) => labels.text(ids::IDS_STATUS_NOPRIVILEGES).to_owned(),
+        reason if labels.language() == "Русский" => {
+            desktop_worker_start_failure(labels, false, reason.unwrap_or(StartFailure::Other))
+        }
+        _ => format!("Cleanup could not start. {}", PreviewText::CheckCleanupAccess.get(labels)),
     };
-    let value = g2_dashboard::memory_amount(bytes, labels.language() == "Русский");
-    (false, g2_locale::format_status(labels, &value))
+    g2_outcome::CleanupOutcome { warning: true, save_failed: false, details: summary.clone(), summary }
+}
+
+fn diagnostic_error(error: &std::io::Error) -> PreviewText {
+    if error.kind() == std::io::ErrorKind::FileTooLarge {
+        PreviewText::DiagnosticFull
+    } else {
+        PreviewText::DiagnosticWriteFailed
+    }
+}
+
+fn result_save_error(
+    outcome: &mut g2_outcome::CleanupOutcome, labels: &Labels,
+    reason: PreviewText, error: impl std::fmt::Display,
+) {
+    outcome.save_failed = true;
+    outcome.warning = true;
+    outcome.details.push_str("\r\n");
+    outcome.details.push_str(&reason.with_error(labels, error));
 }
 
 /// Builds the nine Region/Value cells of the read-only table: for each group
@@ -2777,7 +2947,7 @@ impl Host {
         let mut commit_label = None;
         let mut clean_button = None;
         let mut settings_button = None;
-        let mut elevate_button = None;
+        let mut plan_button = None;
         let mut dashboard = None;
         if let Some(desktop) = desktop.as_ref() {
             place_desktop_window(hwnd, hwnd, false, g2_dashboard::DEFAULT_SIZE)
@@ -2794,9 +2964,7 @@ impl Host {
                     hwnd, TrayCommand::Clean.id(), desktop.labels.text(ids::IDS_CLEAN),
                 ).map_err(|error| format!("Cannot create the cleanup button: {error}"))?);
             } else {
-                let elevate = button(ELEVATE_COMMAND, PreviewText::Elevate.get(&desktop.labels))?;
-                g2_win_gui::add_elevation_shield(elevate);
-                elevate_button = Some(elevate);
+                plan_button = Some(button(PLAN_COMMAND, g2_plan_preview::title(&desktop.labels))?);
             }
             let _ = g2_win_gui::set_topmost(hwnd, desktop.settings.always_on_top);
         } else if wants_main_window {
@@ -3214,7 +3382,7 @@ impl Host {
             commit_label,
             clean_button,
             settings_button,
-            elevate_button,
+            plan_button,
             last_commit_text: None,
             last_rows: None,
             smoke_listview,
@@ -3314,7 +3482,7 @@ impl Host {
 
     fn set_cleanup_status(&mut self, text: String) {
         if let Some(desktop) = self.desktop.as_mut() {
-            desktop.cleanup_status = DesktopStatus::Message(text);
+            desktop.cleanup_status.set_message(text, desktop.cleanup_available);
             self.update_dashboard_status();
         }
     }
@@ -3327,13 +3495,19 @@ impl Host {
         let status = desktop.cleanup_status.text(
             &desktop.labels, busy, desktop.elevated, desktop.hotkey_startup_error.as_deref(),
         );
-        dashboard.show_status(status);
+        let details = desktop.cleanup_status.visible_result(busy)
+            .map(|outcome| outcome.details_label(&desktop.labels));
+        let layout_changed = dashboard.show_status(status, details);
+        if let Some(button) = self.plan_button {
+            g2_win_gui::enable_control(button, desktop.cleanup_available && !busy);
+        }
         if let Some(clean) = self.clean_button {
             let text = if busy { PreviewText::Cleaning.get(&desktop.labels) }
                 else { desktop.labels.text(ids::IDS_CLEAN) };
             let _ = g2_win_gui::set_window_text(clean, text);
             g2_win_gui::enable_control(clean, desktop.cleanup_available && !busy);
         }
+        if layout_changed { self.layout_main("result details"); }
     }
 
     fn initialize_desktop(&mut self) {
@@ -3352,6 +3526,10 @@ impl Host {
             }
         }
         self.refresh_desktop_appearance();
+        // Host::new laid out the controls before the window adopted WS_EX_LAYOUTRTL.
+        if self.desktop.as_ref().is_some_and(|desktop| uses_rtl(&desktop.labels)) {
+            self.layout_main("initial RTL");
+        }
         self.update_window_status();
         self.update_dashboard_status();
         if let (Some(window), Some(desktop)) = (self.window.as_ref(), self.desktop.as_ref()) {
@@ -3380,7 +3558,7 @@ impl Host {
             g2_win_gui::set_dark_caption(hwnd, dark && self.main_hwnd() == Some(hwnd));
             g2_win_gui::set_rtl_layout(hwnd, rtl);
         }
-        for hwnd in [self.clean_button, self.settings_button, self.elevate_button, self.settings_tab,
+        for hwnd in [self.clean_button, self.settings_button, self.plan_button, self.settings_tab,
             self.settings_status, self.settings_apply_button, self.settings_close_button,
             self.settings_autostart_button, self.settings_autostart_hint].into_iter().flatten()
         {
@@ -3567,7 +3745,7 @@ impl Host {
             }
             handles.extend(self.clean_button);
             handles.extend(self.settings_button);
-            handles.extend(self.elevate_button);
+            handles.extend(self.plan_button);
         }
         for handle in &handles {
             g2_win_gui::set_control_font(*handle, &font);
@@ -3668,7 +3846,7 @@ impl Host {
             return;
         }
         if let (Some(dashboard), Some(settings), Some(primary)) = (
-            self.dashboard.as_mut(), self.settings_button, self.clean_button.or(self.elevate_button),
+            self.dashboard.as_mut(), self.settings_button, self.clean_button.or(self.plan_button),
         ) {
             if let Err(error) = dashboard.layout(width, height, dpi, settings, primary) {
                 self.log.line(&format!("layout: dashboard update failed: {error}"));
@@ -4002,6 +4180,7 @@ impl Host {
             .map_err(|error| error.to_string())?;
         g2_settings_ui::style_navigation(tab)?;
         let mut editor = g2_settings_ui::SettingsControls::create(hwnd, &desktop.labels)?;
+        editor.set_diagnostic_path(&desktop.profile.with_extension("diagnostics.jsonl"))?;
         editor.set_languages(desktop.catalog.language_names())?;
         editor.load(&desktop.settings);
         let button = |id, title| {
@@ -4130,6 +4309,7 @@ impl Host {
         let editor = self.settings_editor.as_ref().ok_or("Settings are unavailable.")?;
         let desktop = self.desktop.as_ref().ok_or("The preview profile is unavailable.")?;
         let settings = editor.read(&desktop.settings)?;
+        let enable_diagnostics = settings.diagnostic_logging && !desktop.settings.diagnostic_logging;
         let previous_hotkey = desktop.hotkey;
         let desired = settings.hotkey_clean_enable.then_some(settings.hotkey_clean_value);
         let previous_choice = desktop.settings.hotkey_clean_enable.then_some(desktop.settings.hotkey_clean_value);
@@ -4180,18 +4360,16 @@ impl Host {
                 let _ = g2_win_gui::set_window_text(hwnd, desktop.labels.text(id));
             }
         }
-        for (hwnd, label) in [
-            (self.elevate_button, PreviewText::Elevate),
-            (self.settings_apply_button, PreviewText::Apply),
-        ] {
-            if let Some(hwnd) = hwnd {
-                let _ = g2_win_gui::set_window_text(hwnd, label.get(&desktop.labels));
-            }
+        if let Some(button) = self.plan_button {
+            let _ = g2_win_gui::set_window_text(button, g2_plan_preview::title(&desktop.labels));
+        }
+        if let Some(button) = self.settings_apply_button {
+            let _ = g2_win_gui::set_window_text(button, PreviewText::Apply.get(&desktop.labels));
         }
         if let Some(window) = self.settings_window.as_ref() {
             let _ = g2_win_gui::set_window_text(window.hwnd(), &desktop_settings_title(&desktop.labels));
         }
-        let message = hotkey_warning.unwrap_or_else(|| {
+        let mut message = hotkey_warning.unwrap_or_else(|| {
             if desktop.settings.autoreduct_enable || desktop.settings.autoreduct_interval_enable {
                 if !desktop.allow_auto || !desktop.elevated {
                     return PreviewText::AutoOptIn.get(&desktop.labels).to_owned();
@@ -4199,6 +4377,11 @@ impl Host {
             }
             PreviewText::SettingsSaved.get(&desktop.labels).to_owned()
         });
+        // Never create a journal for a cancelled edit or a failed INI transaction.
+        // A log failure does not roll back a settings change that was already saved.
+        if enable_diagnostics && let Err(error) = g2_diagnostics::append_enabled(&desktop.profile) {
+            diagnostic_error(&error).append_error(&desktop.labels, &mut message, error);
+        }
         self.refresh_desktop_appearance();
         self.layout_main("Apply");
         self.layout_settings("Apply");
@@ -4490,7 +4673,7 @@ impl Host {
             self.log.line("clean: ignored — the host is closing");
             return;
         }
-        if self.desktop.as_ref().is_some_and(|desktop| !desktop.elevated) {
+        if self.desktop.as_ref().is_some_and(|desktop| !desktop.elevated || !desktop.cleanup_available) {
             return;
         }
         let kind = self.worker_kind();
@@ -4686,6 +4869,7 @@ impl Host {
     fn show_worker_start_failure(&mut self, is_auto: bool, reason: StartFailure) {
         let Some(desktop) = &self.desktop else { return; };
         let mut text = desktop_worker_start_failure(&desktop.labels, is_auto, reason);
+        let mut history_saved = None;
         if !reason.is_busy() {
             let history = self.coordinator.scheduler().completion_history();
             let saved = profile_parent(&desktop.profile).and_then(|_| {
@@ -4694,9 +4878,17 @@ impl Host {
                     || (self.now_ms(), unix_now_millis()),
                 ).map_err(|error| error.to_string())
             });
+            history_saved = Some(saved.is_ok());
             if let Err(error) = saved {
                 PreviewText::CleanupHistoryWriteFailed.append_error(&desktop.labels, &mut text, error);
             }
+        }
+        if desktop.settings.diagnostic_logging
+            && let Err(error) = g2_diagnostics::append_start_failure(
+                &desktop.profile, is_auto, reason, history_saved,
+            )
+        {
+            diagnostic_error(&error).append_error(&desktop.labels, &mut text, error);
         }
         self.set_cleanup_status(text);
     }
@@ -4803,6 +4995,7 @@ impl Host {
             if exiting { return Err(StartFailure::Other); }
             kind.launch(job, worker, hwnd, origin, log.clone(), None)
         };
+        let finished_ms = outcome.finished_ms;
         let result = coordinator.complete(outcome, evaluated_at, Some(&sample), &mut launch);
         match result {
             CompletionResult::Accepted(completion) => {
@@ -4851,7 +5044,7 @@ impl Host {
                     ));
                 }
                 if self.desktop.is_some() {
-                    self.finish_desktop_cleanup(hwnd, &completion);
+                    self.finish_desktop_cleanup(hwnd, &completion, finished_ms);
                 } else {
                     self.handle_statistic_write(completion.report.as_ref(), now);
                 }
@@ -4878,33 +5071,44 @@ impl Host {
         }
     }
 
-    fn finish_desktop_cleanup(&mut self, hwnd: Hwnd, completion: &crate::g2_coordinator::AcceptedCompletion) {
+    fn finish_desktop_cleanup(
+        &mut self, hwnd: Hwnd, completion: &crate::g2_coordinator::AcceptedCompletion, finished_ms: u64,
+    ) {
         let Some(desktop) = self.desktop.as_ref() else { return; };
-        let (warning, mut text) = desktop_cleanup_result(
+        let mut outcome = desktop_cleanup_result(
             &desktop.labels, completion.report.as_ref(), completion.not_started,
         );
+        let mut history_saved = None;
         if completion.auto_history.is_some() {
             let recorded = profile_parent(&desktop.profile).and_then(|_| {
                 g2_store::write_auto_completion(&desktop.profile, completion, || {
                     (self.now_ms(), unix_now_millis())
                 }).map_err(|error| error.to_string())
             });
+            history_saved = Some(recorded.is_ok());
             if let Err(error) = recorded {
-                PreviewText::CleanupHistoryWriteFailed.append_error(&desktop.labels, &mut text, error);
+                result_save_error(&mut outcome, &desktop.labels, PreviewText::CleanupHistoryWriteFailed, error);
             }
         }
         let restore_failed = completion.report.as_ref().is_some_and(CleanReport::privilege_restore_failed);
-        if restore_failed {
-            text = format!("{} {text}", PreviewText::RestartCleanup.get(&desktop.labels));
-        }
         if desktop.settings.log_clean_results
-            && let Err(error) = append_desktop_cleanup_log(&desktop.profile, &text, completion.report.as_ref())
+            && let Err(error) = append_desktop_cleanup_log(
+                &desktop.profile, &outcome.notification_text(&desktop.labels), completion.report.as_ref(),
+            )
         {
-            PreviewText::CleanupLogWriteFailed.append_error(&desktop.labels, &mut text, error);
+            result_save_error(&mut outcome, &desktop.labels, PreviewText::CleanupLogWriteFailed, error);
+        }
+        if desktop.settings.diagnostic_logging
+            && let Err(error) = g2_diagnostics::append_completion(
+                &desktop.profile, completion, finished_ms, history_saved,
+            )
+        {
+            result_save_error(&mut outcome, &desktop.labels, diagnostic_error(&error), error);
         }
         if (desktop.settings.balloon_clean_results || restore_failed) && !self.exiting {
             let data = NotifyIconDataW::new(hwnd, TRAY_ICON_ID).with_balloon(
-                DESKTOP_WINDOW_TITLE, &text, warning, desktop.settings.is_notifications_sound,
+                DESKTOP_WINDOW_TITLE, &outcome.notification_text(&desktop.labels),
+                outcome.warning, desktop.settings.is_notifications_sound,
             );
             g2_win_gui::shell_notify_icon(NotifyIconAction::Modify, &data);
         }
@@ -4915,7 +5119,10 @@ impl Host {
             self.coordinator.set_policy(AutoPolicy::default());
             self.refresh_timer_mode();
         }
-        self.set_cleanup_status(text);
+        if let Some(desktop) = self.desktop.as_mut() {
+            desktop.cleanup_status = DesktopStatus::completed(outcome);
+        }
+        self.update_dashboard_status();
     }
 
     /// Called only from the `CompletionResult::Accepted` branch. A stale,
@@ -5778,7 +5985,7 @@ fn run_desktop(options: DesktopOptions) -> i32 {
     let labels = catalog.select(loaded.settings.language.as_deref());
     let desktop = DesktopRuntime {
         profile,
-        start_minimized: options.start_minimized || loaded.settings.is_start_minimized,
+        start_minimized: !options.elevated_handoff && (options.start_minimized || loaded.settings.is_start_minimized),
         portable: options.portable,
         settings: loaded.settings,
         catalog,
@@ -5809,6 +6016,9 @@ fn run_desktop(options: DesktopOptions) -> i32 {
     if let Some(Err(error)) = started {
         drop_host_with_cleanup(&log, "SetTimer failure");
         return desktop_error(error);
+    }
+    if options.elevated_handoff {
+        run_manual_command(main_window, ManualEntry::Handoff, None);
     }
     let loop_result = g2_win_gui::run_desktop_message_loop(main_window, |hwnd| {
         g2_win_gui::is_window_visible(hwnd) && with_host(|host| {
@@ -6139,21 +6349,22 @@ mod tests {
     }
 
     #[test]
-    fn desktop_cleanup_result_uses_real_templates_units_and_safe_fallback() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin/memreduct.lng");
-        let catalog = LocaleCatalog::load(&path).unwrap();
+    fn desktop_cleanup_result_separates_counts_change_and_start_refusal() {
+        let catalog = LocaleCatalog::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin/memreduct.lng")).unwrap();
         let mut report = report_with(true, 1, 0, 0, 1);
         report.set_memory_bounds(Some(12 << 20), Some(0));
         for (language, expected) in [
-            ("Русский", "Очистка памяти выполнена с результатом 12,0 МиБ."),
-            ("Türkçe", "Bellek, 12.0 MiB sonucu ile serbest bırakıldı."),
-            ("العربية", "Memory was released with 12.0 MiB result."),
+            ("Русский", "Выполнено 1 из 1\r\nДоступная RAM +12,0 МиБ"),
+            ("Türkçe", "Completed 1 of 1\r\nAvailable RAM +12.0 MiB"),
+            ("العربية", "Completed 1 of 1\r\nAvailable RAM +12.0 MiB"),
         ] {
             let labels = catalog.select(Some(language));
-            assert_eq!(desktop_cleanup_result(&labels, Some(&report), None), (false, expected.to_owned()));
-            let (warning, denied) = desktop_cleanup_result(&labels, None, Some(StartFailure::NotElevated));
-            assert!(warning);
-            assert_eq!(denied, labels.text(ids::IDS_STATUS_NOPRIVILEGES));
+            let complete = desktop_cleanup_result(&labels, Some(&report), None);
+            assert!(!complete.warning);
+            assert_eq!(complete.summary, expected);
+            let denied = desktop_cleanup_result(&labels, None, Some(StartFailure::NotElevated));
+            assert!(denied.warning);
+            assert_eq!(denied.summary, labels.text(ids::IDS_STATUS_NOPRIVILEGES));
         }
     }
 
@@ -6161,16 +6372,116 @@ mod tests {
     fn desktop_cleanup_result_distinguishes_zero_unknown_and_failure() {
         let labels = Labels::english();
         let mut report = report_with(true, 1, 0, 0, 1);
-        let (warning, missing) = desktop_cleanup_result(&labels, Some(&report), None);
-        assert!(!warning && missing.contains("unavailable") && !missing.contains("released"));
+        let missing = desktop_cleanup_result(&labels, Some(&report), None);
+        assert!(!missing.warning && missing.summary.contains("unavailable"));
         report.set_memory_bounds(Some(0), Some(0));
-        assert_eq!(desktop_cleanup_result(&labels, Some(&report), None),
-            (false, "Memory was released with 0.0 MiB result.".to_owned()));
+        let unchanged = desktop_cleanup_result(&labels, Some(&report), None);
+        assert!(!unchanged.warning && unchanged.summary.ends_with("Available RAM unchanged"));
         report.record_privilege_restore(0xC000_0022);
-        let (warning, failure) = desktop_cleanup_result(&labels, Some(&report), None);
-        assert!(warning && failure.contains("0xC0000022") && !failure.contains("released"));
-        let (warning, busy) = desktop_cleanup_result(&labels, None, Some(StartFailure::LockBusy));
-        assert!(warning && busy.contains("busy"));
+        let failure = desktop_cleanup_result(&labels, Some(&report), None);
+        assert!(failure.warning && failure.details.contains("0xC0000022"));
+        assert!(failure.summary.contains("Restart"));
+        let busy = desktop_cleanup_result(&labels, None, Some(StartFailure::LockBusy));
+        assert!(busy.warning && busy.summary.contains("busy"));
+    }
+
+    #[test]
+    fn failed_writes_keep_the_measurement_and_report_both_errors_without_leaking_paths_in_the_tray() {
+        let mut report = report_with(true, 1, 0, 0, 1);
+        report.set_memory_bounds(Some(0), Some(1 << 20));
+        let russian = LocaleCatalog::parse("[Русский]\n017=Очистить\n").select(Some("ru"));
+        for (labels, warning, change) in [
+            (Labels::english(), "Save failed", "−1.0 MiB"),
+            (russian, "Сбой записи", "−1,0 МиБ"),
+        ] {
+            let mut result = desktop_cleanup_result(&labels, Some(&report), None);
+            let summary = result.summary.clone();
+            assert!(!result.save_failed);
+            assert_eq!(result.details_label(&labels), PreviewText::Details.get(&labels));
+            assert_eq!(result.notification_text(&labels), summary);
+            result_save_error(&mut result, &labels, PreviewText::CleanupHistoryWriteFailed, "temp.ini");
+            result_save_error(&mut result, &labels, PreviewText::CleanupLogWriteFailed, "temp.log");
+            assert!(result.warning && result.save_failed);
+            assert_eq!(result.summary, summary);
+            assert_eq!(result.summary.lines().count(), 2);
+            assert_eq!(result.details_label(&labels), warning);
+            let balloon = result.notification_text(&labels);
+            assert_eq!(balloon.matches(warning).count(), 1);
+            assert!(balloon.contains(change) && !balloon.contains("temp."));
+            assert!(result.details.contains("temp.ini") && result.details.contains("temp.log"));
+        }
+    }
+
+    #[test]
+    fn desktop_cleanup_log_groups_the_result_and_preserves_privilege_codes() {
+        let original = b"[memreduct]\r\nReductMask2=0xff\r\n";
+        let profile = TempProfile::new(original);
+        let labels = Labels::english();
+        let plan = CleanupRequest::new(mask::FULL, CleanupSource::Manual).plan();
+        let mut report = crate::plan::execute(&plan, &mut crate::plan::FakeBackend::mixed());
+        report.set_memory_bounds(Some(0), Some(4096));
+        report.privileges_status = win::STATUS_NOT_ALL_ASSIGNED as u32;
+        report.record_privilege_restore(crate::plan::STATUS_UNSUCCESSFUL);
+        let mut result = desktop_cleanup_result(&labels, Some(&report), None);
+        result_save_error(&mut result, &labels, PreviewText::CleanupHistoryWriteFailed, "private-path.ini");
+        append_desktop_cleanup_log(profile.path(), &result.notification_text(&labels), Some(&report)).unwrap();
+
+        // A missing privilege guard is different from a successful restore.
+        let mut next = report_with(true, 1, 0, 0, 1);
+        for restore in [None, Some(0)] {
+            next.privileges_restore_status = restore;
+            let result = desktop_cleanup_result(&labels, Some(&next), None);
+            append_desktop_cleanup_log(profile.path(), &result.summary, Some(&next)).unwrap();
+        }
+        let data = std::fs::read_to_string(profile.path().with_extension("cleanup.log")).unwrap();
+        let headings: Vec<_> = data.lines().filter(|line| !line.starts_with("  ")).collect();
+        assert_eq!(headings.len(), 3);
+        assert!(headings[0].ends_with("Restart Mem Reduct. · 4/8 · Available RAM −4.0 KiB · Save failed"));
+        assert!(data.contains("  operations: succeeded=4 skipped=2 failed=2\r\n"));
+        assert!(data.contains("  privileges: enable=0x00000107 restore=0xC0000001\r\n"));
+        assert!(data.contains("  privileges: enable=0x00000000 restore=n/a\r\n"));
+        assert!(data.contains("  privileges: enable=0x00000000 restore=0x00000000\r\n"));
+        assert!(data.contains("  modifiedFileCache: attempted=true status=0xC0000022"));
+        assert!(!data.contains("private-path"));
+        assert_eq!(std::fs::read(profile.path()).unwrap(), original);
+    }
+
+    #[test]
+    fn clean_command_accepts_only_the_menu_or_a_click_from_the_real_button() {
+        let button = Hwnd::from_raw(0x1234usize as _);
+        let clean = TrayCommand::Clean.id() as Wparam;
+        assert!(is_clean_command(clean, 0, None));
+        assert!(is_clean_command(clean, 0, Some(button)));
+        assert!(is_clean_command(clean, 0x1234, Some(button)));
+        assert!(!is_clean_command(clean, 0x5678, Some(button)));
+        assert!(!is_clean_command(clean, 0x1234, None));
+        assert!(!is_clean_command(clean | (1 << 16), 0x1234, Some(button)));
+        assert!(!is_clean_command(PLAN_COMMAND as Wparam, 0, Some(button)));
+    }
+
+    #[test]
+    fn manual_review_handoff_reloads_the_profile_even_if_confirmation_is_off() {
+        let mut settings = G2Settings { reduct_mask: 0x01, is_show_reduct_confirmation: false, ..G2Settings::default() };
+        let before = manual_request(&settings, None).plan();
+        assert_eq!(manual_route(false, ManualEntry::Normal, false, &before), ManualRoute::Preview);
+        settings.reduct_mask = 0x80;
+        let after = manual_request(&settings, None).plan();
+        assert_eq!(after.effective_mask, 0x80);
+        assert_ne!(before.request, after.request);
+        assert_eq!(manual_route(true, ManualEntry::Handoff, false, &after), ManualRoute::Confirm);
+        assert_eq!(manual_route(true, ManualEntry::RequireReview, false, &after), ManualRoute::Confirm);
+        assert_eq!(manual_route(true, ManualEntry::Normal, true, &after), ManualRoute::Confirm);
+        assert_eq!(manual_route(true, ManualEntry::Normal, false, &after), ManualRoute::Start);
+        for mask in [0, 0x100, 0x101] {
+            settings.reduct_mask = mask;
+            let plan = manual_request(&settings, None).plan();
+            assert_eq!(manual_route(true, ManualEntry::Normal, false, &plan), ManualRoute::Confirm);
+        }
+        for arg in ["--enable-preview-auto", "--import-profile", "--import-ansi-profile"] {
+            let mut args = vec![g2_desktop::ELEVATED_HANDOFF_ARG, arg];
+            if arg.contains("import") { args.push("ignored.ini"); }
+            assert!(matches!(parse_args(args), CliAction::Error(_)));
+        }
     }
 
     #[test]
@@ -6186,7 +6497,7 @@ mod tests {
         assert_eq!(empty.text(&russian, false, false, None), hint.text(&russian, false, false, None));
         assert_eq!(empty.text(&russian, false, false, Some("hotkey")), "hotkey");
         assert_eq!(empty.text(&russian, false, true, None), "");
-        let previous = "Memory was released with 12.0 MiB result.";
+        let previous = "Completed 1 of 1\r\nAvailable RAM +12.0 MiB";
         let status = DesktopStatus::Message(previous.to_owned());
         for (labels, progress) in [
             (&english, "Cleaning memory…"), (&russian, "Очистка памяти…"), (&turkish, "Cleaning memory…"),
@@ -6197,19 +6508,71 @@ mod tests {
     }
 
     #[test]
+    fn desktop_notices_keep_the_last_result_until_the_next_completion() {
+        let labels = Labels::english();
+        let mut status = DesktopStatus::Message(String::new());
+        status.set_message("Cannot open settings".to_owned(), true);
+        assert_eq!(status.text(&labels, false, true, None), "Cannot open settings");
+        assert!(status.visible_result(false).is_none());
+
+        let mut report = report_with(true, 1, 0, 0, 1);
+        report.set_memory_bounds(Some(12 << 20), Some(0));
+        let mut first = desktop_cleanup_result(&labels, Some(&report), None);
+        result_save_error(&mut first, &labels, PreviewText::CleanupLogWriteFailed, "temp.log");
+        status = DesktopStatus::completed(first.clone());
+        for error in ["Cannot open Task Manager", "Cannot open website", "Cannot save tray settings"] {
+            status.set_message(error.to_owned(), true);
+            assert_eq!(status.text(&labels, false, true, None), error);
+            assert_eq!(status.visible_result(false), Some(&first));
+            assert_eq!(status.visible_result(false).unwrap().details_label(&labels), "Save failed");
+        }
+        assert_eq!(status.text(&labels, true, true, None), PreviewText::Cleaning.get(&labels));
+        assert!(status.visible_result(true).is_none());
+        assert_eq!(status.visible_result(false), Some(&first));
+
+        report.set_memory_bounds(Some(0), Some(0));
+        let next = desktop_cleanup_result(&labels, Some(&report), None);
+        status = DesktopStatus::completed(next.clone());
+        assert_eq!(status.text(&labels, false, true, None), next.summary);
+        assert_eq!(status.visible_result(false), Some(&next));
+    }
+
+    #[test]
+    fn blocked_cleanup_keeps_the_restart_instruction_and_restore_details_after_an_error() {
+        let mut report = report_with(true, 1, 0, 0, 1);
+        report.record_privilege_restore(0xC000_0022);
+        let russian = LocaleCatalog::parse("[Русский]\n017=Очистить\n").select(Some("ru"));
+        for (labels, prompt) in [
+            (Labels::english(), "Privileges not restored. Restart Mem Reduct."),
+            (russian, "Права не восстановлены. Перезапустите утилиту."),
+        ] {
+            let result = desktop_cleanup_result(&labels, Some(&report), None);
+            let mut status = DesktopStatus::completed(result.clone());
+            for error in ["Task Manager", "Website"] {
+                status.set_message(error.to_owned(), false);
+                let restart = PreviewText::RestartCleanup.get(&labels);
+                assert_eq!(status.text(&labels, false, true, None), format!("{prompt}\r\n{error}"));
+                let previous = status.visible_result(false).unwrap();
+                assert_eq!(previous, &result);
+                assert!(previous.details.contains("0xC0000022") && previous.details.contains(restart));
+            }
+            status.set_message(String::new(), false);
+            assert_eq!(status.text(&labels, false, true, None), result.summary);
+        }
+    }
+
+    #[test]
     fn desktop_cleanup_errors_keep_counts_status_and_start_reason_in_each_locale() {
         let catalog = LocaleCatalog::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin/memreduct.lng")).unwrap();
         let russian = catalog.select(Some("Russian"));
         let mut partial = report_with(true, 3, 1, 2, 6);
         partial.first_error = 0xC000_0022;
         partial.set_memory_bounds(Some(1 << 20), Some(0));
-        let mut complete = report_with(true, 1, 0, 0, 1);
-        assert_eq!(desktop_cleanup_result(&russian, Some(&partial), None),
-            (true, "Очистка не завершена. Успешно 3, ошибок 1, пропущено 2. NTSTATUS 0xC0000022.".to_owned()));
-        assert_eq!(desktop_cleanup_result(&russian, Some(&complete), None),
-            (false, "Очистка завершена. Не удалось измерить изменение объёма памяти.".to_owned()));
-        assert_eq!(desktop_cleanup_result(&russian, None, Some(StartFailure::LockBusy)),
-            (true, "Другой процесс уже очищает память.".to_owned()));
+        let result = desktop_cleanup_result(&russian, Some(&partial), None);
+        assert!(result.warning && result.details.contains("0xC0000022"));
+        assert_eq!(result.summary, "Выполнено 3 из 6 · пропущено 2 · ошибок 1\r\nДоступная RAM +1,0 МиБ");
+        assert_eq!(desktop_cleanup_result(&russian, None, Some(StartFailure::LockBusy)).summary,
+            "Другой процесс уже очищает память.");
         for (reason, detail) in [
             (StartFailure::LockBusy, "Другой процесс"),
             (StartFailure::NotElevated, "права администратора"),
@@ -6223,23 +6586,16 @@ mod tests {
         }
         for language in ["English", "Türkçe", "missing"] {
             let labels = catalog.select(Some(language));
-            assert_eq!(desktop_cleanup_result(&labels, Some(&partial), None),
-                (true, "Cleanup incomplete (3 succeeded, 1 failed, 2 skipped, NTSTATUS 0xC0000022).".to_owned()));
-            assert_eq!(desktop_cleanup_result(&labels, Some(&complete), None),
-                (false, "Cleanup completed. Memory change is unavailable.".to_owned()));
-            assert_eq!(desktop_cleanup_result(&labels, None, Some(StartFailure::LockBusy)),
-                (true, "Cleanup is busy in another process.".to_owned()));
-            assert_eq!(desktop_cleanup_result(&labels, None, Some(StartFailure::Other)),
-                (true, "Cleanup could not start. Check the Windows token and cleanup lock.".to_owned()));
+            let result = desktop_cleanup_result(&labels, Some(&partial), None);
+            assert!(result.warning && result.details.contains("0xC0000022"));
+            assert_eq!(result.summary, "Completed 3 of 6 · 2 skipped · 1 failed\r\nAvailable RAM +1.0 MiB");
+            assert_eq!(desktop_cleanup_result(&labels, None, Some(StartFailure::LockBusy)).summary,
+                "Cleanup is busy in another process.");
+            assert_eq!(desktop_cleanup_result(&labels, None, Some(StartFailure::Other)).summary,
+                "Cleanup could not start. Check the Windows token and cleanup lock.");
             assert_eq!(desktop_worker_start_failure(&labels, true, StartFailure::ThreadStart),
                 "Cannot start automatic cleanup: ThreadStart");
         }
-        complete.set_memory_bounds(Some(0), Some(0));
-        assert_eq!(desktop_cleanup_result(&russian, Some(&complete), None),
-            (false, "Очистка памяти выполнена с результатом 0,0 МиБ.".to_owned()));
-        complete.record_privilege_restore(0xC000_0022);
-        let (warning, failure) = desktop_cleanup_result(&russian, Some(&complete), None);
-        assert!(warning && failure.contains("0xC0000022") && !failure.contains("МиБ"));
     }
 
     #[test]

@@ -20,6 +20,7 @@ const COMMIT_TITLE_ID: u32 = 1140;
 const COMMIT_VALUE_ID: u32 = 1141;
 const BAR_ID: u32 = 1150;
 const STATUS_ID: u32 = 1160;
+pub(crate) const DETAILS_COMMAND: u32 = 1161;
 
 struct Text {
     hwnd: Hwnd,
@@ -86,6 +87,8 @@ pub(crate) struct Dashboard {
     commit_title: Text,
     commit_value: Text,
     status: Text,
+    details: Option<Hwnd>,
+    showing_details: bool,
     fonts: Option<DashboardFonts>,
     palette: Option<Palette>,
     pressure: Pressure,
@@ -95,6 +98,11 @@ pub(crate) struct Dashboard {
 
 impl Dashboard {
     pub(crate) fn new(parent: Hwnd, elevated: bool) -> Result<Self, Win32Error> {
+        let details = if elevated {
+            let button = win::create_button(parent, DETAILS_COMMAND, "Details", 0, 0, 0, 0)?;
+            win::set_control_visible(button, false);
+            Some(button)
+        } else { None };
         Ok(Self {
             parent,
             metrics: [
@@ -106,6 +114,8 @@ impl Dashboard {
             commit_title: Text::new(parent, COMMIT_TITLE_ID, TextAlignment::Start)?,
             commit_value: Text::new(parent, COMMIT_VALUE_ID, TextAlignment::End)?,
             status: Text::new(parent, STATUS_ID, TextAlignment::Wrapped)?,
+            details,
+            showing_details: false,
             fonts: None,
             palette: None,
             pressure: Pressure::Normal,
@@ -133,6 +143,9 @@ impl Dashboard {
         win::set_control_font(self.commit_title.hwnd, &fonts.heading);
         win::set_control_font(self.commit_value.hwnd, &fonts.heading);
         win::set_control_font(self.status.hwnd, &fonts.body);
+        if let Some(details) = self.details {
+            win::set_control_font(details, &fonts.body);
+        }
         self.fonts = Some(fonts);
         Ok(())
     }
@@ -146,6 +159,9 @@ impl Dashboard {
         }
         for text in [&self.physical_available, &self.commit_title, &self.commit_value, &self.status] {
             win::set_rtl_layout(text.hwnd, rtl);
+        }
+        if let Some(details) = self.details {
+            win::set_rtl_layout(details, rtl);
         }
     }
 
@@ -191,8 +207,7 @@ impl Dashboard {
             (dpi * view.body as u32 / limit as u32 / 12 * 12).max(48)
         };
         self.set_fonts(font_dpi)?;
-        let hero_width = px(148).min(content_width / 2);
-        let value_width = px(148).min(content_width / 2);
+        let columns = view.reading_widths(dpi, self.rtl);
         let status_y = view.end - px(90);
         let button_y = view.end - px(50);
         let primary_width = (content_width * 3 / 5).min(px(272));
@@ -213,29 +228,35 @@ impl Dashboard {
                 muted: [physical.detail.hwnd, pagefile.detail.hwnd, cache.detail.hwnd],
                 status: self.status.hwnd,
                 settings,
-                elevate: (!self.elevated).then_some(primary),
+                plan: (!self.elevated).then_some(primary),
+                details: self.details,
                 dpi,
             }));
         });
 
         let icon_space = px(32).min(content_width);
         place(physical.title.hwnd, left + icon_space, 20, content_width - icon_space, 26)?;
-        place(physical.percent.hwnd, left, 46, hero_width, 71)?;
-        place(physical.detail.hwnd, left + hero_width, 54, content_width - hero_width, 22)?;
-        place(self.physical_available.hwnd, left + hero_width, 78, content_width - hero_width, 24)?;
+        place(physical.percent.hwnd, left, 46, columns.percent, 71)?;
+        place(physical.detail.hwnd, right - columns.text, 54, columns.text, 22)?;
+        place(self.physical_available.hwnd, right - columns.text, 78, columns.text, 24)?;
         bar(physical.bar, 120, 8)?;
 
         for (metric, top) in [(pagefile, 162), (cache, 234)] {
-            place(metric.title.hwnd, left, top, content_width - value_width, 23)?;
-            place(metric.percent.hwnd, right - value_width, top, value_width, 23)?;
+            place(metric.title.hwnd, left, top, columns.text, 23)?;
+            place(metric.percent.hwnd, right - columns.percent, top, columns.percent, 23)?;
             place(metric.detail.hwnd, left, top + 23, content_width, 22)?;
             bar(metric.bar, top + 49, 5)?;
         }
-        let half = content_width / 2;
-        place(self.commit_title.hwnd, left, 310, half, 24)?;
-        place(self.commit_value.hwnd, left + half, 310, content_width - half, 24)?;
+        place(self.commit_title.hwnd, left, 310, columns.commit_title, 24)?;
+        place(self.commit_value.hwnd, right - columns.commit_value, 310, columns.commit_value, 24)?;
 
-        win::place_child(self.status.hwnd, left, status_y, content_width, button_y - status_y)?;
+        let mut status_width = content_width;
+        if let Some(details) = self.details && self.showing_details {
+            let width = px(92).min(content_width / 4);
+            win::place_child(details, right - width, status_y + px(1), width, px(34))?;
+            status_width = (content_width - width - px(6)).max(0);
+        }
+        win::place_child(self.status.hwnd, left, status_y, status_width, button_y - status_y)?;
         win::place_child(settings, left - px(2), button_y, settings_width, px(40))?;
         let gap = if self.elevated { px(3) } else { px(2) };
         let x = if self.elevated { actions.left + gap } else { actions.left };
@@ -309,8 +330,21 @@ impl Dashboard {
         self.commit_value.set(&commit);
     }
 
-    pub(crate) fn show_status(&mut self, status: &str) {
+    /// Only a change in the space reserved for the button needs a relayout.
+    pub(crate) fn show_status(&mut self, status: &str, action: Option<&str>) -> bool {
         self.status.set(status);
+        let Some(details) = self.details else { return false; };
+        if let Some(text) = action {
+            let _ = win::set_window_text(details, text);
+        }
+        if self.showing_details == action.is_some() { return false; }
+        self.showing_details = action.is_some();
+        win::set_control_visible(details, self.showing_details);
+        true
+    }
+
+    pub(crate) fn is_details_button(&self, control: Lparam) -> bool {
+        self.showing_details && self.details.is_some_and(|button| button.as_raw() as Lparam == control)
     }
 }
 
@@ -354,6 +388,13 @@ pub(crate) fn memory_amount(bytes: u64, russian: bool) -> String {
     if russian { amount.replace('.', ",") } else { amount }
 }
 
+struct ReadingWidths {
+    percent: i32,
+    text: i32,
+    commit_title: i32,
+    commit_value: i32,
+}
+
 // Keep related figures together when maximized. Distribute moderate amounts
 // of extra height between rows, then center the whole reading column.
 #[derive(Clone, Copy)]
@@ -378,6 +419,20 @@ impl Layout {
         Self {
             left, right: width - left, inset, top,
             body: (height_used - px(96)).max(0), end: top + height_used,
+        }
+    }
+
+    fn reading_widths(self, dpi: u32, rtl: bool) -> ReadingWidths {
+        let width = self.right - self.left;
+        // Windows mirrors the child positions. Reserve a real gutter between
+        // RTL controls even when both captions fill their rectangles.
+        let gap = if rtl { win::scale_for_dpi(12, dpi).min(width / 4) } else { 0 };
+        let percent = win::scale_for_dpi(148, dpi).min(width / 2);
+        ReadingWidths {
+            percent,
+            text: width - percent - gap,
+            commit_title: width / 2 - gap,
+            commit_value: width - width / 2,
         }
     }
 
@@ -473,7 +528,7 @@ impl Palette {
         if self.contrast { self } else { Self::LIGHT }
     }
 
-    fn button(self, primary: bool, shield: bool) -> Option<win::ButtonStyle> {
+    fn button(self, primary: bool) -> Option<win::ButtonStyle> {
         if self.contrast {
             return None;
         }
@@ -485,7 +540,7 @@ impl Palette {
             (false, true) => (self.panel, rgb(0x333C46), rgb(0x21272E), rgb(0x536172), self.text),
         };
         Some(win::ButtonStyle {
-            surface: self.background, normal, hot, pressed, edge, text, focus: self.text, shield,
+            surface: self.background, normal, hot, pressed, edge, text, focus: self.text,
         })
     }
 }
@@ -505,7 +560,8 @@ struct Paint {
     muted: [Hwnd; 3],
     status: Hwnd,
     settings: Hwnd,
-    elevate: Option<Hwnd>,
+    plan: Option<Hwnd>,
+    details: Option<Hwnd>,
     dpi: u32,
 }
 
@@ -529,16 +585,16 @@ pub(crate) fn attach_settings(parent: Hwnd, apply: Hwnd, close: Hwnd, autostart:
 pub(crate) fn button_style(parent: Hwnd, button: Hwnd) -> Option<win::ButtonStyle> {
     let paint = PAINT.with(Cell::get)?;
     if paint.parent == parent {
-        let shield = Some(button) == paint.elevate;
-        if shield || paint.settings == button {
-            return paint.palette.button(shield, shield);
+        let primary = Some(button) == paint.plan;
+        if primary || paint.settings == button || Some(button) == paint.details {
+            return paint.palette.button(primary);
         }
     }
     let settings = SETTINGS_PAINT.with(Cell::get)?;
     if settings.parent != parent || ![settings.apply, settings.close, settings.autostart].contains(&button) {
         return None;
     }
-    paint.palette.settings().button(button == settings.apply, false)
+    paint.palette.settings().button(button == settings.apply)
 }
 
 // Compact DIMM outline. Use the same stock objects as the panel background,
@@ -666,6 +722,45 @@ mod tests {
     }
 
     #[test]
+    fn rtl_readings_leave_a_scaled_gap_without_shrinking_numbers_or_changing_ltr() {
+        for dpi in [96, 120, 144, 168, 192, 240, 288] {
+            let px = |value| win::scale_for_dpi(value, dpi);
+            for width in [px(494), px(520), px(520) + 1, px(1920)] {
+                let view = Layout::new(width, px(441), dpi);
+                let content = view.right - view.left;
+                let ltr = view.reading_widths(dpi, false);
+                assert_eq!(ltr.percent, px(148));
+                assert_eq!(ltr.text, content - px(148));
+                assert_eq!(ltr.commit_title, content / 2);
+                assert_eq!(ltr.commit_value, content - content / 2);
+
+                let rtl = view.reading_widths(dpi, true);
+                assert_eq!(rtl.percent, ltr.percent);
+                assert_eq!(rtl.commit_value, ltr.commit_value);
+                // Physical memory puts the percentage first. Pagefile and cache
+                // put it last. The commit row uses a wider numeric column.
+                for (first, last) in [(rtl.percent, rtl.text), (rtl.text, rtl.percent),
+                    (rtl.commit_title, rtl.commit_value)]
+                {
+                    assert_eq!((view.right - last) - (view.left + first), px(12));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rtl_readings_keep_nonnegative_widths_on_a_clipped_work_area() {
+        for width in 0..=96 {
+            let view = Layout::new(width, 300, 192);
+            let columns = view.reading_widths(192, true);
+            let content = view.right - view.left;
+            assert!(columns.text >= 0 && columns.commit_title >= 0);
+            assert!(columns.text + columns.percent <= content);
+            assert!(columns.commit_title + columns.commit_value <= content);
+        }
+    }
+
+    #[test]
     fn rtl_available_label_marks_the_number_and_unit_as_one_ltr_run() {
         assert_eq!(available_text("متاح", "1.15 GiB", true), "متاح \u{200E}1.15 GiB");
         assert_eq!(available_text("Доступно", "1,15 ГиБ", false), "Доступно 1,15 ГиБ");
@@ -694,7 +789,7 @@ mod tests {
                 assert!(contrast(p.track, fill) >= 3.0);
             }
             for primary in [false, true] {
-                let b = p.button(primary, false).unwrap();
+                let b = p.button(primary).unwrap();
                 for fill in [b.normal, b.hot, b.pressed] {
                     assert!(contrast(fill, b.text) >= 4.5);
                 }

@@ -36,7 +36,7 @@ use crate::status::{CommitMetrics, MemoryMetrics, Reading};
 pub type Handle = *mut c_void;
 /// Win32 `NTSTATUS` (32-bit signed).
 pub type NtStatus = i32;
-type ProcAddress = unsafe extern "system" fn() -> isize;
+pub(crate) type ProcAddress = unsafe extern "system" fn() -> isize;
 
 pub const STATUS_SUCCESS: NtStatus = 0;
 /// C `STATUS_NOT_ALL_ASSIGNED`; it is `NT_SUCCESS` (positive code).
@@ -1821,9 +1821,14 @@ pub fn wide_with_nul(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-struct SystemModule(Handle);
+pub(crate) struct SystemModule(Handle);
 
 impl SystemModule {
+    #[cfg(feature = "gui")]
+    pub(crate) fn common_controls() -> Option<Self> {
+        Self::load("comctl32.dll")
+    }
+
     fn load(name: &str) -> Option<Self> {
         const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
         let name = wide_with_nul(name);
@@ -1835,7 +1840,7 @@ impl SystemModule {
         if module.is_null() { None } else { Some(Self(module)) }
     }
 
-    fn symbol(&self, name: &CStr) -> Option<ProcAddress> {
+    pub(crate) fn symbol(&self, name: &CStr) -> Option<ProcAddress> {
         // SAFETY: self owns a live module reference and name is NUL-terminated.
         unsafe { GetProcAddress(self.0, name.as_ptr()) }
     }

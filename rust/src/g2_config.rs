@@ -237,6 +237,7 @@ IsShowReductConfirmation = false
 IsNotificationsSound = 0
 BalloonCleanResults = false
 LogCleanResults = 1
+DiagnosticLogging = 1
 TrayLevelWarning = 1000
 TrayLevelDanger = 0
 TrayActionDc = 2
@@ -270,6 +271,7 @@ CheckUpdatesPeriod = 48
         assert!(!settings.is_notifications_sound);
         assert!(!settings.balloon_clean_results);
         assert!(settings.log_clean_results);
+        assert!(settings.diagnostic_logging);
         assert_eq!(settings.tray_level_warning, 100, "1000 is clamped to 100");
         assert_eq!(settings.tray_level_danger, 0);
         assert_eq!(settings.tray_action_dc, TrayAction::TaskManager);
@@ -282,6 +284,7 @@ CheckUpdatesPeriod = 48
         let text = "\
 [memreduct]
 Language=Русский
+DiagnosticLogging=true
 AutoreductEnable=true
 AutoreductValue=75
 AutoreductIntervalEnable=1
@@ -309,12 +312,32 @@ TrayActionDc=2
 
         let settings = &from_utf16.settings;
         assert_eq!(settings.language.as_deref(), Some("Русский"));
+        assert!(settings.diagnostic_logging);
+        assert!(!settings.log_clean_results);
         assert!(settings.autoreduct_enable);
         assert_eq!(settings.autoreduct_value, 75);
         assert!(settings.autoreduct_interval_enable);
         assert_eq!(settings.autoreduct_interval_value, 90);
         assert_eq!(settings.tray_level_danger, 80);
         assert_eq!(settings.tray_action_dc, TrayAction::TaskManager);
+    }
+
+    #[test]
+    fn diagnostics_require_a_separate_explicit_opt_in_in_the_first_profile_section() {
+        let legacy = read_text("[memreduct]\nLogCleanResults=1\n");
+        assert!(legacy.settings.log_clean_results);
+        assert!(!legacy.settings.diagnostic_logging);
+        for value in ["", "false", "0", "2", "-1", "yes", "1 ; comment"] {
+            let profile = format!(
+                "[memreduct]\nDiagnosticLogging={value}\ndiagnosticlogging=1\n[memreduct]\nDiagnosticLogging=1\n"
+            );
+            let read = read_text(&profile);
+            assert!(read.profile_loaded());
+            assert!(!read.settings.diagnostic_logging, "unexpected opt-in for {value:?}");
+        }
+        let explicit = read_text("[MEMREDUCT]\n DIAGNOSTICLOGGING = TrUe \nLogCleanResults=0\n");
+        assert!(explicit.settings.diagnostic_logging);
+        assert!(!explicit.settings.log_clean_results);
     }
 
     #[test]

@@ -6,6 +6,12 @@
     Russian and Arabic. -SnapshotDirectory captures only the owned windows
     using PrintWindow. Use an ordinary interactive desktop with the preview
     slot free. No admin action, autostart button or cleanup command is used.
+    -Plan runs a separate, read-only scenario on three synthetic profiles
+    through test-rust-uia-isolated.ps1 on a named test desktop only.
+    It opens only the verified plan button and dismisses its dialog with Esc.
+    -Diagnostics uses the isolated desktop and a fresh portable profile to
+    verify logging through Apply, cancellation, language changes and restarts.
+    The report records comparisons and the validated event without file paths.
 #>
 [CmdletBinding()]
 param(
@@ -13,12 +19,19 @@ param(
     [string]$Repo = (Split-Path -Parent $PSScriptRoot),
     [switch]$SwitchLanguage,
     [switch]$Keyboard,
+    [switch]$Plan,
+    [switch]$Diagnostics,
     [string]$SnapshotDirectory,
     [ValidatePattern('^MemReductUIA-[a-f0-9]{32}$')][string]$ExpectedDesktop,
     [string]$ReportPath
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($Plan -and ($Keyboard -or $SwitchLanguage)) { throw 'Use -Plan separately from the settings tests' }
+if ($Plan -and !$ExpectedDesktop) { throw 'Use test-rust-uia-isolated.ps1 -Plan on a separate test desktop' }
+if ($Diagnostics -and ($Plan -or $Keyboard -or $SwitchLanguage -or $SnapshotDirectory -or !$ExpectedDesktop)) {
+    throw 'Use test-rust-uia-isolated.ps1 -Diagnostics as a separate test'
+}
 . (Join-Path $PSScriptRoot 'gui-desktop-probes.ps1')
 . (Join-Path $PSScriptRoot 'memreduct-paths.ps1')
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
@@ -43,13 +56,17 @@ public static class PreviewInput {
     [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint threadId);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
     static extern bool GetUserObjectInformationW(IntPtr handle, int index, StringBuilder value, uint bytes, out uint size);
-    public static bool OnDesktop(IntPtr hwnd, int pid, string expected) {
+    static bool ThreadDesktopIs(uint threadId, string expected) {
         var buffer = new StringBuilder(128);
-        return GetUserObjectInformationW(GetThreadDesktop(Thread(hwnd,pid)),2,buffer,256,out _) &&
+        return GetUserObjectInformationW(GetThreadDesktop(threadId),2,buffer,256,out _) &&
             String.Equals(buffer.ToString(),expected,StringComparison.OrdinalIgnoreCase);
     }
+    public static bool OnDesktop(IntPtr hwnd, int pid, string expected) =>
+        ThreadDesktopIs(Thread(hwnd,pid),expected);
+    public static bool OnTestDesktop(string expected) => ThreadDesktopIs(GetCurrentThreadId(),expected);
     [DllImport("user32.dll", EntryPoint="GetWindowLongW")]
     static extern int GetWindowLong(IntPtr hwnd, int index);
     [DllImport("user32.dll")] static extern uint MapVirtualKeyW(uint code, uint kind);
@@ -65,6 +82,16 @@ public static class PreviewInput {
         return tid;
     }
     public static bool Rtl(IntPtr hwnd) => (GetWindowLong(hwnd, -20) & 0x00402000) == 0x00402000;
+    public static bool LayoutRtl(IntPtr hwnd) => (GetWindowLong(hwnd, -20) & 0x00400000) != 0;
+    public static bool TabStop(IntPtr hwnd) => (GetWindowLong(hwnd, -16) & 0x00010000) != 0;
+    public static void OpenPlan(IntPtr parent, IntPtr button, int pid, string expected) {
+        if (Thread(parent, pid) != Thread(button, pid) || GetDlgCtrlID(button) != 203 ||
+            Text(parent, pid) != "Mem Reduct (Rust Preview)" || Text(button, pid) != expected ||
+            (expected != "Cleanup plan" && expected != "План очистки"))
+            throw new InvalidOperationException("Not the expected plan button");
+        // BM_CLICK must be posted: the button opens a modal dialog.
+        if (!PostMessageW(button, 0x00F5, UIntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
+    }
     public static IntPtr Focus(IntPtr parent, int pid) {
         var info = new GuiInfo { size = Marshal.SizeOf<GuiInfo>() };
         if (!GetGUIThreadInfo(Thread(parent, pid), ref info)) throw new Win32Exception();
@@ -342,7 +369,7 @@ function Save-PreviewWindow([IntPtr]$Window, [string]$Name) {
             } finally { $graphics.Dispose() }
             # PrintWindow emits the entire RTL device surface in reverse order,
             # including the system caption. Normalize the capture's scan direction.
-            if ([PreviewInput]::Rtl($Window)) { $bitmap.RotateFlip([Drawing.RotateFlipType]::RotateNoneFlipX) }
+            if ([PreviewInput]::LayoutRtl($Window)) { $bitmap.RotateFlip([Drawing.RotateFlipType]::RotateNoneFlipX) }
             $bitmap.Save((Join-Path $SnapshotDirectory "$Name.png"), [Drawing.Imaging.ImageFormat]::Png)
         } finally { $bitmap.Dispose() }
     } finally { $null = [PreviewCapture]::SetThreadDpiAwarenessContext($previous) }
@@ -384,15 +411,25 @@ if (!$ReportPath) { $ReportPath = Join-Path $root 'uia.json' }
 $ReportPath = Get-MrCanonicalPath $ReportPath
 if (-not (Test-MrChildPath $ReportPath $temp) -or (Test-Path -LiteralPath $ReportPath) -or
     [IO.Path]::GetExtension($ReportPath) -ine '.json') { throw 'ReportPath must name a new JSON file under TEMP' }
-if ([MemReductDesktopTest]::IsElevated([Diagnostics.Process]::GetCurrentProcess().SafeHandle)) {
-    throw 'UI Automation checks require an ordinary token'
+function Assert-PreviewPreflight {
+    if (($Plan -or $Diagnostics) -and ![PreviewInput]::OnTestDesktop($ExpectedDesktop)) {
+        throw 'UI Automation worker is not on the expected test desktop'
+    }
+    if ([MemReductDesktopTest]::IsElevated([Diagnostics.Process]::GetCurrentProcess().SafeHandle)) {
+        throw 'UI Automation checks require an ordinary token'
+    }
+    $mutex = $null
+    try {
+        if ([Threading.Mutex]::TryOpenExisting('Local\MemReduct.RsGui.Preview.Instance.v1', [ref]$mutex) -or
+            [MemReductDesktopTest]::FindWindow(0, [IntPtr]::Zero) -ne [IntPtr]::Zero) {
+            if ($Plan -or $Diagnostics) { $report.status = 'blocked' }
+            throw 'Preview slot occupied'
+        }
+    } finally { if ($null -ne $mutex) { $mutex.Dispose() } }
 }
-$mutex = $null
-try {
-    if ([Threading.Mutex]::TryOpenExisting('Local\MemReduct.RsGui.Preview.Instance.v1', [ref]$mutex) -or
-        [MemReductDesktopTest]::FindWindow(0, [IntPtr]::Zero) -ne [IntPtr]::Zero) { throw 'Preview slot occupied' }
-} finally { if ($null -ne $mutex) { $mutex.Dispose() } }
 $exePath = Get-MrCanonicalPath $Exe
+if (($Plan -or $Diagnostics) -and (!(Test-MrChildPath $exePath $temp) -or
+    (Split-Path -Leaf $exePath) -ine 'memreduct-rs-gui.exe')) { throw 'Expected a TEMP preview for this isolated test' }
 $testExe = Join-Path $root 'memreduct-rs-gui.exe'
 $catalog = Join-Path $Repo 'bin\memreduct.lng'
 $profileFile = Join-Path $root 'memreduct-rs-preview.ini'
@@ -402,26 +439,44 @@ $report = [ordered]@{
     keyboard=[Collections.Generic.List[object]]::new(); passed=$false; error=$null
 }
 $process = $null
-try {
-    $null = New-Item -ItemType Directory -Path $root
-    Copy-Item -LiteralPath $exePath -Destination $testExe
-    Copy-Item -LiteralPath $catalog -Destination (Join-Path $root 'memreduct.lng')
-    Assert-Equal (Get-FileHash -LiteralPath $testExe).Hash $report.exeSha256 'EXE hash'
-    [IO.File]::WriteAllText((Join-Path $root 'portable.dat'), 'MemReduct.RustPreview.Profile.v1', [Text.Encoding]::ASCII)
+if ($Diagnostics) {
+    $report.schema = 'memreduct-diagnostics-uia/1'
+    $report.status = 'failed'
+    $report.stage = 'prepare'
+    $report.guiLaunched = $false
+    $report.isolatedDesktop = $false
+    $report.launches = 0
+    $report.exits = 0
+    $report.checks = [ordered]@{}
+    $report.controls = [Collections.Generic.List[object]]::new()
+    $diagnosticFile = [IO.Path]::ChangeExtension($profileFile, 'diagnostics.jsonl')
+}
+function Start-PreviewFixture([string]$Language, [string]$Mask) {
     [IO.File]::WriteAllLines($profileFile, @(
-        '[memreduct]', 'Language=English', 'IsStartMinimized=0', 'AlwaysOnTop=0',
+        '[memreduct]', "Language=$Language", 'IsStartMinimized=0', 'AlwaysOnTop=0',
         'AutoreductEnable=0', 'AutoreductValue=90','AutoreductIntervalEnable=0',
-        'AutoreductIntervalValue=30','ReductMask2=0x81','IsAllowStandbyListCleanup=0',
+        'AutoreductIntervalValue=30',"ReductMask2=$Mask",'IsAllowStandbyListCleanup=0',
         'HotkeyCleanEnable=0','HotkeyClean=624','IsLoadOnStartup=0','CheckUpdatesPeriod=0'
     ))
+    $script:initialHash = (Get-FileHash -LiteralPath $profileFile).Hash
+    Start-PreviewProcess
+}
+
+# Used directly for restarts so the application must reload the actual saved INI.
+function Start-PreviewProcess {
+    Assert-Equal (Get-FileHash -LiteralPath $testExe).Hash $report.exeSha256 'EXE hash'
     $options = [Diagnostics.ProcessStartInfo]::new($testExe)
     $options.UseShellExecute = $false
     $options.WorkingDirectory = $root
     $options.Environment['APPDATA'] = Join-Path $root 'roaming'
     $options.Environment['LOCALAPPDATA'] = Join-Path $root 'local'
-    $process = [Diagnostics.Process]::Start($options)
+    # Recheck the slot immediately before each launch, including language
+    # changes. Another process can start after a previous case has exited.
+    Assert-PreviewPreflight
+    $script:process = [Diagnostics.Process]::Start($options)
+    if ($Plan -or $Diagnostics) { $report.guiLaunched = $true }
     if ([MemReductDesktopTest]::IsElevated($process.SafeHandle)) { throw 'Unexpected elevated preview' }
-    $main = Wait-For 'main window' {
+    $script:main = Wait-For 'main window' {
         $window = [MemReductDesktopTest]::FindWindow($process.Id, [IntPtr]::Zero)
         if ([MemReductDesktopTest]::IsWindowVisible($window)) { $window }
     }
@@ -429,6 +484,272 @@ try {
         $report.isolatedDesktop = [PreviewInput]::OnDesktop($main, $process.Id, $ExpectedDesktop)
         if (!$report.isolatedDesktop) { throw 'Preview is not on the isolated test desktop' }
     }
+    if ($Diagnostics) { $report.launches++ }
+}
+
+function Stop-PreviewFixture {
+    [MemReductDesktopTest]::Post($main, 0x111, 171, $process.Id)
+    if (!$process.WaitForExit(7000) -or $process.ExitCode -ne 0) { throw 'Preview did not exit normally' }
+    $process.Dispose()
+    $script:process = $null
+    if ($Diagnostics) { $report.exits++ }
+}
+
+function Assert-DiagnosticCheck([string]$Name, [bool]$Passed) {
+    $report.checks[$Name] = $Passed
+    if (!$Passed) { throw "Diagnostic check failed: $Name" }
+}
+
+function Test-DiagnosticControls([string]$Language, [int]$ExpectedState) {
+    Select-Page 4
+    $toggle = Get-Control 'Button' 2336
+    $path = Get-Control 'Edit' 2337
+    $caption = if ($Language -ceq 'Русский') { 'Вести подробный журнал диагностики (до 1 МиБ)' }
+               else { 'Record detailed diagnostics (up to 1 MiB)' }
+    $pathName = if ($Language -ceq 'Русский') { 'Путь к журналу диагностики' } else { 'Diagnostic log path' }
+    $edit = [Windows.Automation.AutomationElement]::FromHandle($path)
+    $value = $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current
+    $state = [MemReductDesktopTest]::Send($toggle, 0xf0, 0, $process.Id)
+    $observation = [ordered]@{
+        stage=$report.stage; language=$Language; tab=5; toggleId=2336; pathId=2337
+        visible=([MemReductDesktopTest]::IsWindowVisible($toggle) -and [MemReductDesktopTest]::IsWindowVisible($path))
+        localized=([PreviewInput]::Text($toggle, $process.Id) -ceq $caption -and $edit.Current.Name -ceq $pathName)
+        pathMatches=([PreviewInput]::Text($path, $process.Id) -ieq $diagnosticFile -and $value.Value -ieq $diagnosticFile)
+        readOnly=$value.IsReadOnly; focusable=$edit.Current.IsKeyboardFocusable
+        checked=$state; expected=$ExpectedState
+        legacyChecked=[MemReductDesktopTest]::Send((Get-Control 'Button' 2335), 0xf0, 0, $process.Id)
+    }
+    $report.controls.Add($observation)
+    Assert-DiagnosticCheck "controls_$($report.stage)" ($observation.visible -and $observation.localized -and
+        $observation.pathMatches -and $observation.readOnly -and $observation.focusable -and
+        $observation.checked -eq $ExpectedState -and $observation.legacyChecked -eq 0)
+}
+
+function Switch-DiagnosticCheckbox([int]$ExpectedState) {
+    $toggle = Get-Control 'Button' 2336
+    # BM_CLICK only on the newly identified checkbox owned by the fixture.
+    $null = [MemReductDesktopTest]::Send($toggle, 0xf5, 0, $process.Id)
+    Assert-Equal ([MemReductDesktopTest]::Send($toggle, 0xf0, 0, $process.Id)) $ExpectedState 'Draft logging state'
+}
+
+function Submit-DiagnosticSettings([int]$ExpectedState) {
+    $apply = Get-Control 'Button' 201
+    $null = [MemReductDesktopTest]::SendAndWait($settings, 0x111, 201, $process.Id, $apply, 10000)
+    $keys = @([IO.File]::ReadAllLines($profileFile) -imatch '^DiagnosticLogging=')
+    Assert-DiagnosticCheck "profile_$($report.stage)" ($keys.Count -eq 1 -and $keys[0] -ceq "DiagnosticLogging=$ExpectedState")
+}
+
+function Test-DiagnosticSettings {
+    $report.stage = 'initial'
+    Start-PreviewFixture 'English' '0x01'
+    $original = [IO.File]::ReadAllLines($profileFile)
+    Open-Settings
+    Test-DiagnosticControls 'English' 0
+    Assert-DiagnosticCheck 'absentByDefault' (!(Test-Path -LiteralPath $diagnosticFile))
+
+    $report.stage = 'cancel'
+    Switch-DiagnosticCheckbox 1
+    Close-Settings
+    Assert-DiagnosticCheck 'cancelUnchanged' (!(Test-Path -LiteralPath $diagnosticFile) -and
+        (Get-FileHash -LiteralPath $profileFile).Hash -ceq $initialHash)
+    Open-Settings
+    Test-DiagnosticControls 'English' 0
+
+    $report.stage = 'enable'
+    Switch-DiagnosticCheckbox 1
+    $before = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    Submit-DiagnosticSettings 1
+    $after = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $lines = [IO.File]::ReadAllLines($diagnosticFile, [Text.UTF8Encoding]::new($false, $true))
+    Assert-DiagnosticCheck 'oneLine' ($lines.Length -eq 1)
+    $entry = $lines[0] | ConvertFrom-Json -AsHashtable
+    Assert-DiagnosticCheck 'enabledEvent' (($entry.Keys | Sort-Object) -join ',' -ceq 'event,schema,unix_ms,version' -and
+        $entry.schema -is [long] -and $entry.schema -eq 1 -and $entry.event -ceq 'diagnostic_enabled' -and
+        $entry.unix_ms -is [long] -and $entry.unix_ms -ge $before -and $entry.unix_ms -le $after -and
+        $entry.version -cmatch '^\d+\.\d+\.\d+[-+.a-zA-Z0-9]*$')
+    $logHash = (Get-FileHash -LiteralPath $diagnosticFile).Hash
+    $report.event = [ordered]@{
+        schema=$entry.schema; event=$entry.event; unix_ms=$entry.unix_ms; version=$entry.version
+        beforeMs=$before; afterMs=$after; lines=$lines.Length; sha256=$logHash
+    }
+    $saved = [IO.File]::ReadAllLines($profileFile) -inotmatch '^DiagnosticLogging='
+    Assert-DiagnosticCheck 'onlyDiagnosticFlagChanged' (($saved -join "`n") -ceq ($original -join "`n"))
+
+    $report.stage = 'repeat'
+    $enabledHash = (Get-FileHash -LiteralPath $profileFile).Hash
+    Submit-DiagnosticSettings 1
+    Assert-DiagnosticCheck 'repeatUnchanged' ((Get-FileHash -LiteralPath $diagnosticFile).Hash -ceq $logHash -and
+        (Get-FileHash -LiteralPath $profileFile).Hash -ceq $enabledHash)
+
+    $report.stage = 'language'
+    Set-Language 'Русский'
+    Test-DiagnosticControls 'Русский' 1
+    Assert-DiagnosticCheck 'languageUnchangedLog' ((Get-FileHash -LiteralPath $diagnosticFile).Hash -ceq $logHash)
+    Close-Settings
+    Stop-PreviewFixture
+
+    $report.stage = 'restartEnabled'
+    Start-PreviewProcess
+    Open-Settings
+    Test-DiagnosticControls 'Русский' 1
+    Assert-DiagnosticCheck 'restartUnchangedLog' ((Get-FileHash -LiteralPath $diagnosticFile).Hash -ceq $logHash)
+
+    $report.stage = 'disable'
+    Switch-DiagnosticCheckbox 0
+    Submit-DiagnosticSettings 0
+    Assert-DiagnosticCheck 'disablePreservesLog' ((Get-FileHash -LiteralPath $diagnosticFile).Hash -ceq $logHash)
+    Close-Settings
+    Stop-PreviewFixture
+
+    $report.stage = 'restartDisabled'
+    Start-PreviewProcess
+    Open-Settings
+    Test-DiagnosticControls 'Русский' 0
+    Close-Settings
+    Stop-PreviewFixture
+    Assert-DiagnosticCheck 'finalLogUnchanged' ((Get-FileHash -LiteralPath $diagnosticFile).Hash -ceq $logHash)
+    Assert-DiagnosticCheck 'noCleanupLog' (!(Test-Path -LiteralPath ([IO.Path]::ChangeExtension($profileFile, 'cleanup.log'))))
+    $report.stage = 'complete'
+    $report.status = 'passed'
+    $report.passed = $true
+}
+
+function Test-PlanDialog([string]$Language, [string]$Prefix, [string]$Mask, [string[]]$Expected) {
+    Start-PreviewFixture $Language $Mask
+    $title = if ($Language -ceq 'Русский') { 'План очистки' } else { 'Cleanup plan' }
+    $action = if ($Language -ceq 'Русский') { 'Запустить от администратора' } else { 'Run as administrator' }
+    $button = Wait-For "$Prefix plan button" {
+        $candidate = [MemReductDesktopTest]::FindControl($main, 'Button', 203)
+        if ([MemReductDesktopTest]::IsWindowVisible($candidate)) { $candidate }
+    }
+    Assert-Equal $button ([MemReductDesktopTest]::GetDlgItem($main, 203)) 'Direct child'
+    Assert-Equal ([PreviewInput]::GetDlgCtrlID($button)) 203 'Plan ID'
+    Assert-Equal ([PreviewInput]::Text($button, $process.Id)) $title 'Native plan button'
+    Assert-Equal ([PreviewInput]::Rtl($main)) ($Prefix -eq 'ar') 'Main window RTL'
+    if ($SnapshotDirectory) {
+        $null = Wait-For "$Prefix first dashboard reading" {
+            $commit = [MemReductDesktopTest]::GetDlgItem($main, 1141)
+            if ($commit -ne [IntPtr]::Zero) {
+                $reading = [PreviewInput]::Text($commit, $process.Id)
+                $reading -notin @('', 'Reading memory…', 'Читаем показатели памяти…')
+            }
+        }
+        Save-PreviewWindow $main "$Prefix-main"
+    }
+    $control = [Windows.Automation.AutomationElement]::FromHandle($button).Current
+    Assert-Equal $control.ProcessId $process.Id 'Plan button PID'
+    Assert-Equal $control.Name $title 'UIA plan button'
+    # Startup uses SW_SHOWNOACTIVATE. Also inspect the active window after
+    # cancellation, when the button must have real keyboard focus.
+    $initialFocusable = $control.IsKeyboardFocusable
+    Assert-Equal ([PreviewInput]::TabStop($button)) $true 'Plan button tab stop'
+    Assert-Equal $control.IsEnabled $true 'Plan button enabled'
+
+    # Never click any other control. In particular, do not invoke the action
+    # in the task dialog or send Enter, regardless of which element has focus.
+    if ($process.HasExited -or [MemReductDesktopTest]::IsElevated($process.SafeHandle)) {
+        throw 'An ordinary preview process is required'
+    }
+    [PreviewInput]::OpenPlan($main, $button, $process.Id, $title)
+    $dialog = Wait-For "$Prefix plan dialog" {
+        $owned = [MemReductDesktopTest]::FindOwnedDialog($process.Id, $main)
+        if ([MemReductDesktopTest]::IsWindowVisible($owned)) { $owned }
+    }
+    Assert-Equal ([PreviewInput]::Text($dialog, $process.Id)) 'Mem Reduct (Rust Preview)' 'Plan caption'
+    $focus = Wait-For "$Prefix plan focus" {
+        $focused = [PreviewInput]::Focus($dialog, $process.Id)
+        if ($focused -ne [IntPtr]::Zero) { $focused }
+    }
+    $rootElement = [Windows.Automation.AutomationElement]::FromHandle($dialog)
+    Assert-Equal $rootElement.Current.ProcessId $process.Id 'Plan dialog PID'
+    if ($SnapshotDirectory) { Save-PreviewWindow $dialog "$Prefix-plan" }
+    $items = $rootElement.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+    $names = [Collections.Generic.List[string]]::new()
+    $buttons = @{}
+    $elements = [Collections.Generic.List[string]]::new()
+    foreach ($item in $items) {
+        $current = $item.Current
+        $type = $current.ControlType.ProgrammaticName
+        $nativeId = if ($current.NativeWindowHandle) { [PreviewInput]::GetDlgCtrlID([IntPtr]$current.NativeWindowHandle) }
+        $elements.Add("$type/$($current.AutomationId)/$nativeId/off=$($current.IsOffscreen)/focus=$($current.HasKeyboardFocus)")
+        if ($current.ProcessId -ne $process.Id -or $current.IsOffscreen) { continue }
+        $names.Add($current.Name)
+        # On an isolated desktop DirectUI exposes its command HWNDs as
+        # Panes with a CommandButton_* ID, not native dialog control IDs.
+        if ($type -in @('ControlType.Button','ControlType.Pane') -and
+            $current.AutomationId -match '^CommandButton_(100|2)$') {
+            $buttons[[int]$Matches[1]] = $current
+        } elseif ($type -eq 'ControlType.Button' -and $current.NativeWindowHandle) {
+            $buttons[$nativeId] = $current
+        }
+    }
+    if (!$names.Contains($title)) { throw "Missing $Prefix task dialog instruction" }
+    $content = $names -join ' '
+    foreach ($fragment in $Expected) {
+        if (!$content.Contains($fragment)) { throw "Missing $Prefix plan text [$fragment]" }
+    }
+    if (!$buttons.ContainsKey(100) -or !$buttons.ContainsKey(2)) {
+        throw "Missing action or Cancel in plan dialog (UIA elements [$($elements -join ',')])"
+    }
+    Assert-Equal $buttons[100].Name $action 'Elevation action label'
+    $cancelHandle = [IntPtr]$buttons[2].NativeWindowHandle
+    $actionHandle = [IntPtr]$buttons[100].NativeWindowHandle
+    # DM_GETDEFID describes native dialog IDs. A DirectUI container can
+    # return IDOK even though neither command has that native ID. Verify
+    # the actual HWND in the preview thread's focus queue in either case.
+    $default = [MemReductDesktopTest]::Send($dialog, 0x400, 0, $process.Id)
+    $defaultId = if (($default -shr 16) -eq 0x534B) { $default -band 0xFFFF }
+    if ($cancelHandle -and [PreviewInput]::GetDlgCtrlID($cancelHandle) -eq 2 -and $null -ne $defaultId) {
+        Assert-Equal $defaultId 2 'Native default button'
+    }
+    $nativeFocus = [PreviewInput]::GetDlgCtrlID($focus)
+    if (!$buttons[2].HasKeyboardFocus -and $nativeFocus -ne 2 -and
+        ($focus -ne $cancelHandle -or $cancelHandle -eq $actionHandle)) {
+        throw "Cancel focus unverified (native ID $nativeFocus, default $default, action $($focus -eq $actionHandle), shared HWND $($actionHandle -eq $cancelHandle))"
+    }
+    $rtl = [PreviewInput]::LayoutRtl($dialog)
+    Assert-Equal $rtl ($Prefix -eq 'ar') 'Plan RTL'
+    Assert-Equal ([PreviewInput]::Focus($dialog, $process.Id)) $focus 'Plan focus before Escape'
+    [PreviewInput]::Key($focus, $process.Id, 0x1b)
+    $null = Wait-For "$Prefix plan dismissal" { ![MemReductDesktopTest]::IsWindowVisible($dialog) }
+    $null = Wait-For "$Prefix restored plan focus" { [PreviewInput]::Focus($main, $process.Id) -eq $button }
+    $afterEscape = [Windows.Automation.AutomationElement]::FromHandle($button).Current.IsKeyboardFocusable
+    $role = $control.ControlType.ProgrammaticName
+    Stop-PreviewFixture
+    Assert-Equal (Get-FileHash -LiteralPath $profileFile).Hash $initialHash 'Read-only plan profile'
+    $report.plans.Add([ordered]@{
+        language=$Language; mask=$Mask; planButton=203; actionButton=100; cancelFocused=$true
+        planRole=$role; initiallyFocusable=$initialFocusable; focusableAfterEscape=$afterEscape
+        nativeDefaultId=$defaultId; cancelHwndFocused=($focus -eq $cancelHandle)
+        escape=$true; focusReturned=$true; profileUnchanged=$true; rtl=$rtl
+    })
+    Write-Host "PASS $Prefix plan, Cancel focus, Escape and unchanged profile"
+}
+
+try {
+    $null = New-Item -ItemType Directory -Path $root
+    Copy-Item -LiteralPath $exePath -Destination $testExe
+    Copy-Item -LiteralPath $catalog -Destination (Join-Path $root 'memreduct.lng')
+    [IO.File]::WriteAllText((Join-Path $root 'portable.dat'), 'MemReduct.RustPreview.Profile.v1', [Text.Encoding]::ASCII)
+    if ($Diagnostics) {
+        Assert-DiagnosticCheck 'catalogMatches' ((Get-FileHash -LiteralPath (Join-Path $root 'memreduct.lng')).Hash -ceq $report.catalogSha256)
+        Test-DiagnosticSettings
+        return
+    }
+    if ($Plan) {
+        $report.schema = 'memreduct-plan-uia/1'
+        $report.status = 'failed'
+        $report.guiLaunched = $false
+        $report.isolatedDesktop = $false
+        $report.plans = [Collections.Generic.List[object]]::new()
+        Test-PlanDialog 'English' 'en' '0x80' @('Profile 0x80', '1 operation', 'Flushing volume buffers')
+        Test-PlanDialog 'Русский' 'ru' '0x100' @('Неизвестные биты 0x100', '0xE7', '6 операций', 'Подставлен набор по умолчанию', 'Сброс буферов томов')
+        Test-PlanDialog 'العربية' 'ar' '0xFF' @('Profile 0xFF', '8 operations', 'Flushing volume buffers', 'Windows may stop responding')
+        $report.status = 'passed'
+        $report.passed = $true
+        return
+    }
+    Start-PreviewFixture 'English' '0x81'
     Open-Settings
     Test-Names 'initial' 'English'
     Save-PreviewWindows 'en'
@@ -470,17 +791,20 @@ try {
         [Windows.Automation.Condition]::TrueCondition).Count
     if ($report.descendants -eq 0) { throw 'Empty Settings UIA tree' }
     Close-Settings
-    [MemReductDesktopTest]::Post($main, 0x111, 171, $process.Id)
-    if (!$process.WaitForExit(7000) -or $process.ExitCode -ne 0) { throw 'Preview did not exit normally' }
+    Stop-PreviewFixture
     $report.passed = $true
 } catch {
-    $report.error = $_.Exception.Message
+    # Diagnostic reports never serialize native error text or TEMP paths.
+    $report.error = if (!$Diagnostics) { $_.Exception.Message }
+                    elseif ($report.status -eq 'blocked') { 'Preview slot occupied' }
+                    else { "Failed at $($report.stage), line $($_.InvocationInfo.ScriptLineNumber) ($($_.Exception.GetType().Name))" }
     throw
 } finally {
     if ($null -ne $process) {
         if (!$process.HasExited) { $process.Kill(); $null = $process.WaitForExit(5000) }
         $process.Dispose()
     }
+    if ($Plan -and $report.Contains('plans')) { $report.completedCases = $report.plans.Count }
     $report | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath $ReportPath -Encoding utf8NoBOM
     Write-Host "UIA report $ReportPath"
 }

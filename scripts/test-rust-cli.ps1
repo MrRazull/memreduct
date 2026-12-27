@@ -22,15 +22,19 @@
     passes --clean/--clean:full only with --dry-run under a non-elevated token. It never requests
     UAC, never starts the GUI and never performs a real memory cleanup.
 
+    -PlanOnly runs just the nine portable preview plan cases on the standalone
+    CLI and emits a path-free JSON receipt. It cannot be combined with -Clean.
+
     Assertions are accumulated: every check is printed as [PASS] or [FAIL],
     all are still attempted where possible, and the script exits 1 if any
     check failed. A missing executable or an elevated -Clean run throws
     instead of being reported as an ordinary check.
 #>
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='Smoke')]
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [switch]$Clean,
+    [Parameter(ParameterSetName='Smoke')][switch]$Clean,
+    [Parameter(ParameterSetName='Plan')][switch]$PlanOnly,
     [int]$TimeoutMs = 30000
 )
 
@@ -68,7 +72,9 @@ if (Test-Path -LiteralPath $cargoToml -PathType Leaf) {
     }
 }
 
-Write-Host ("CLI smoke: exe={0}; elevated={1}; -Clean={2}" -f $exeFull, $elevatedAtStart, [bool]$Clean)
+if (!$PlanOnly) {
+    Write-Host ("CLI smoke: exe={0}; elevated={1}; -Clean={2}" -f $exeFull, $elevatedAtStart, [bool]$Clean)
+}
 
 $script:Checks = [System.Collections.Generic.List[object]]::new()
 $utf8Strict = [System.Text.UTF8Encoding]::new($false, $true)
@@ -180,6 +186,137 @@ function Test-MrIntegerValue {
         return ([double]$Value -eq [math]::Truncate([double]$Value))
     }
     return $false
+}
+
+function Remove-MrPlanFixture([string]$Directory, [string[]]$Files) {
+    # Windows can hold the recently executed image briefly after exit.
+    # Only delete our known files. Unexpected files must fail cleanup.
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        try {
+            foreach ($path in $Files) { [IO.File]::Delete($path) }
+            [IO.Directory]::Delete($Directory)
+            break
+        }
+        catch [IO.IOException], [UnauthorizedAccessException] {
+            if ($wait.ElapsedMilliseconds -ge 3000) { throw }
+            Start-Sleep -Milliseconds 50
+        }
+    } while ($true)
+}
+
+function Get-MrPlanSnapshot([string]$Directory) {
+    $hashes = [ordered]@{}
+    foreach ($item in (Get-ChildItem -LiteralPath $Directory -Force | Sort-Object Name)) {
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $item.Name -cnotin 'memreduct-rs.exe','portable.dat','memreduct-rs-preview.ini') {
+            throw 'Unexpected entry in portable plan fixture'
+        }
+        $hashes[$item.Name] = (Get-FileHash -LiteralPath $item.FullName).Hash.ToLowerInvariant()
+    }
+    return $hashes
+}
+
+function Read-MrPlanJson([string]$Json) {
+    # Keep a one-element array distinguishable from its enclosed plan.
+    $plan = ConvertFrom-Json -InputObject $Json -AsHashtable -NoEnumerate -ErrorAction Stop
+    if ($plan -isnot [Collections.IDictionary]) { throw 'Expected a single JSON plan object' }
+    return $plan
+}
+
+function Invoke-MrPreviewPlans {
+    # Reuse only the read-only TokenElevation probe. A restricted administrator
+    # can have an elevated token even when the Administrators role is disabled.
+    . "$PSScriptRoot/gui-desktop-probes.ps1"
+    $current = [Diagnostics.Process]::GetCurrentProcess()
+    try {
+        if ($elevatedAtStart -or [MemReductDesktopTest]::IsElevated($current.SafeHandle)) {
+            throw 'Portable plans require a non-elevated token'
+        }
+    } finally { $current.Dispose() }
+    $cliHash = (Get-FileHash -LiteralPath $exeFull).Hash.ToLowerInvariant()
+    $default = 'workingSet,systemFileCache,modifiedFileCache,standbyPriority0List,registryCache,combineMemoryLists'
+    $full = 'workingSet,systemFileCache,modifiedFileCache,modifiedPageList,standbyList,standbyPriority0List,registryCache,combineMemoryLists'
+    # ID, ReductMask2 text, configured, effective, unknown bits, fallback, ordered regions.
+    $cases = @(
+        @('profile-missing', $null, 0xE7, 0xE7, 0, $false, $default),
+        @('explicit-zero', '0', 0, 0xE7, 0, $true, $default),
+        @('empty-value', '', 0xE7, 0xE7, 0, $false, $default),
+        @('malformed-value', 'invalid', 0, 0xE7, 0, $true, $default),
+        @('only-unknown-bits', '0x100', 0x100, 0xE7, 0x100, $true, $default),
+        @('working-set-with-unknown-bit', '0x101', 0x101, 1, 0x100, $false, 'workingSet'),
+        @('standby-manual-with-auto-exclusion', '0x08', 8, 8, 0, $false, 'standbyList'),
+        @('volume-flush-only', '0x80', 0x80, 0x80, 0, $false, 'modifiedFileCache'),
+        @('full-overrides-profile', '1', 1, 0xFF, 0, $false, $full)
+    )
+    $pending = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    if ($cases.Count -ne 9) { throw 'Expected nine portable plan cases' }
+    foreach ($case in $cases) {
+        if ([string]::IsNullOrWhiteSpace($case[0]) -or !$pending.Add($case[0])) {
+            throw 'Missing or duplicate portable plan case ID'
+        }
+    }
+    $outcomes = @(foreach ($case in $cases) {
+        $id, $value, $configured, $effective, $unknown, $fallback, $regions = $case
+        $explicitFull = $id -ceq 'full-overrides-profile'
+        $command = if ($explicitFull) { '--clean:full' } else { '--clean' }
+        $flags = @($command, '--dry-run', '--json', '--portable')
+        $expected = [ordered]@{
+            command='clean-plan'; dryRun=$true; requestedMask=$(if ($explicitFull) { 255 } else { 0 })
+            configuredMask=$configured; effectiveMask=$effective; unknownBits=$unknown
+            zeroMaskFallback=$fallback; regions=@($regions -split ',')
+        }
+        $dir = Join-Path ([IO.Path]::GetTempPath()) ('memreduct-cli-plan-' + [guid]::NewGuid().ToString('N'))
+        $exeCopy = Join-Path $dir 'memreduct-rs.exe'
+        $ini = Join-Path $dir 'memreduct-rs-preview.ini'
+        $marker = Join-Path $dir 'portable.dat'
+        $null = New-Item -ItemType Directory -Path $dir
+        try {
+            [IO.File]::Copy($exeFull,$exeCopy)
+            [IO.File]::WriteAllText($marker,'MemReduct.RustPreview.Profile.v1',[Text.Encoding]::ASCII)
+            if ($null -ne $value) {
+                $text = "[memreduct]`r`nReductMask2=$value`r`n"
+                if ($id -ceq 'standby-manual-with-auto-exclusion') { $text += "IsAllowStandbyListCleanup=0`r`n" }
+                [IO.File]::WriteAllText($ini,$text,[Text.Encoding]::Unicode)
+            }
+            $before = Get-MrPlanSnapshot $dir
+            if ($before['memreduct-rs.exe'] -cne $cliHash -or (Test-MrElevated)) {
+                throw 'Unexpected CLI copy or elevated process'
+            }
+            $run = Invoke-MrCaptured -FilePath $exeCopy -Arguments $flags -TimeoutMilliseconds $TimeoutMs
+            $after = Get-MrPlanSnapshot $dir
+            if ($run.TimedOut -or $run.ExitCode -ne 0 -or !$run.StdoutValidUtf8 -or $run.StdoutHasBom -or
+                $run.StderrBytes.Length -or ($before | ConvertTo-Json -Compress) -cne ($after | ConvertTo-Json -Compress)) {
+                throw "Portable plan $id failed or changed files"
+            }
+            $actual = Read-MrPlanJson $run.Stdout
+            if ($actual.psbase.Count -ne $expected.Count) {
+                throw "Unexpected plan fields for $id"
+            }
+            foreach ($key in $expected.Keys) {
+                if ((ConvertTo-Json -InputObject $actual[$key] -Compress) -cne
+                    (ConvertTo-Json -InputObject $expected[$key] -Compress)) { throw "Unexpected $key for plan $id" }
+            }
+            [ordered]@{ case=$id; flags=$flags; result=$actual; filesUnchanged=$true; filesSha256=$before }
+        } finally { Remove-MrPlanFixture $dir @($exeCopy,$ini,$marker) }
+    })
+    # Missing and empty profiles legitimately have the same plan. Match by ID.
+    if ($outcomes.Count -ne $cases.Count) { throw 'Incomplete portable plan results' }
+    foreach ($outcome in $outcomes) {
+        if ($outcome -isnot [Collections.IDictionary] -or $outcome.result -isnot [Collections.IDictionary] -or
+            !$pending.Remove($outcome.case)) { throw 'Invalid, unexpected or duplicate portable plan result' }
+    }
+    [ordered]@{
+        cliSha256=$cliHash; scriptSha256=(Get-FileHash -LiteralPath $PSCommandPath).Hash.ToLowerInvariant()
+        osBuild=[Environment]::OSVersion.Version.Build; tokenIsAdministrator=$false; tokenElevated=$false
+        fixtureProfilesAreSynthetic=$true; outcomes=$outcomes
+    }
+}
+
+if ($PlanOnly) {
+    if ([IO.Path]::GetFileName($exeFull) -ine 'memreduct-rs.exe') { throw '-PlanOnly requires the standalone CLI' }
+    Invoke-MrPreviewPlans | ConvertTo-Json -Depth 7
+    exit 0
 }
 
 # ---- --help ---------------------------------------------------------------
@@ -518,7 +655,7 @@ else {
         $result = Invoke-MrCaptured -FilePath $planExe -Arguments @('/PoRtAbLe', '-clean', '--dry-run', '--json') -TimeoutMilliseconds $TimeoutMs
         $configuredPlanOk = $false
         try {
-            $plan = ConvertFrom-Json -InputObject $result.Stdout -AsHashtable
+            $plan = Read-MrPlanJson $result.Stdout
             $configuredPlanOk = -not $result.TimedOut -and $result.ExitCode -eq 0 -and
                 $result.StdoutValidUtf8 -and $result.Stderr.Length -eq 0 -and
                 $plan.command -ceq 'clean-plan' -and $plan.dryRun -eq $true -and
@@ -541,20 +678,11 @@ else {
         Add-MrCheck 'dry-run preserves both INI files' ($iniBefore -ceq $iniAfter)
     }
     finally {
-        # Windows can hold the recently executed image briefly after exit.
-        # Retry only our three files. Unexpected files must still fail cleanup.
-        $wait = [Diagnostics.Stopwatch]::StartNew()
-        do {
-            try {
-                foreach ($path in $planExe, $pilotIni, $previewIni) { [IO.File]::Delete($path) }
-                [IO.Directory]::Delete($planDirectory)
-                break
-            }
-            catch [IO.IOException], [UnauthorizedAccessException] {
-                if ($wait.ElapsedMilliseconds -ge 3000) { throw }
-                Start-Sleep -Milliseconds 50
-            }
-        } while ($true)
+        Remove-MrPlanFixture $planDirectory @($planExe,$pilotIni,$previewIni)
+    }
+    if (!$isDesktopExe) {
+        $plans = Invoke-MrPreviewPlans
+        Add-MrCheck 'portable preview: nine read-only JSON plans' ($plans.outcomes.Count -eq 9)
     }
 }
 

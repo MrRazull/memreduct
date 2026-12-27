@@ -3,14 +3,21 @@
     Run only the UI Automation fixture on a separate Win32 desktop under the
     caller's ordinary token. Never switch the user's input desktop. Explorer,
     real foreground navigation and tray tests belong to separate probes.
+    -Plan selects the read-only plan and Escape checks instead of Settings.
+    -Diagnostics checks the logging flag and JSONL output on a temporary
+    portable profile, with no keyboard injection or cleanup operations.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [Parameter(Mandatory)][string]$ReportPath
+    [Parameter(Mandatory)][string]$ReportPath,
+    [switch]$Plan,
+    [switch]$Diagnostics,
+    [string]$SnapshotDirectory
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($Diagnostics -and ($Plan -or $SnapshotDirectory)) { throw 'Use -Diagnostics as a separate test without snapshots' }
 . (Join-Path $PSScriptRoot 'memreduct-paths.ps1')
 $exePath = Get-MrCanonicalPath $Exe
 $outputPath = Get-MrCanonicalPath $ReportPath
@@ -20,11 +27,38 @@ if (!$IsWindows -or !(Test-MrChildPath $exePath $temp) -or
     !(Test-Path -LiteralPath $exePath -PathType Leaf) -or
     !(Test-MrChildPath $outputPath $temp) -or (Test-Path -LiteralPath $outputPath) -or
     [IO.Path]::GetExtension($outputPath) -ine '.json') { throw 'Expected a TEMP preview and a new TEMP JSON report' }
+if ($SnapshotDirectory) {
+    $SnapshotDirectory = (Get-MrCanonicalPath $SnapshotDirectory).TrimEnd([IO.Path]::DirectorySeparatorChar)
+    if (!(Test-MrChildPath $SnapshotDirectory $temp) -or (Test-Path -LiteralPath $SnapshotDirectory)) {
+        throw 'Snapshots require a fresh directory under TEMP'
+    }
+}
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 try {
     if ($identity.IsSystem -or ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'An ordinary user is required' }
 } finally { $identity.Dispose() }
+
+# A separate desktop shares the logon session's Local namespace. Do not let
+# this probe activate a user's existing preview. The worker checks again
+# before each launch, in case another instance starts in between.
+if ($Plan -or $Diagnostics) {
+    $slot = $null
+    try {
+        if ([Threading.Mutex]::TryOpenExisting('Local\MemReduct.RsGui.Preview.Instance.v1', [ref]$slot)) {
+            $blocked = [ordered]@{
+                schema=if ($Diagnostics) { 'memreduct-diagnostics-uia/1' } else { 'memreduct-plan-uia/1' }
+                status='blocked'; passed=$false
+                exeSha256=(Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash
+                guiLaunched=$false; isolatedDesktop=$false; error='Preview slot occupied'
+            }
+            if ($Plan) { $blocked.plans = @(); $blocked.completedCases = 0 }
+            else { $blocked.controls = @(); $blocked.launches = 0; $blocked.exits = 0 }
+            $blocked | ConvertTo-Json | Set-Content -LiteralPath $outputPath -Encoding utf8NoBOM
+            throw "Preview slot occupied. No GUI launched. Report: $outputPath"
+        }
+    } finally { if ($null -ne $slot) { $slot.Dispose() } }
+}
 
 if (!('MrUiaTestDesktop' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -52,13 +86,15 @@ public static class MrUiaTestDesktop {
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
     [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h,uint ms);
     [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr h,out uint code);
-    public static int Check(string shell,string scripts,string gui,string report) {
+    public static int Check(string shell,string scripts,string gui,string report,bool plan,bool diagnostics,string snapshots) {
         string desktop="MemReductUIA-"+Guid.NewGuid().ToString("N");
         string script=System.IO.Path.Combine(scripts,"test-rust-uia.ps1");
-        foreach(string value in new[]{shell,script,gui,report})
+        foreach(string value in new[]{shell,script,gui,report,snapshots})
             if (value.Contains("\"")) throw new ArgumentException("Unexpected quote in file name");
         var command=new StringBuilder("\""+shell+"\" -NoLogo -NoProfile -NonInteractive -File \""+
-            script+"\" -Exe \""+gui+"\" -ReportPath \""+report+"\" -SwitchLanguage -ExpectedDesktop "+desktop);
+            script+"\" -Exe \""+gui+"\" -ReportPath \""+report+"\" "+(plan?"-Plan":diagnostics?"-Diagnostics":"-SwitchLanguage")+
+            " -ExpectedDesktop "+desktop);
+        if (snapshots.Length != 0) command.Append(" -SnapshotDirectory \""+snapshots+"\"");
         // DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_WRITEOBJECTS.
         IntPtr desk=CreateDesktopW(desktop,IntPtr.Zero,IntPtr.Zero,0,0x83,IntPtr.Zero);
         if(desk==IntPtr.Zero) throw new Win32Exception();
@@ -88,13 +124,53 @@ public static class MrUiaTestDesktop {
 }
 '@
 }
-$exitCode = [MrUiaTestDesktop]::Check((Join-Path $PSHOME 'pwsh.exe'),$PSScriptRoot,$exePath,$outputPath)
+$exitCode = [MrUiaTestDesktop]::Check((Join-Path $PSHOME 'pwsh.exe'),$PSScriptRoot,$exePath,$outputPath,
+    [bool]$Plan,[bool]$Diagnostics,[string]$SnapshotDirectory)
 if (!(Test-Path -LiteralPath $outputPath)) { throw "No UIA report (exit $exitCode)" }
 $result = Get-Content -Raw -LiteralPath $outputPath | ConvertFrom-Json
-if ($exitCode -or !$result.passed -or !$result.isolatedDesktop -or !$result.immediateEdit.native -or
-    !$result.immediateEdit.automation -or $result.fields.Count -ne 20 -or
+if ($exitCode -or !$result.passed -or !$result.isolatedDesktop -or
     $result.exeSha256 -ine (Get-FileHash -LiteralPath $exePath).Hash) {
     throw "UIA verification failed (exit $exitCode): $($result.error)"
+}
+if ($Diagnostics) {
+    if ($result.schema -cne 'memreduct-diagnostics-uia/1' -or $result.status -cne 'passed' -or !$result.guiLaunched -or
+        $result.launches -ne 3 -or $result.exits -ne 3 -or $result.controls.Count -ne 5 -or
+        ($result.controls.language -join ',') -cne 'English,English,Русский,Русский,Русский' -or
+        ($result.controls.checked -join ',') -cne '0,0,1,1,0' -or
+        $result.event.schema -ne 1 -or $result.event.event -cne 'diagnostic_enabled' -or $result.event.lines -ne 1) {
+        throw 'Incomplete diagnostic logging verification'
+    }
+    foreach ($name in @(
+        'catalogMatches', 'absentByDefault', 'cancelUnchanged', 'profile_enable', 'oneLine', 'enabledEvent',
+        'onlyDiagnosticFlagChanged', 'profile_repeat', 'repeatUnchanged', 'languageUnchangedLog',
+        'restartUnchangedLog', 'profile_disable', 'disablePreservesLog', 'finalLogUnchanged', 'noCleanupLog'
+    )) {
+        if ($result.checks.$name -ne $true) { throw "Missing or failed diagnostic check $name" }
+    }
+    foreach ($row in $result.controls) {
+        if ($row.tab -ne 5 -or $row.toggleId -ne 2336 -or $row.pathId -ne 2337 -or !$row.visible -or
+            !$row.localized -or !$row.pathMatches -or !$row.readOnly -or !$row.focusable -or $row.legacyChecked -ne 0) {
+            throw 'Unexpected diagnostics controls'
+        }
+    }
+    Write-Host "PASS isolated diagnostics UIA, English and Russian, 3 launches and one JSONL event. Report: $outputPath"
+    exit 0
+}
+if ($Plan) {
+    if ($result.schema -ne 'memreduct-plan-uia/1' -or $result.status -ne 'passed' -or !$result.guiLaunched -or
+        $result.completedCases -ne 3 -or ($result.plans.language -join ',') -cne 'English,Русский,العربية') {
+        throw 'Missing plan languages'
+    }
+    foreach ($case in $result.plans) {
+        if ($case.planButton -ne 203 -or $case.actionButton -ne 100 -or !$case.cancelFocused -or
+            !$case.escape -or !$case.focusReturned -or !$case.profileUnchanged -or
+            $case.rtl -ne ($case.language -ceq 'العربية')) { throw 'Incomplete plan verification' }
+    }
+    Write-Host "PASS isolated plan UIA, English, Russian and Arabic. Report: $outputPath"
+    exit 0
+}
+if (!$result.immediateEdit.native -or !$result.immediateEdit.automation -or $result.fields.Count -ne 20) {
+    throw 'Incomplete Settings verification'
 }
 Write-Host "PASS isolated UIA, 20 visible field observations and direct native/UIA readback. Report: $outputPath"
 exit 0

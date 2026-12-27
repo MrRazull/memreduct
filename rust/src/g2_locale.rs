@@ -682,6 +682,13 @@ pub(crate) enum PreviewText {
     Peak,
     OfPeak,
     Elevate,
+    ElevationPlan,
+    ReviewPlan,
+    ConfirmCleanup,
+    PlanFailed,
+    Details,
+    CleanupResult,
+    ResultSaveFailed,
     NeedsAdministrator,
     Apply,
     EnableAutostart,
@@ -697,12 +704,16 @@ pub(crate) enum PreviewText {
     Cleaning,
     CleanupLocked,
     CheckCleanupAccess,
-    CleanupUnmeasured,
     CleanupUnavailable,
     CleanupMenuFailed,
     CleanupHistoryReadFailed,
     CleanupHistoryWriteFailed,
     CleanupLogWriteFailed,
+    Logs,
+    DiagnosticLogging,
+    DiagnosticPath,
+    DiagnosticWriteFailed,
+    DiagnosticFull,
     ElevationCancelled,
     ElevationFailed,
     ManualStartFailed,
@@ -729,6 +740,19 @@ impl PreviewText {
             Peak => ("Peak", "Пик"),
             OfPeak => ("of peak", "от пика"),
             Elevate => ("Run as administrator", "Запустить от администратора"),
+            ElevationPlan => (
+                "After Windows asks for permission, review the plan again before starting cleanup.",
+                "После запроса прав ещё раз проверьте план и подтвердите очистку.",
+            ),
+            ReviewPlan => (
+                "The profile was reloaded. Check the areas before starting cleanup.",
+                "Профиль загружен заново. Проверьте список перед очисткой.",
+            ),
+            ConfirmCleanup => ("Start cleanup", "Начать очистку"),
+            PlanFailed => ("Cannot display the cleanup plan", "Не удалось показать план очистки"),
+            Details => ("Details", "Подробнее"),
+            CleanupResult => ("Cleanup result", "Результат очистки"),
+            ResultSaveFailed => ("Save failed", "Сбой записи"),
             NeedsAdministrator => (
                 "Administrator rights are needed to clean memory.",
                 "Для очистки памяти нужны права администратора.",
@@ -759,10 +783,6 @@ impl PreviewText {
                 "Check the Windows token and cleanup lock.",
                 "Проверьте права в Windows и блокировку очистки.",
             ),
-            CleanupUnmeasured => (
-                "Cleanup completed. Memory change is unavailable.",
-                "Очистка завершена. Не удалось измерить изменение объёма памяти.",
-            ),
             CleanupUnavailable => (
                 "Cleanup is unavailable in this session. Check the preview profile and restart.",
                 "Очистка недоступна. Проверьте профиль и перезапустите Mem Reduct.",
@@ -771,6 +791,17 @@ impl PreviewText {
             CleanupHistoryReadFailed => ("Cannot read cleanup history", "Не удалось прочитать историю очистки"),
             CleanupHistoryWriteFailed => ("Cleanup history could not be saved", "Не удалось сохранить историю очистки"),
             CleanupLogWriteFailed => ("Cleanup log could not be written", "Не удалось записать журнал очистки"),
+            Logs => ("Logs", "Журналы"),
+            DiagnosticLogging => (
+                "Record detailed diagnostics (up to 1 MiB)",
+                "Вести подробный журнал диагностики (до 1 МиБ)",
+            ),
+            DiagnosticPath => ("Diagnostic log path", "Путь к журналу диагностики"),
+            DiagnosticWriteFailed => ("Could not write the diagnostic log", "Не удалось записать журнал диагностики"),
+            DiagnosticFull => (
+                "The 1 MiB limit was reached. Move the diagnostic log",
+                "Достигнут предел 1 МиБ. Перенесите журнал диагностики",
+            ),
             ElevationCancelled => ("The elevation request was cancelled.", "Запуск от имени администратора отменён."),
             ElevationFailed => ("Cannot start an elevated preview", "Не удалось запустить Mem Reduct от имени администратора"),
             ManualStartFailed => ("Cannot start cleanup", "Не удалось запустить очистку."),
@@ -801,17 +832,6 @@ impl PreviewText {
 
     pub(crate) fn append_error(self, labels: &Labels, text: &mut String, error: impl fmt::Display) {
         text.push_str(&format!(" {} ({error}).", self.get(labels)));
-    }
-}
-
-#[cfg(all(windows, feature = "gui"))]
-pub(crate) fn format_cleanup_incomplete(
-    labels: &Labels, succeeded: u32, failed: u32, skipped: u32, status: u32,
-) -> String {
-    if labels.language() == "Русский" {
-        format!("Очистка не завершена. Успешно {succeeded}, ошибок {failed}, пропущено {skipped}. NTSTATUS 0x{status:08X}.")
-    } else {
-        format!("Cleanup incomplete ({succeeded} succeeded, {failed} failed, {skipped} skipped, NTSTATUS 0x{status:08X}).")
     }
 }
 
@@ -1114,12 +1134,15 @@ impl TrayFont {
 /// C HOTKEY_CLASS encoding of Ctrl+F1.
 pub const DEFAULT_HOTKEY_CLEAN: u16 = 0x0270;
 
+/// Rust preview only. Independent of the legacy cleanup-results log.
+pub(crate) const KEY_DIAGNOSTIC_LOGGING: &str = "DiagnosticLogging";
+
 /// Typed G2 settings snapshot.
 ///
 /// Only keys needed by the G2 slice are represented. Each field is already
 /// clamped to its C range; no raw string and no status is stored.
 ///
-/// | field | C key in `[memreduct]` | default | normalization |
+/// | field | key in `[memreduct]` | default | normalization |
 /// |---|---|---|---|
 /// | `language` | `Language` | `None` (→ English) | trimmed; empty → `None` |
 /// | `autoreduct_enable` | `AutoreductEnable` | `false` | bool |
@@ -1132,6 +1155,7 @@ pub const DEFAULT_HOTKEY_CLEAN: u16 = 0x0270;
 /// | `is_notifications_sound` | `IsNotificationsSound` | `true` | bool |
 /// | `balloon_clean_results` | `BalloonCleanResults` | `true` | bool |
 /// | `log_clean_results` | `LogCleanResults` | `false` | bool |
+/// | `diagnostic_logging` | `DiagnosticLogging` (Rust only) | `false` | explicit 1/0 or true/false |
 /// | `tray_level_warning` | `TrayLevelWarning` | 70 | clamp 0..=100, percent |
 /// | `tray_level_danger` | `TrayLevelDanger` | 90 | clamp 0..=100, percent |
 /// | `tray_action_dc` | `TrayActionDc` | `ShowHide` | 0..=2, invalid keeps default |
@@ -1169,6 +1193,7 @@ pub struct G2Settings {
     pub is_notifications_sound: bool,
     pub balloon_clean_results: bool,
     pub log_clean_results: bool,
+    pub diagnostic_logging: bool,
     pub tray_level_warning: u8,
     pub tray_level_danger: u8,
     pub tray_action_dc: TrayAction,
@@ -1204,6 +1229,7 @@ impl Default for G2Settings {
             is_notifications_sound: true,
             balloon_clean_results: true,
             log_clean_results: false,
+            diagnostic_logging: false,
             tray_level_warning: DEFAULT_TRAY_LEVEL_WARNING,
             tray_level_danger: DEFAULT_TRAY_LEVEL_DANGER,
             tray_action_dc: TrayAction::ShowHide,
@@ -1303,6 +1329,14 @@ impl G2Settings {
             } else if key.eq_ignore_ascii_case("LogCleanResults") {
                 if let Some(parsed) = parse_setting_bool(value) {
                     self.log_clean_results = parsed;
+                }
+            } else if key.eq_ignore_ascii_case(KEY_DIAGNOSTIC_LOGGING) {
+                // Require an explicit opt-in rather than treating every
+                // nonzero integer as permission to write diagnostics.
+                if value == "1" || value.eq_ignore_ascii_case("true") {
+                    self.diagnostic_logging = true;
+                } else if value == "0" || value.eq_ignore_ascii_case("false") {
+                    self.diagnostic_logging = false;
                 }
             } else if key.eq_ignore_ascii_case("TrayLevelWarning") {
                 if let Some(parsed) = parse_setting_uint(value) {
@@ -1914,6 +1948,7 @@ mod tests {
         assert!(settings.is_notifications_sound);
         assert!(settings.balloon_clean_results);
         assert!(!settings.log_clean_results);
+        assert!(!settings.diagnostic_logging);
         assert_eq!(settings.tray_level_warning, 70);
         assert_eq!(settings.tray_level_danger, 90);
         assert_eq!(settings.tray_action_dc, TrayAction::ShowHide);
