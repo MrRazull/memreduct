@@ -416,8 +416,24 @@ function Save-PreviewWindows([string]$Prefix) {
     } finally { $null = [PreviewCapture]::ResizeOwned($settings, $process.Id, $initial[0], $initial[1]) }
     Select-Page 0
 }
+function Assert-PreviewPanel([string]$Name) {
+    if ($Name -notmatch '-(page|min)-([0-4])$') { return }
+    $page = [int]$Matches[2]
+    $apply = Get-Control 'Button' 201
+    $applyText = [PreviewInput]::Text($apply,$process.Id)
+    if (!$applyText -or ![Windows.Automation.AutomationElement]::FromHandle($apply).Current.IsEnabled) {
+        throw "Apply unavailable on $Name"
+    }
+    if ($page) {
+        $tool = Get-Control 'Button' 205
+        if (![PreviewInput]::Text($tool,$process.Id)) { throw "Missing page action on $Name" }
+    }
+    $report.panelChecks.Add($Name)
+}
+
 function Save-PreviewWindow([IntPtr]$Window, [string]$Name) {
-    Start-Sleep -Milliseconds 180
+    Assert-PreviewPanel $Name
+    Start-Sleep -Milliseconds 280
     $previous = [PreviewCapture]::SetThreadDpiAwarenessContext([IntPtr](-4))
     try {
         $rect = [int[]]::new(4)
@@ -437,11 +453,16 @@ function Save-PreviewWindow([IntPtr]$Window, [string]$Name) {
                         $ownerPid -ne $process.Id -or ![PreviewCapture]::PrintWindow($Window, $dc, 2)) {
                         throw "Failed to render owned window $Name"
                     }
+                    # Keep the bitmap DC alive until the target UI thread has
+                    # responded again. PrintWindow alone can return a partial
+                    # footer under load even when the native buttons are visible.
+                    $null = [MemReductDesktopTest]::SendAndWait($Window,0,0,$process.Id,[IntPtr]::Zero,5000)
                 } finally { $graphics.ReleaseHdc($dc) }
             } finally { $graphics.Dispose() }
             # PrintWindow emits the entire RTL device surface in reverse order,
             # including the system caption. Normalize the capture's scan direction.
             if ([PreviewInput]::LayoutRtl($Window)) { $bitmap.RotateFlip([Drawing.RotateFlipType]::RotateNoneFlipX) }
+            Assert-PreviewPanel $Name
             $bitmap.Save((Join-Path $SnapshotDirectory "$Name.png"), [Drawing.Imaging.ImageFormat]::Png)
         } finally { $bitmap.Dispose() }
     } finally { $null = [PreviewCapture]::SetThreadDpiAwarenessContext($previous) }
@@ -926,7 +947,10 @@ try {
         $report.passed = $true
         return
     }
-    if ($SnapshotDirectory) { $report.visibleLogNames = [Collections.Generic.List[object]]::new() }
+    if ($SnapshotDirectory) {
+        $report.visibleLogNames = [Collections.Generic.List[object]]::new()
+        $report.panelChecks = [Collections.Generic.List[string]]::new()
+    }
     Start-PreviewFixture 'English' '0x81'
     Open-Settings
     Test-Names 'initial' 'English'

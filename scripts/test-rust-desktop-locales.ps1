@@ -378,6 +378,22 @@ function Get-ExpectedTrayPopupEntries($Labels, [string]$Language) {
     )
 }
 
+function Wait-FreshMemoryTitles([string]$Language) {
+    # A slow sample adds an age suffix and shortens the commit title. Compare
+    # the complete first fresh set, without stripping suffixes or reading it again.
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $titles = @(foreach ($control in $memoryTitles) {
+            [MemReductDesktopLocaleTest]::Caption($control, $process.Id)
+        })
+        if (!($titles -cmatch ' · (?:stale [0-9]+\+?[smhd]|устар\. [0-9]+\+?[смчд])\z')) {
+            return $titles
+        }
+        Start-Sleep -Milliseconds 100
+    } while ($timer.ElapsedMilliseconds -lt $timeoutMs)
+    throw "Timed out waiting for fresh dashboard titles for $Language."
+}
+
 function Get-LocaleResult([string]$Language, $Expected, [string]$ExpectedSaved, [int]$ExpectedStyle, [string]$Phase) {
     $russian = $Language -ceq 'Русский'
     $physical = if ($russian) { 'Оперативная память' } else { $Expected['018'] }
@@ -445,9 +461,7 @@ function Get-LocaleResult([string]$Language, $Expected, [string]$ExpectedSaved, 
         settingsRtlStyle = [MemReductDesktopLocaleTest]::RtlStyle($settings, $process.Id)
         settingsWindowCaption = [MemReductDesktopLocaleTest]::Caption($settings, $process.Id)
         saved = [regex]::Match([IO.File]::ReadAllText($profile), '(?mi)^Language=([^\r\n]*)').Groups[1].Value
-        memoryGroups = @(foreach ($control in $memoryTitles) {
-            [MemReductDesktopLocaleTest]::Caption($control, $process.Id)
-        })
+        memoryGroups = @(Wait-FreshMemoryTitles $Language)
         trayPopup = @(Get-TrayPopupEntries)
     }
     $record = [ordered]@{

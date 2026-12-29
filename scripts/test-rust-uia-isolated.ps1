@@ -177,6 +177,22 @@ if ($Plan) {
     Write-Host "PASS isolated plan UIA, English, Russian and Arabic. Report: $outputPath"
     exit 0
 }
+if ($SnapshotDirectory) {
+    $languages = if ($Keyboard) { 'en','ru','ar','ro','tr' } else { 'en','ru','ro','tr' }
+    $views = foreach ($language in $languages) {
+        foreach ($size in 'page','min') {
+            foreach ($page in 0..4) { "$language-$size-$page"; "$language-$size-$page" }
+        }
+    }
+    if (($result.panelChecks -join ',') -cne ($views -join ',') -or
+        $result.visibleLogNames.Count -ne 2 * $languages.Count -or !$result.contrast.invalidDraftPreserved) {
+        throw 'Incomplete panel, log name or contrast checks'
+    }
+    foreach ($row in $result.visibleLogNames) {
+        if (!$row.fullTextPreserved -or $row.startX -lt 0 -or $row.endX -lt 0 -or
+            $row.startX -ge $row.width -or $row.endX -ge $row.width) { throw 'Clipped log file name' }
+    }
+}
 $observations = if ($Keyboard) { 24 } else { 20 }
 if (!$result.immediateEdit.native -or !$result.immediateEdit.automation -or $result.fields.Count -ne $observations) {
     throw 'Incomplete Settings verification'

@@ -659,6 +659,9 @@ pub struct Labels {
     selection: LanguageSelection,
     localized_count: usize,
     strings: [Option<String>; STRING_ID_COUNT],
+    /// Distinguish an explicit translation equal to English from a fallback.
+    #[cfg(feature = "gui")]
+    threshold_localized: [bool; 2],
 }
 
 impl Default for Labels {
@@ -852,6 +855,8 @@ impl Labels {
             selection,
             localized_count: 0,
             strings,
+            #[cfg(feature = "gui")]
+            threshold_localized: [false; 2],
         }
     }
 
@@ -863,14 +868,16 @@ impl Labels {
                 (STRING_ID_FIRST..=STRING_ID_LAST).contains(id) && !text.is_empty()
             })
             .count();
-        let strings = std::array::from_fn(|index| {
-            let id = STRING_ID_FIRST + index as u16;
-            let localized = language
+        let localized = |id: u16| {
+            language
                 .entries
                 .get(&id)
                 .map(String::as_str)
-                .filter(|text| !text.is_empty());
-            localized
+                .filter(|text| !text.is_empty())
+        };
+        let strings = std::array::from_fn(|index| {
+            let id = STRING_ID_FIRST + index as u16;
+            localized(id)
                 .or_else(|| preview_region_translation(&language.name, id))
                 .or_else(|| english_string(id))
                 .map(str::to_owned)
@@ -880,6 +887,11 @@ impl Labels {
             selection,
             localized_count,
             strings,
+            #[cfg(feature = "gui")]
+            threshold_localized: [
+                localized(ids::IDS_TRAY_POPUP_2).is_some(),
+                localized(ids::IDS_AUTOREDUCTENABLE_CHK).is_some(),
+            ],
         }
     }
 
@@ -925,7 +937,13 @@ impl Labels {
     #[cfg(feature = "gui")]
     pub(crate) fn threshold_label(&self, id: u16) -> &str {
         let raw = self.text(id);
-        let (menu, field, title, caption) = match self.language() {
+        let [has_menu, has_field] = self.threshold_localized;
+        let source = match id {
+            ids::IDS_TRAY_POPUP_2 if !has_menu => ENGLISH,
+            ids::IDS_AUTOREDUCTENABLE_CHK if !has_field => ENGLISH,
+            _ => self.language(),
+        };
+        let (menu, field, title, caption) = match source {
             "English" => ("Clean when above", "Clean when above: (%)",
                 "Clean at or above", "Clean at or above: (%)"),
             "العربية" => ("نظف عندما يكون أكبر من", "تنظيف عندما تكون أكبر من: (٪)",
@@ -1871,6 +1889,41 @@ mod tests {
         assert_eq!(labels.get(ids::IDS_CLEAN), Some("First clean"));
         assert_eq!(labels.get(ids::IDS_VIEW), Some("View"));
         assert_eq!(labels.get(ids::IDS_UPDATE_NO), Some("No updates available."));
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn threshold_wording_tracks_fallback_separately_for_each_id() {
+        let menu = ids::IDS_TRAY_POPUP_2;
+        let field = ids::IDS_AUTOREDUCTENABLE_CHK;
+        let catalog = LocaleCatalog::parse(
+            "[Русский]\n015=Clean when above\n[Test]\n015=\n051=Clean when above: (%)\n\
+             [Custom]\n015=My rule\n051=\n[Other]\n051=My label\n",
+        );
+        let ru = catalog.select(Some("ru"));
+        let test = catalog.select(Some("Test"));
+        for labels in [&ru, &test] {
+            assert_eq!(labels.text(menu), "Clean when above");
+            assert_eq!(labels.text(field), "Clean when above: (%)");
+        }
+        assert_eq!(ru.threshold_label(menu), "Clean when above");
+        assert_eq!(ru.threshold_label(field), "Clean at or above: (%)");
+        assert_eq!(test.threshold_label(menu), "Clean at or above");
+        assert_eq!(test.threshold_label(field), "Clean when above: (%)");
+        let custom = catalog.select(Some("Custom"));
+        assert_eq!(custom.threshold_label(menu), "My rule");
+        assert_eq!(custom.threshold_label(field), "Clean at or above: (%)");
+        let other = catalog.select(Some("Other"));
+        assert_eq!(other.threshold_label(menu), "Clean at or above");
+        assert_eq!(other.threshold_label(field), "My label");
+
+        let shipped = real_catalog();
+        for name in shipped.language_names() {
+            let labels = shipped.select(Some(name));
+            for id in [menu, field] {
+                assert_eq!(Some(labels.text(id)), shipped.raw_string(name, id), "{name} {id}");
+            }
+        }
     }
 
     #[test]
