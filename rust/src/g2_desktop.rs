@@ -8,23 +8,29 @@ use std::io;
 use std::mem::{size_of, size_of_val, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::g2_win_gui::{Hwnd, HwndRaw, WM_APP, post_message, register_window_message};
+use crate::g2_win_gui::{self as gui, Hwnd, HwndRaw, WM_APP, post_message, register_window_message};
 use crate::win::{Win32Error, wide_with_nul};
 
 pub const ACTIVATE_MESSAGE: u32 = WM_APP + 3;
 pub const ELEVATED_HANDOFF_ARG: &str = "--elevated-handoff";
+pub const HANDOFF_PREFIX: &str = "--handoff-intent=";
+#[cfg(not(test))]
+const HANDOFF_CLASS: &str = "MemReduct.Preview.Handoff.v1";
+#[cfg(test)]
+const HANDOFF_CLASS: &str = "MemReduct.Preview.Test.Handoff.v1";
 pub const AUTOSTART_VALUE_NAME: &str = "MemReduct.RsGui.Preview";
 const AUTOSTART_ARG: &str = "--start-minimized";
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
 const INSTANCE_MUTEX_NAME: &str = r"Local\MemReduct.RsGui.Preview.Instance.v1";
 const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const INSTANCE_WAIT_MS: u32 = 10_000;
+const COMMIT_WAIT: Duration = Duration::from_secs(2);
 const ACTIVATION_WAIT: Duration = Duration::from_secs(2);
 const ACTIVATION_RETRY: Duration = Duration::from_millis(25);
 
@@ -95,10 +101,24 @@ unsafe extern "system" {
         access: u32,
     ) -> Handle;
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+    fn CreateEventW(attributes: *const SecurityAttributes, manual: i32, initial: i32, name: *const u16) -> Handle;
+    fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
+    fn SetEvent(event: Handle) -> i32;
     fn ReleaseMutex(handle: Handle) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
     fn GetSystemDirectoryW(path: *mut u16, len: u32) -> u32;
+    fn GetProcessId(process: Handle) -> u32;
+    fn GetCurrentProcess() -> Handle;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+    fn QueryFullProcessImageNameW(process: Handle, flags: u32, path: *mut u16, len: *mut u32) -> i32;
+}
+
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptGenRandom(algorithm: Handle, buffer: *mut u8, size: u32, flags: u32) -> i32;
+    fn BCryptHash(algorithm: Handle, secret: *const u8, secret_size: u32, data: *const u8,
+                  size: u32, digest: *mut u8, digest_size: u32) -> i32;
 }
 
 /// Open the Windows Task Manager from the system directory.
@@ -131,6 +151,10 @@ pub fn taskbar_dpi() -> u32 {
 unsafe extern "system" {
     fn FindWindowW(class_name: *const u16, title: *const u16) -> HwndRaw;
     fn GetWindowThreadProcessId(window: HwndRaw, process_id: *mut u32) -> u32;
+    fn MsgWaitForMultipleObjectsEx(count: u32, handles: *const Handle, timeout: u32, mask: u32, flags: u32) -> u32;
+    fn PeekMessageW(msg: *mut gui::Msg, window: HwndRaw, first: u32, last: u32, remove: u32) -> i32;
+    fn TranslateMessage(msg: *const gui::Msg) -> i32;
+    fn DispatchMessageW(msg: *const gui::Msg) -> isize;
     fn AllowSetForegroundWindow(process_id: u32) -> i32;
     fn ChangeWindowMessageFilterEx(
         window: HwndRaw,
@@ -147,6 +171,10 @@ unsafe extern "system" {
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
+    fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+    fn GetTokenInformation(token: Handle, class: u32, data: *mut c_void, len: u32, used: *mut u32) -> i32;
+    fn EqualSid(first: *const c_void, second: *const c_void) -> i32;
+    fn SetKernelObjectSecurity(handle: Handle, info: u32, descriptor: *const c_void) -> i32;
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
         string: *const u16,
         revision: u32,
@@ -390,14 +418,330 @@ pub enum ElevationOutcome {
     Cancelled,
 }
 
+/// A comparison key only. Neither this path digest nor the command line
+/// selects a profile or supplies a cleanup mask to the worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffIntent {
+    profile: String,
+    mask: u32,
+    confirm: bool,
+    portable: bool,
+}
+
+impl HandoffIntent {
+    pub fn new(profile: &Path, mask: u32, confirm: bool, portable: bool) -> Self {
+        let bytes: Vec<u8> = profile.as_os_str().encode_wide().flat_map(u16::to_le_bytes).collect();
+        let mut digest = [0u8; 32];
+        // SAFETY: BCRYPT_SHA256_ALG_HANDLE is the Windows 10 SHA-256 pseudo-handle.
+        // Both slices outlive the call. Failure leaves an unusable comparison key.
+        let ok = !bytes.is_empty() && bytes.len() <= u32::MAX as usize && unsafe {
+            BCryptHash(0x41usize as Handle, ptr::null(), 0, bytes.as_ptr(), bytes.len() as u32,
+                       digest.as_mut_ptr(), digest.len() as u32)
+        } >= 0;
+        let profile = if ok { digest.iter().map(|b| format!("{b:02x}")).collect() } else { String::new() };
+        Self { profile, mask, confirm, portable }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffTicket {
+    parent: u32,
+    owner: usize,
+    nonce: u128,
+    intent: HandoffIntent,
+}
+
+/// Keep the receipt live until the receiver has acquired the instance mutex.
+pub struct HandoffReceipt {
+    _marker: (gui::Window, gui::WindowClass),
+    completion: OwnedHandle,
+}
+
+impl HandoffReceipt {
+    /// Check only after acquiring the old instance's mutex. A failed transfer
+    /// cannot authorize work if its old window closes at a later time.
+    pub fn committed(&self) -> bool {
+        // SAFETY: this is a live SYNCHRONIZE-only handle to the private event.
+        unsafe { WaitForSingleObject(self.completion.0, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+/// Accept one canonical representation. The contents are untrusted until the
+/// process that launched this PID publishes a matching, live approval.
+pub fn parse_handoff_intent(argument: &str) -> Option<HandoffTicket> {
+    let mut parts = argument.strip_prefix(HANDOFF_PREFIX)?.split('.');
+    let parent = u32::from_str_radix(parts.next()?, 16).ok()?;
+    let owner = usize::from_str_radix(parts.next()?, 16).ok()?;
+    let nonce = u128::from_str_radix(parts.next()?, 16).ok()?;
+    let mask = u32::from_str_radix(parts.next()?, 16).ok()?;
+    let flags = u8::from_str_radix(parts.next()?, 16).ok()?;
+    let profile = parts.next()?;
+    if parent == 0 || owner == 0 || nonce == 0 || flags > 3 || parts.next().is_some()
+        || profile.len() != 64 || !profile.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let intent = HandoffIntent { profile: profile.to_owned(), mask, confirm: flags & 1 != 0, portable: flags & 2 != 0 };
+    let ticket = HandoffTicket { parent, owner, nonce, intent };
+    (ticket.argument() == argument).then_some(ticket)
+}
+
+fn window_pid(window: HwndRaw) -> u32 {
+    let mut pid = 0;
+    // SAFETY: the HWND is opaque. Invalid or destroyed windows fail closed.
+    unsafe { GetWindowThreadProcessId(window, &mut pid) };
+    pid
+}
+
+fn image_name(process: Handle) -> io::Result<Vec<u16>> {
+    let mut path = vec![0u16; 32_768];
+    let mut len = path.len() as u32;
+    // SAFETY: process is a live query handle, and len is the capacity in WCHARs.
+    if unsafe { QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    path.truncate(len as usize);
+    Ok(path)
+}
+
+fn same_user(first: Handle, second: Handle) -> bool {
+    fn query(process: Handle, buffer: &mut [usize; 32]) -> bool {
+        let mut raw = ptr::null_mut();
+        // SAFETY: TOKEN_QUERY, a live process handle and a writable token output.
+        if unsafe { OpenProcessToken(process, 8, &mut raw) } == 0 { return false; }
+        let Some(token) = OwnedHandle::new(raw) else { return false; };
+        let mut used = 0;
+        // SAFETY: TokenUser writes TOKEN_USER and its SID to this aligned buffer.
+        unsafe {
+            GetTokenInformation(token.0, 1, buffer.as_mut_ptr().cast(), size_of_val(buffer) as u32, &mut used) != 0
+        }
+    }
+    let (mut a, mut b) = ([0usize; 32], [0usize; 32]);
+    // SAFETY: TOKEN_USER starts with a pointer to a SID within the same buffer.
+    // Both successfully populated buffers remain in place through EqualSid.
+    query(first, &mut a) && query(second, &mut b)
+        && unsafe { EqualSid(a[0] as *const c_void, b[0] as *const c_void) != 0 }
+}
+
+extern "system" fn marker_proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isize {
+    if msg == gui::WM_CLOSE { return 0; }
+    // SAFETY: forward the original window procedure invocation unchanged.
+    unsafe { gui::def_window_proc(hwnd, msg, w, l) }
+}
+
+// Class names, unlike window titles, cannot be edited by another process.
+// The window is never shown. Drop it before unregistering the private class.
+fn marker(name: &str) -> io::Result<(gui::Window, gui::WindowClass)> {
+    let class = gui::WindowClass::register(gui::module_handle().map_err(io_win32)?, name,
+                                         marker_proc, Default::default()).map_err(io_win32)?;
+    let window = gui::create_hidden_window(&class, "").map_err(io_win32)?;
+    Ok((window, class))
+}
+
+fn find_marker(name: &[u16], pid: u32) -> io::Result<bool> {
+    // SAFETY: callers pass a NUL-terminated class name, never a title or a
+    // message. No data or commands are sent to a window supplied via argv.
+    let hwnd = unsafe { FindWindowW(name.as_ptr(), ptr::null()) };
+    if hwnd.is_null() { return Ok(false); }
+    if window_pid(hwnd) != pid { return Err(io::Error::other("Unexpected handoff window owner")); }
+    Ok(true)
+}
+
+impl HandoffTicket {
+    fn issue(owner: Hwnd, intent: &HandoffIntent) -> io::Result<Self> {
+        let parent = std::process::id();
+        if window_pid(owner.as_raw()) != parent || intent.profile.is_empty() {
+            return Err(io::Error::other("Invalid handoff origin or profile"));
+        }
+        let mut bytes = [0u8; 16];
+        // SAFETY: BCRYPT_USE_SYSTEM_PREFERRED_RNG with a writable 128-bit buffer.
+        if unsafe { BCryptGenRandom(ptr::null_mut(), bytes.as_mut_ptr(), bytes.len() as u32, 2) } < 0
+            || bytes == [0; 16]
+        {
+            return Err(io::Error::other("Cannot create a unique handoff request"));
+        }
+        Ok(Self { parent, owner: owner.as_raw() as usize, nonce: u128::from_le_bytes(bytes), intent: intent.clone() })
+    }
+
+    fn argument(&self) -> String {
+        let flags = u8::from(self.intent.confirm) | (u8::from(self.intent.portable) << 1);
+        format!("{HANDOFF_PREFIX}{:x}.{:x}.{:032x}.{:x}.{flags}.{}",
+                self.parent, self.owner, self.nonce, self.intent.mask, self.intent.profile)
+    }
+
+    fn class(&self, pid: u32, role: &str) -> String {
+        format!("{HANDOFF_CLASS}.{role}.{pid:x}.{}", self.argument())
+    }
+
+    fn event_name(&self) -> Vec<u16> {
+        wide_with_nul(&format!(r"Local\{HANDOFF_CLASS}.{:032x}.complete", self.nonce))
+    }
+
+    fn create_completion(&self) -> io::Result<OwnedHandle> {
+        // Reserve the unpredictable name before sharing the ticket. Keep the
+        // only writable handle. Later opens (including the owner) may wait only.
+        let name = self.event_name();
+        // SAFETY: default noninheritable, manual-reset, initially unsignalled.
+        let raw = unsafe { CreateEventW(ptr::null(), 1, 0, name.as_ptr()) };
+        let error = io::Error::last_os_error();
+        let Some(event) = OwnedHandle::new(raw) else { return Err(error); };
+        if error.raw_os_error() == Some(183) { return Err(error); } // ERROR_ALREADY_EXISTS
+        let sddl = wide_with_nul("D:P(A;;0x00100000;;;BA)(A;;0x00100000;;;OW)");
+        let mut descriptor = ptr::null_mut();
+        // SAFETY: sddl is terminated and descriptor is a writable output.
+        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, ptr::null_mut(),
+        ) } == 0 { return Err(io::Error::last_os_error()); }
+        let descriptor = SecurityDescriptor(descriptor);
+        // SAFETY: DACL_SECURITY_INFORMATION only, on our new event.
+        if unsafe { SetKernelObjectSecurity(event.0, 4, descriptor.0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(event)
+    }
+
+    /// Called only after preparing the new UI, before waiting for the old
+    /// instance mutex. Never authorize a different account to clean silently.
+    pub fn claim(&self) -> io::Result<(Option<HandoffIntent>, HandoffReceipt)> {
+        if !crate::win::try_is_elevated().map_err(io_win32)? {
+            return Err(io::Error::other("Handoff requires an elevated token"));
+        }
+        self.claim_live()
+    }
+
+    fn claim_live(&self) -> io::Result<(Option<HandoffIntent>, HandoffReceipt)> {
+        check_handoff_quit()?;
+        if self.parent == std::process::id() || window_pid(self.owner as HwndRaw) != self.parent {
+            return Err(io::Error::other("No valid elevated handoff origin"));
+        }
+        // SAFETY: PROCESS_QUERY_LIMITED_INFORMATION does not grant write access.
+        let source = OwnedHandle::new(unsafe { OpenProcess(0x1000, 0, self.parent) });
+        let same_account = if let Some(source) = source {
+            // SAFETY: borrowed pseudo-handle for this process.
+            let current = unsafe { GetCurrentProcess() };
+            if image_name(source.0)? != image_name(current)? {
+                return Err(io::Error::other("Unexpected handoff executable"));
+            }
+            same_user(current, source.0)
+        } else if io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED) {
+            false
+        } else {
+            return Err(io::Error::other("Cannot identify the handoff source"));
+        };
+        let pid = std::process::id();
+        let _ready = marker(&self.class(pid, "ready"))?;
+        let approval = wide_with_nul(&self.class(pid, "approved"));
+        let commit = wide_with_nul(&self.class(pid, "commit"));
+        let mut receipt = None;
+        let mut end = Instant::now() + Duration::from_millis(INSTANCE_WAIT_MS.into());
+        while window_pid(self.owner as HwndRaw) == self.parent && Instant::now() < end {
+            check_handoff_quit()?;
+            if receipt.is_none() && find_marker(&approval, self.parent)? {
+                // SAFETY: SYNCHRONIZE only, no inheritance or creation.
+                let completion = OwnedHandle::new(unsafe { OpenEventW(0x0010_0000, 0, self.event_name().as_ptr()) })
+                    .ok_or_else(io::Error::last_os_error)?;
+                let ack = HandoffReceipt { _marker: marker(&self.class(pid, "received"))?, completion };
+                if ack.committed() { return Err(io::Error::other("Stale handoff completion")); }
+                receipt = Some(ack);
+                end = Instant::now() + COMMIT_WAIT;
+            }
+            if receipt.is_some() && find_marker(&commit, self.parent)? {
+                check_handoff_quit()?;
+                if let Some(receipt) = receipt {
+                    return Ok((same_account.then(|| self.intent.clone()), receipt));
+                }
+            }
+            thread::sleep(ACTIVATION_RETRY);
+        }
+        Err(io::Error::other("No active handoff approval"))
+    }
+
+    fn await_ready(&self, process: Handle, completion: &OwnedHandle, end: Instant) -> io::Result<()> {
+        // SAFETY: the process handle came from this ShellExecuteExW invocation.
+        let pid = unsafe { GetProcessId(process) };
+        if pid == 0 { return Err(io::Error::last_os_error()); }
+        if pid == self.parent { return Err(io::Error::other("Handoff cannot target the sender")); }
+        let ready = wide_with_nul(&self.class(pid, "ready"));
+        let received = wide_with_nul(&self.class(pid, "received"));
+        let mut approval = None;
+        while window_pid(self.owner as HwndRaw) == self.parent && Instant::now() < end {
+            check_handoff_quit()?;
+            // SAFETY: check the actual child's handle, not a PID from argv.
+            if unsafe { WaitForSingleObject(process, 0) } != WAIT_TIMEOUT {
+                return Err(io::Error::other("The elevated window exited before handoff"));
+            }
+            if approval.is_some() {
+                if find_marker(&received, pid)? && find_marker(&ready, pid)? {
+                    check_handoff_quit()?;
+                    if Instant::now() >= end || window_pid(self.owner as HwndRaw) != self.parent { break; }
+                    let _commit = marker(&self.class(pid, "commit"))?;
+                    let finish = Instant::now() + COMMIT_WAIT;
+                    while Instant::now() < finish && find_marker(&received, pid)? {
+                        check_handoff_quit()?;
+                        if !find_marker(&ready, pid)? && find_marker(&received, pid)?
+                            && window_pid(self.owner as HwndRaw) == self.parent
+                            // SAFETY: the live ShellExecuteExW process handle is still owned.
+                            && unsafe { WaitForSingleObject(process, 0) } == WAIT_TIMEOUT
+                            && Instant::now() < finish
+                        {
+                            // SAFETY: only this original handle can signal the event.
+                            if unsafe { SetEvent(completion.0) } == 0 { return Err(io::Error::last_os_error()); }
+                            return Ok(());
+                        }
+                        pump_handoff(process)?;
+                    }
+                    break;
+                }
+            } else if find_marker(&ready, pid)? {
+                approval = Some(marker(&self.class(pid, "approved"))?);
+            }
+            pump_handoff(process)?;
+        }
+        Err(io::Error::other("The elevated window did not finish handoff"))
+    }
+}
+
+fn check_handoff_quit() -> io::Result<()> {
+    let mut msg = gui::Msg::default();
+    // SAFETY: filter WM_QUIT only, leaving it queued for the normal message loop.
+    if unsafe { PeekMessageW(&mut msg, ptr::null_mut(), gui::WM_QUIT, gui::WM_QUIT, 0) } != 0 {
+        return Err(io::Error::other("Window closed during handoff"));
+    }
+    Ok(())
+}
+
+// The caller released the host borrow before invoking ShellExecuteExW. Keep
+// the original window responsive while the successor prepares its own UI.
+fn pump_handoff(process: Handle) -> io::Result<()> {
+    // SAFETY: one live process handle, QS_ALLINPUT and MWMO_INPUTAVAILABLE.
+    if unsafe { MsgWaitForMultipleObjectsEx(1, &process, 20, 0x04ff, 4) } == WAIT_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    let mut msg = gui::Msg::default();
+    for _ in 0..32 {
+        // SAFETY: PM_REMOVE, no message filter, a valid MSG destination.
+        if unsafe { PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, 1) } == 0 { break; }
+        if msg.message == gui::WM_QUIT {
+            gui::post_quit_message(msg.w_param as i32);
+            return Err(io::Error::other("Window closed during handoff"));
+        }
+        // SAFETY: dispatch the unmodified message just obtained from this UI thread.
+        unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+    Ok(())
+}
+
 /// Relaunch the current executable with the Windows consent prompt. Invoke
 /// only for a user-selected elevation action, never directly from IPC.
 pub fn request_elevated_handoff(
     owner: Hwnd,
     previous_args: impl IntoIterator<Item = OsString>,
+    intent: &HandoffIntent,
 ) -> io::Result<ElevationOutcome> {
     let exe = nul_terminated(std::env::current_exe()?.as_os_str())?;
-    let parameters = handoff_parameters(previous_args)?;
+    let ticket = HandoffTicket::issue(owner, intent)?;
+    let completion = ticket.create_completion()?;
+    let parameters = handoff_parameters(previous_args.into_iter().chain([OsString::from(ticket.argument())]))?;
     let verb = wide_with_nul("runas");
     // SAFETY: zero is valid for all fields; the remaining optional pointers
     // and handles stay null. All strings outlive the synchronous Shell call.
@@ -418,8 +762,9 @@ pub fn request_elevated_handoff(
             Err(error)
         };
     }
-    let _process = OwnedHandle::new(info.process)
+    let process = OwnedHandle::new(info.process)
         .ok_or_else(|| io::Error::other("ShellExecuteExW succeeded without a process handle"))?;
+    ticket.await_ready(process.0, &completion, Instant::now() + Duration::from_millis(INSTANCE_WAIT_MS.into()))?;
     Ok(ElevationOutcome::Started)
 }
 
@@ -678,6 +1023,169 @@ mod tests {
             String::from_utf16(&parameters[..parameters.len() - 1]).unwrap(),
             r#""--elevated-handoff" "--profile" "C:\Папка с пробелами\\""#,
         );
+    }
+
+    fn test_ticket() -> HandoffTicket {
+        HandoffTicket {
+            parent: u32::MAX, owner: usize::MAX, nonce: u128::MAX,
+            intent: HandoffIntent::new(Path::new(r"C:\Folder with spaces\профиль.ini"), u32::MAX, true, true),
+        }
+    }
+
+    #[test]
+    fn handoff_binds_the_exact_profile_mask_and_flags_without_a_cleartext_path() {
+        assert_eq!(HandoffIntent::new(Path::new("abc"), 0, false, false).profile,
+                   "13e228567e8249fce53337f25d7970de3bd68ab2653424c7b8f9fd05e33caedf");
+        let mut ticket = test_ticket();
+        for mask in [0, 0x18, 0x118, u32::MAX] {
+            for flags in 0..4 {
+                ticket.intent.mask = mask;
+                ticket.intent.portable = flags & 2 != 0;
+                ticket.intent.confirm = flags & 1 != 0;
+                let argument = ticket.argument();
+                assert!(!argument.contains("Folder") && !argument.contains("профиль"));
+                assert_eq!(parse_handoff_intent(&argument), Some(ticket.clone()));
+                for role in ["ready", "approved", "received", "commit"] {
+                    let name = ticket.class(u32::MAX, role);
+                    assert!(name.starts_with("MemReduct.Preview.Test."));
+                    assert!(name.encode_utf16().count() < 256);
+                }
+            }
+        }
+        let name = ticket.class(5, "ready");
+        assert_ne!(name, ticket.class(6, "ready"));
+        assert_ne!(name, ticket.class(5, "approved"));
+        ticket.nonce -= 1;
+        assert_ne!(name, ticket.class(5, "ready"));
+    }
+
+    #[test]
+    fn handoff_rejects_malformed_or_extended_arguments() {
+        let ticket = test_ticket();
+        let arg = ticket.argument();
+        for bad in [
+            ELEVATED_HANDOFF_ARG.to_owned(), HANDOFF_PREFIX.to_owned(), arg[1..].to_owned(),
+            arg[..arg.len() - 1].to_owned(), format!("{arg}.0"), format!("{arg} "),
+            arg.replace(".3.", ".4."), arg.replace(".3.", ".03."),
+            arg.replace(&ticket.intent.profile, &"G".repeat(64)),
+            arg.replace(&ticket.intent.profile, &"Ω".repeat(32)),
+            arg.replace(&"f".repeat(32), &"0".repeat(32)),
+            arg.replace("=ffffffff.", "=0."), arg.replace(&format!(".{:x}.", usize::MAX), ".0."),
+        ] {
+            assert!(parse_handoff_intent(&bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn handoff_checks_live_window_ownership_deadline_and_private_class_collisions() {
+        let pid = std::process::id();
+        let name = format!("{HANDOFF_CLASS}.owner.{pid}");
+        let owner = marker(&name).unwrap();
+        assert!(marker(&name).is_err());
+        let name = wide_with_nul(&name);
+        assert!(find_marker(&name, pid).unwrap());
+        assert!(find_marker(&name, pid.wrapping_add(1)).is_err());
+        let intent = test_ticket().intent;
+        let ticket = HandoffTicket::issue(owner.0.hwnd(), &intent).unwrap();
+        assert!(ticket.claim().is_err(), "a process cannot approve its own argv");
+        assert!(ticket.claim_live().is_err());
+        assert_ne!(ticket, HandoffTicket::issue(owner.0.hwnd(), &intent).unwrap());
+        assert!(HandoffTicket::issue(Hwnd::null(), &intent).is_err());
+        // SAFETY: query and wait on the unit-test process only.
+        let process = OwnedHandle::new(unsafe { OpenProcess(0x0010_1000, 0, pid) }).unwrap();
+        assert!(same_user(process.0, process.0));
+        assert!(!image_name(process.0).unwrap().is_empty());
+        let completion = ticket.create_completion().unwrap();
+        assert!(ticket.create_completion().is_err());
+        // SAFETY: demonstrate that even the owner cannot reopen EVENT_MODIFY_STATE.
+        let writable = OwnedHandle::new(unsafe { OpenEventW(2, 0, ticket.event_name().as_ptr()) });
+        assert!(writable.is_none());
+        assert!(ticket.await_ready(process.0, &completion, Instant::now() + Duration::from_secs(2)).is_err());
+        drop(owner);
+        assert!(!find_marker(&name, pid).unwrap());
+        assert!(ticket.claim_live().is_err());
+    }
+
+    #[test]
+    fn handoff_preserves_quit_and_rejects_pending_work() {
+        thread::spawn(|| {
+            check_handoff_quit().unwrap();
+            gui::post_quit_message(42);
+            assert!(check_handoff_quit().is_err());
+            assert!(check_handoff_quit().is_err(), "WM_QUIT must still be queued");
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn handoff_requires_an_acknowledged_commit_from_the_actual_test_process() {
+        use std::os::windows::io::AsRawHandle;
+        const CHILD: &str = "MEMREDUCT_TEST_HANDOFF_FIXTURE";
+        const TEST: &str = "g2_desktop::tests::handoff_requires_an_acknowledged_commit_from_the_actual_test_process";
+        if !crate::win::try_is_ordinary_token().unwrap_or(false) { return; }
+        let lock_name = |t: &HandoffTicket| format!(r"Local\{HANDOFF_CLASS}.{:032x}", t.nonce);
+        if let Ok(fixture) = std::env::var(CHILD) {
+            let (case, argument) = fixture.split_once('|').unwrap();
+            let ticket = parse_handoff_intent(argument).unwrap();
+            assert!(ticket.claim().is_err(), "ordinary production caller cannot claim");
+            let pid = std::process::id();
+            if case == "exit" { return; }
+            if matches!(case, "no-receipt" | "late") {
+                let ready = marker(&ticket.class(pid, "ready")).unwrap();
+                let approved = wide_with_nul(&ticket.class(pid, "approved"));
+                let end = Instant::now() + Duration::from_secs(5);
+                while !find_marker(&approved, ticket.parent).unwrap() {
+                    assert!(Instant::now() < end);
+                    thread::sleep(Duration::from_millis(5));
+                }
+                if case == "late" {
+                    // Simulate a process that observed the proposed commit but
+                    // failed to finish before the sender timed out and exited.
+                    // SAFETY: read-only access to the private test event.
+                    let completion = OwnedHandle::new(unsafe {
+                        OpenEventW(0x0010_0000, 0, ticket.event_name().as_ptr())
+                    }).unwrap();
+                    let receipt = HandoffReceipt { _marker: marker(&ticket.class(pid, "received")).unwrap(), completion };
+                    let proposal = wide_with_nul(&ticket.class(pid, "commit"));
+                    while !find_marker(&proposal, ticket.parent).unwrap() {
+                        assert!(Instant::now() < end);
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    let guard = SingleInstanceGuard::acquire_named(&lock_name(&ticket), 5_000).unwrap();
+                    assert!(guard.is_some() && !receipt.committed());
+                    return;
+                }
+                drop(ready);
+                thread::sleep(Duration::from_millis(100));
+                return;
+            }
+            assert_eq!(case, "ok");
+            let (intent, receipt) = ticket.claim_live().unwrap();
+            assert_eq!(intent.as_ref(), Some(&ticket.intent));
+            let guard = SingleInstanceGuard::acquire_named(&lock_name(&ticket), 5_000).unwrap();
+            assert!(guard.is_some() && receipt.committed());
+            return;
+        }
+        let pid = std::process::id();
+        let owner = marker(&format!("{HANDOFF_CLASS}.exchange.{pid}")).unwrap();
+        for case in ["ok", "exit", "no-receipt", "late"] {
+            let ticket = HandoffTicket::issue(owner.0.hwnd(), &test_ticket().intent).unwrap();
+            let completion = ticket.create_completion().unwrap();
+            let guard = SingleInstanceGuard::acquire_named(&lock_name(&ticket), 0).unwrap().unwrap();
+            // The very same libtest binary and test are the only possible peer.
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST]).env(CHILD, format!("{case}|{}", ticket.argument()))
+                .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+            let child_pid = child.id();
+            assert!(ticket.await_ready(child.as_raw_handle(), &completion, Instant::now()).is_err());
+            let outcome = ticket.await_ready(child.as_raw_handle(), &completion, Instant::now() + Duration::from_secs(8));
+            drop(guard);
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{case}: {}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(outcome.is_ok(), case == "ok", "{case}: {outcome:?}");
+            for role in ["approved", "commit"] {
+                assert!(!find_marker(&wide_with_nul(&ticket.class(child_pid, role)), pid).unwrap());
+            }
+        }
     }
 
     #[test]

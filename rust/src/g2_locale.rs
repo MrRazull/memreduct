@@ -693,6 +693,7 @@ pub(crate) enum PreviewText {
     CleanupResult,
     ResultSaveFailed,
     NeedsAdministrator,
+    ElevationHint,
     Apply,
     EnableAutostart,
     DisableAutostart,
@@ -704,6 +705,7 @@ pub(crate) enum PreviewText {
     AutostartFailed,
     SettingsSaved,
     AutoOptIn,
+    RequestingElevation,
     Cleaning,
     CleanupLocked,
     CheckCleanupAccess,
@@ -744,12 +746,12 @@ impl PreviewText {
             OfPeak => ("of peak", "от пика"),
             Elevate => ("Run as administrator", "Запустить от администратора"),
             ElevationPlan => (
-                "After Windows asks for permission, review the plan again before starting cleanup.",
-                "После запроса прав ещё раз проверьте план и подтвердите очистку.",
+                "Windows will ask for permission to continue.",
+                "Windows запросит разрешение на продолжение.",
             ),
             ReviewPlan => (
-                "The profile was reloaded. Check the areas before starting cleanup.",
-                "Профиль загружен заново. Проверьте список перед очисткой.",
+                "Review the cleanup settings in the loaded profile.",
+                "Проверьте параметры очистки в открывшемся профиле.",
             ),
             ConfirmCleanup => ("Start cleanup", "Начать очистку"),
             PlanFailed => ("Cannot display the cleanup plan", "Не удалось показать план очистки"),
@@ -759,6 +761,10 @@ impl PreviewText {
             NeedsAdministrator => (
                 "Administrator rights are needed to clean memory.",
                 "Для очистки памяти нужны права администратора.",
+            ),
+            ElevationHint => (
+                "Windows will ask for permission to clean memory.",
+                "При запуске очистки Windows запросит разрешение.",
             ),
             Apply => ("Apply", "Применить"),
             EnableAutostart => ("Enable Windows autostart", "Включить автозапуск"),
@@ -777,6 +783,7 @@ impl PreviewText {
                 "Saved. Automatic cleanup requires administrator rights and --enable-preview-auto.",
                 "Сохранено. Для автоочистки нужны права администратора и --enable-preview-auto.",
             ),
+            RequestingElevation => ("Requesting permission…", "Запрос прав…"),
             Cleaning => ("Cleaning memory…", "Очистка памяти…"),
             CleanupLocked => (
                 "Cleanup is busy in another process.",
@@ -1297,9 +1304,9 @@ pub(crate) const KEY_DIAGNOSTIC_LOGGING: &str = "DiagnosticLogging";
 /// | `autoreduct_interval_value` | `AutoreductIntervalValue` | 30 | clamp 1..=1440, minutes |
 /// | `always_on_top` | `AlwaysOnTop` | `false` | bool |
 /// | `is_start_minimized` | `IsStartMinimized` | `false` | bool |
-/// | `is_show_reduct_confirmation` | `IsShowReductConfirmation` | `true` | bool |
+/// | `is_show_reduct_confirmation` | `IsShowReductConfirmation` | `false` | bool |
 /// | `is_notifications_sound` | `IsNotificationsSound` | `true` | bool |
-/// | `balloon_clean_results` | `BalloonCleanResults` | `true` | bool |
+/// | `balloon_clean_results` | `BalloonCleanResults` | `false` | bool |
 /// | `log_clean_results` | `LogCleanResults` | `false` | bool |
 /// | `diagnostic_logging` | `DiagnosticLogging` (Rust only) | `false` | explicit 1/0 or true/false |
 /// | `tray_level_warning` | `TrayLevelWarning` | 70 | clamp 0..=100, percent |
@@ -1314,6 +1321,10 @@ pub(crate) const KEY_DIAGNOSTIC_LOGGING: &str = "DiagnosticLogging";
 /// parity; the updater itself is outside this G2 slice. The UI refresh
 /// cadence in `reports/g2-ui-design.md` is not an INI setting and is not
 /// represented here.
+///
+/// Rust Desktop makes manual confirmation and result notifications opt-in.
+/// Explicit profile values still take precedence. Windows handles elevation
+/// independently of the application's confirmation setting.
 ///
 /// The cleanup mask preserves unknown bits and shares its profile parser with
 /// [`crate::config::ConfigRead`]. Hotkeys use the C HOTKEY_CLASS encoding.
@@ -1371,9 +1382,9 @@ impl Default for G2Settings {
             autoreduct_interval_value: DEFAULT_AUTOREDUCT_INTERVAL_VALUE,
             always_on_top: false,
             is_start_minimized: false,
-            is_show_reduct_confirmation: true,
+            is_show_reduct_confirmation: false,
             is_notifications_sound: true,
-            balloon_clean_results: true,
+            balloon_clean_results: false,
             log_clean_results: false,
             diagnostic_logging: false,
             tray_level_warning: DEFAULT_TRAY_LEVEL_WARNING,
@@ -2146,7 +2157,22 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
-    fn settings_defaults_match_the_c_defaults() {
+    #[cfg(all(windows, feature = "gui"))]
+    fn elevation_and_cleanup_have_distinct_progress_labels() {
+        let catalog = real_catalog();
+        for (labels, action, pending, running) in [
+            (Labels::english(), "Clean memory", "Requesting permission…", "Cleaning memory…"),
+            (catalog.select(Some("ru")), "Очистить память", "Запрос прав…", "Очистка памяти…"),
+            (catalog.select(Some("de")), "Speicher reinigen", "Requesting permission…", "Cleaning memory…"),
+        ] {
+            assert_eq!(labels.text(ids::IDS_CLEAN), action);
+            assert_eq!(PreviewText::RequestingElevation.get(&labels), pending);
+            assert_eq!(PreviewText::Cleaning.get(&labels), running);
+        }
+    }
+
+    #[test]
+    fn desktop_defaults_leave_manual_confirmation_and_result_notifications_off() {
         let settings = G2Settings::default();
         assert_eq!(settings.language, None);
         assert!(!settings.autoreduct_enable);
@@ -2155,9 +2181,9 @@ mod tests {
         assert_eq!(settings.autoreduct_interval_value, 30);
         assert!(!settings.always_on_top);
         assert!(!settings.is_start_minimized);
-        assert!(settings.is_show_reduct_confirmation);
+        assert!(!settings.is_show_reduct_confirmation);
         assert!(settings.is_notifications_sound);
-        assert!(settings.balloon_clean_results);
+        assert!(!settings.balloon_clean_results);
         assert!(!settings.log_clean_results);
         assert!(!settings.diagnostic_logging);
         assert_eq!(settings.tray_level_warning, 70);

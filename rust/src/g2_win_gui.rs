@@ -1793,6 +1793,7 @@ pub(crate) mod action_dialog {
 
     const ACTION_ID: i32 = 100;
     const IDCANCEL: i32 = 2;
+    const IDCLOSE: i32 = 8;
 
     fn plan_content(content: &str, rtl: bool) -> Vec<u16> {
         if !rtl {
@@ -1831,10 +1832,25 @@ pub(crate) mod action_dialog {
         owner: Hwnd, title: &str, instruction: &str, content: &str, action: &str,
         shield: bool, rtl: bool,
     ) -> Result<bool, i32> {
+        show(owner, title, instruction, content, Some(action), shield, rtl)
+    }
+
+    /// Read-only inspection has no affirmative action, even on Enter.
+    pub(crate) fn inspect(
+        owner: Hwnd, title: &str, instruction: &str, content: &str, rtl: bool,
+    ) -> Result<(), i32> {
+        show(owner, title, instruction, content, None, false, rtl).map(|_| ())
+    }
+
+    fn show(
+        owner: Hwnd, title: &str, instruction: &str, content: &str, action: Option<&str>,
+        shield: bool, rtl: bool,
+    ) -> Result<bool, i32> {
         const TDF_ALLOW_DIALOG_CANCELLATION: u32 = 0x0008;
         const TDF_POSITION_RELATIVE_TO_WINDOW: u32 = 0x1000;
         const TDF_RTL_LAYOUT: u32 = 0x2000;
         const TDCBF_CANCEL_BUTTON: u32 = 0x0008;
+        const TDCBF_CLOSE_BUTTON: u32 = 0x0020;
         // The GUI has a common-controls v6 manifest. Static ordinal imports
         // would also require v6 when loading a manifest-free library test.
         // Failure to obtain the dialog can never grant consent.
@@ -1846,20 +1862,20 @@ pub(crate) mod action_dialog {
         let title = wide_with_nul(title);
         let instruction = wide_with_nul(instruction);
         let content = plan_content(content, rtl);
-        let action = wide_with_nul(action);
-        let button = Button { id: ACTION_ID, label: action.as_ptr() };
+        let label = action.map(wide_with_nul);
+        let button = label.as_ref().map(|text| Button { id: ACTION_ID, label: text.as_ptr() });
         let config = Config {
             size: size_of::<Config>() as u32,
             owner: owner.as_raw(),
             flags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW
                 | if rtl { TDF_RTL_LAYOUT } else { 0 },
-            common_buttons: TDCBF_CANCEL_BUTTON,
+            common_buttons: if button.is_some() { TDCBF_CANCEL_BUTTON } else { TDCBF_CLOSE_BUTTON },
             title: title.as_ptr(),
             instruction: instruction.as_ptr(),
             content: content.as_ptr(),
-            button_count: 1,
-            buttons: &button,
-            default_button: IDCANCEL,
+            button_count: u32::from(button.is_some()),
+            buttons: button.as_ref().map_or(ptr::null(), |b| b as *const Button),
+            default_button: if button.is_some() { IDCANCEL } else { IDCLOSE },
             callback: if shield { Some(show_shield) } else { None },
             width: 280,
             ..Config::default()
@@ -1869,7 +1885,7 @@ pub(crate) mod action_dialog {
         // the button and the writable result outlive the synchronous dialog.
         // The callback has no borrowed state. No optional outputs are used.
         let hr = unsafe { show(&config, &mut selected, ptr::null_mut(), ptr::null_mut()) };
-        if hr < 0 { Err(hr) } else { Ok(selected == ACTION_ID) }
+        if hr < 0 { Err(hr) } else { Ok(button.is_some() && selected == ACTION_ID) }
     }
 }
 

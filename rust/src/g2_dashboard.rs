@@ -258,7 +258,7 @@ impl Dashboard {
                     cache.detail.hwnd, self.commit_peak.hwnd, self.rules[1].hwnd],
                 status: self.status.hwnd,
                 settings,
-                plan: (!self.elevated).then_some(primary),
+                primary_button: (!self.elevated).then_some(primary),
                 details: self.details,
                 dpi: font_dpi,
             }));
@@ -687,7 +687,7 @@ struct Paint {
     muted: [Hwnd; 6],
     status: Hwnd,
     settings: Hwnd,
-    plan: Option<Hwnd>,
+    primary_button: Option<Hwnd>,
     details: Option<Hwnd>,
     dpi: u32,
 }
@@ -713,7 +713,7 @@ pub(crate) fn attach_settings(parent: Hwnd, apply: Hwnd, close: Hwnd, autostart:
 pub(crate) fn button_style(parent: Hwnd, button: Hwnd) -> Option<win::ButtonStyle> {
     let paint = PAINT.with(Cell::get)?;
     if paint.parent == parent {
-        let primary = Some(button) == paint.plan;
+        let primary = Some(button) == paint.primary_button;
         if primary || paint.settings == button || Some(button) == paint.details {
             return paint.palette.button(primary);
         }

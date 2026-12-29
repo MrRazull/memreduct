@@ -8,7 +8,7 @@
 //! the cleanup mask and automatic-freeze permission, using the same value
 //! parsers as [`crate::config::ConfigRead`].
 //!
-//! # Observable semantics (same as C and G1 `config`)
+//! # INI parsing shared with C and G1 `config`
 //!
 //! * the first `[memreduct]` section is read, ASCII case-insensitively;
 //!   `[Mem Reduct]` is a different section;
@@ -31,6 +31,9 @@
 //! choice; it differs from C, where a present malformed number reaches
 //! `_r_config_getulong` as 0 before clamping. Values are never executed,
 //! evaluated or interpreted as anything but setting text.
+//!
+//! Desktop confirmation and result balloons default to off in Rust. Both
+//! switches honor explicit INI values and are independent of CLI planning.
 //!
 //! The reader is strictly read-only: no file is written, no directory is
 //! created, no process environment variable is read. Callers supply a
@@ -372,6 +375,39 @@ TrayActionDc=2
         assert_eq!(settings.autoreduct_interval_value, 90);
         assert_eq!(settings.tray_level_danger, 80);
         assert_eq!(settings.tray_action_dc, TrayAction::TaskManager);
+    }
+
+    #[test]
+    fn desktop_prompts_honor_the_profile_without_changing_cli_or_automatic_cleanup() {
+        let dir = TempDir::new("desktop-prompts");
+        let path = dir.path().join(PROFILE_FILE_NAME);
+        let env = explicit_env(&path);
+        let base = "[memreduct]\nReductMask2=0x81\nIsAllowStandbyListCleanup=1\nAutoreductEnable=1\n";
+        write_file(&path, base.as_bytes());
+        let cli = crate::config::load_profile(&env);
+        let policy = auto_policy(&load_settings(&env).settings);
+        assert_eq!(cli.reduct_mask2, 0x81);
+        assert!(cli.allow_standby_list_cleanup);
+        assert!(policy.threshold_enabled);
+
+        for (extra, confirm, notify) in [
+            ("", false, false),
+            ("IsShowReductConfirmation=1\n", true, false),
+            ("BalloonCleanResults=TRUE\n", false, true),
+            ("isshowreductconfirmation = true\nBalloonCleanResults=1\n", true, true),
+            ("IsShowReductConfirmation=0\nBalloonCleanResults=false\n", false, false),
+            ("IsShowReductConfirmation=1\nIsShowReductConfirmation=0\n[memreduct]\nBalloonCleanResults=1\n", true, false),
+        ] {
+            write_file(&path, &utf16le_with_bom(&format!("{base}{extra}")));
+            let (read, _) = load_startup(&env);
+            assert!(read.profile_loaded());
+            assert_eq!(read.settings.is_show_reduct_confirmation, confirm, "{extra}");
+            assert_eq!(read.settings.balloon_clean_results, notify, "{extra}");
+            assert_eq!(read.settings.reduct_mask, cli.reduct_mask2);
+            assert_eq!(read.settings.allow_standby_list_cleanup, cli.allow_standby_list_cleanup);
+            assert_eq!(crate::config::load_profile(&env), cli);
+            assert_eq!(auto_policy(&read.settings), policy);
+        }
     }
 
     #[test]

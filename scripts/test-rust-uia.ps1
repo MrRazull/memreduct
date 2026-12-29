@@ -8,7 +8,8 @@
     slot free. No admin action, autostart button or cleanup command is used.
     -Plan runs a separate, read-only scenario on three synthetic profiles
     through test-rust-uia-isolated.ps1 on a named test desktop only.
-    It opens only the verified plan button and dismisses its dialog with Esc.
+    It reads the cleanup button without invoking it. Only the dedicated
+    preview command opens the read-only plan, which is dismissed with Esc.
     -Diagnostics uses the isolated desktop and a fresh portable profile to
     verify logging through Apply, cancellation, language changes and restarts.
     The report records comparisons and the validated event without file paths.
@@ -88,14 +89,6 @@ public static class PreviewInput {
         if (Thread(parent, pid) != Thread(button, pid) || GetDlgCtrlID(button) != 205 ||
             Text(button, pid) != "Compare commands…")
             throw new InvalidOperationException("Not the compare button");
-        if (!PostMessageW(button, 0x00F5, UIntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
-    }
-    public static void OpenPlan(IntPtr parent, IntPtr button, int pid, string expected) {
-        if (Thread(parent, pid) != Thread(button, pid) || GetDlgCtrlID(button) != 203 ||
-            Text(parent, pid) != "Mem Reduct (Rust Preview)" || Text(button, pid) != expected ||
-            (expected != "Cleanup plan" && expected != "План очистки"))
-            throw new InvalidOperationException("Not the expected plan button");
-        // BM_CLICK must be posted: the button opens a modal dialog.
         if (!PostMessageW(button, 0x00F5, UIntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
     }
     public static IntPtr Focus(IntPtr parent, int pid) {
@@ -638,6 +631,36 @@ function Submit-DiagnosticSettings([int]$ExpectedState) {
     Assert-DiagnosticCheck "profile_$($report.stage)" ($keys.Count -eq 1 -and $keys[0] -ceq "DiagnosticLogging=$ExpectedState")
 }
 
+function Test-ManualDefaults([string]$Language) {
+    $russian = $Language -ceq 'Русский'
+    $prompt = if ($russian) { 'Подтверждать ручную очистку в Mem Reduct' } else { 'Confirm manual cleanup in Mem Reduct' }
+    $result = if ($russian) { 'Показывать уведомление о результате очистки' } else { 'Show a notification after cleanup' }
+    Select-Page 0
+    $confirm = Get-Control 'Button' 2302
+    Assert-Equal ([PreviewInput]::Text($confirm,$process.Id)) $prompt 'Manual confirmation label'
+    Assert-Equal ([MemReductDesktopTest]::Send($confirm,0xf0,0,$process.Id)) 0 'Manual confirmation default'
+    Select-Page 3
+    $notification = Get-Control 'Button' 2333
+    Assert-Equal ([PreviewInput]::Text($notification,$process.Id)) $result 'Result notification label'
+    Assert-Equal ([MemReductDesktopTest]::Send($notification,0xf0,0,$process.Id)) 0 'Result notification default'
+}
+
+function Get-DraftComparison([IntPtr]$Button) {
+    # CompareDraft accepts only the settings tool (205) with its exact caption.
+    [PreviewInput]::CompareDraft($settings,$Button,$process.Id)
+    $dialog = Wait-For 'compare draft' {
+        $owned = [MemReductDesktopTest]::FindOwnedDialog($process.Id, $settings)
+        if ([MemReductDesktopTest]::IsWindowVisible($owned)) { $owned }
+    }
+    Assert-Equal ([PreviewInput]::Text($dialog,$process.Id)) 'Compare commands' 'Read-only comparison'
+    $items = [Windows.Automation.AutomationElement]::FromHandle($dialog).FindAll(
+        [Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+    $text = ($items | ForEach-Object { if ($_.Current.ProcessId -eq $process.Id) { $_.Current.Name } }) -join ' '
+    [PreviewInput]::Key($dialog,$process.Id,0x1b)
+    $null = Wait-For 'dismissed comparison' { ![MemReductDesktopTest]::IsWindowVisible($dialog) }
+    return $text
+}
+
 function Test-DiagnosticSettings {
     $report.stage = 'initial'
     $previousLog = [IO.Path]::ChangeExtension($profileFile, 'diagnostics.jsonl')
@@ -647,7 +670,7 @@ function Test-DiagnosticSettings {
     Start-PreviewFixture 'English' '0x01'
     $original = [IO.File]::ReadAllLines($profileFile)
     Open-Settings
-    Select-Page 3
+    Test-ManualDefaults 'English'
     $watch = Get-Control 'Button' 205
     $rules = [MemReductDesktopTest]::FindControl($main, 'Static', 1170)
     Assert-DiagnosticCheck 'watchControl' ($rules -ne [IntPtr]::Zero -and [PreviewInput]::Text($watch,$process.Id) -ceq 'Observe rules')
@@ -669,25 +692,20 @@ function Test-DiagnosticSettings {
     Select-Page 1
     $compare = Get-Control 'Button' 205
     Assert-DiagnosticCheck 'compareTool' ([PreviewInput]::Text($compare,$process.Id) -ceq 'Compare commands…')
+    $direct = Get-DraftComparison $compare
+    Assert-DiagnosticCheck 'directCompared' ($direct.Contains('Button · 0x01 · Windows permission → cleanup') -and
+        $direct.Contains('Hotkey · 0x01 · disabled') -and
+        (Get-FileHash -LiteralPath $profileFile).Hash -ceq $initialHash)
     # Form a draft of just the two operations excluded for automatic use.
     # BM_SETCHECK changes only the draft; the displayed dialog must use it.
     foreach ($id in 2307,2308,2304) {
         $null = [MemReductDesktopTest]::Send((Get-Control 'Button' $id), 0xf1, [int]($id -ne 2304), $process.Id)
     }
-    [PreviewInput]::CompareDraft($settings,$compare,$process.Id)
-    $dialog = Wait-For 'compare draft' {
-        $owned = [MemReductDesktopTest]::FindOwnedDialog($process.Id, $settings)
-        if ([MemReductDesktopTest]::IsWindowVisible($owned)) { $owned }
-    }
-    Assert-Equal ([PreviewInput]::Text($dialog,$process.Id)) 'Compare commands' 'Read-only comparison'
-    $items = [Windows.Automation.AutomationElement]::FromHandle($dialog).FindAll(
-        [Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
-    $text = ($items | ForEach-Object { if ($_.Current.ProcessId -eq $process.Id) { $_.Current.Name } }) -join ' '
-    Assert-DiagnosticCheck 'draftCompared' ($text.Contains('Button · 0x18') -and $text.Contains('Hotkey · 0x18') -and
+    $text = Get-DraftComparison $compare
+    Assert-DiagnosticCheck 'draftCompared' ($text.Contains('Button · 0x18 · confirmation → Windows permission') -and
+        $text.Contains('Hotkey · 0x18 · disabled') -and
         $text.Contains('Automatic · 0x00') -and $text.Contains('No automatic operations remain.') -and
         [regex]::Matches($text, 'excluded from automatic cleanup').Count -eq 2)
-    [PreviewInput]::Key($dialog,$process.Id,0x1b)
-    $null = Wait-For 'dismissed comparison' { ![MemReductDesktopTest]::IsWindowVisible($dialog) }
     Assert-DiagnosticCheck 'compareUnchanged' ((Get-FileHash -LiteralPath $profileFile).Hash -ceq $initialHash -and
         [MemReductDesktopTest]::Send((Get-Control 'Button' 2304),0xf0,0,$process.Id) -eq 0)
     Test-DiagnosticControls 'English' 0
@@ -729,6 +747,7 @@ function Test-DiagnosticSettings {
 
     $report.stage = 'language'
     Set-Language 'Русский'
+    Test-ManualDefaults 'Русский'
     Test-DiagnosticControls 'Русский' 1
     Assert-DiagnosticCheck 'languageUnchangedLog' ((Get-FileHash -LiteralPath $diagnosticFile).Hash -ceq $logHash)
     Close-Settings
@@ -812,17 +831,27 @@ function Test-DiagnosticSettings {
     $report.passed = $true
 }
 
+function Get-CleanCaption([string]$Language) {
+    if ($Language -ceq 'English') { return 'Clean memory' }
+    $selected = $false
+    foreach ($line in [IO.File]::ReadAllLines($catalog)) {
+        if ($line -match '^\s*\[([^\]]+)\]\s*$') { $selected = $Matches[1].Trim() -ceq $Language }
+        elseif ($selected -and $line -match '^\s*017\s*=(.+)$') { return $Matches[1] }
+    }
+    throw "Missing IDS_CLEAN for $Language"
+}
+
 function Test-PlanDialog([string]$Language, [string]$Prefix, [string]$Mask, [string[]]$Expected) {
     Start-PreviewFixture $Language $Mask
     $title = if ($Language -ceq 'Русский') { 'План очистки' } else { 'Cleanup plan' }
-    $action = if ($Language -ceq 'Русский') { 'Запустить от администратора' } else { 'Run as administrator' }
-    $button = Wait-For "$Prefix plan button" {
+    $caption = Get-CleanCaption $Language
+    $button = Wait-For "$Prefix clean button" {
         $candidate = [MemReductDesktopTest]::FindControl($main, 'Button', 203)
         if ([MemReductDesktopTest]::IsWindowVisible($candidate)) { $candidate }
     }
     Assert-Equal $button ([MemReductDesktopTest]::GetDlgItem($main, 203)) 'Direct child'
-    Assert-Equal ([PreviewInput]::GetDlgCtrlID($button)) 203 'Plan ID'
-    Assert-Equal ([PreviewInput]::Text($button, $process.Id)) $title 'Native plan button'
+    Assert-Equal ([PreviewInput]::GetDlgCtrlID($button)) 203 'Cleanup ID'
+    Assert-Equal ([PreviewInput]::Text($button, $process.Id)) $caption 'Native cleanup button'
     Assert-Equal ([PreviewInput]::Rtl($main)) ($Prefix -eq 'ar') 'Main window RTL'
     if ($SnapshotDirectory) {
         $null = Wait-For "$Prefix first dashboard reading" {
@@ -835,25 +864,34 @@ function Test-PlanDialog([string]$Language, [string]$Prefix, [string]$Mask, [str
         Save-PreviewWindow $main "$Prefix-main"
     }
     $control = [Windows.Automation.AutomationElement]::FromHandle($button).Current
-    Assert-Equal $control.ProcessId $process.Id 'Plan button PID'
-    Assert-Equal $control.Name $title 'UIA plan button'
+    Assert-Equal $control.ProcessId $process.Id 'Cleanup button PID'
+    Assert-Equal $control.Name $caption 'UIA cleanup button'
     # Startup uses SW_SHOWNOACTIVATE. Also inspect the active window after
     # cancellation, when the button must have real keyboard focus.
     $initialFocusable = $control.IsKeyboardFocusable
-    Assert-Equal ([PreviewInput]::TabStop($button)) $true 'Plan button tab stop'
-    Assert-Equal $control.IsEnabled $true 'Plan button enabled'
+    Assert-Equal ([PreviewInput]::TabStop($button)) $true 'Cleanup button tab stop'
+    Assert-Equal $control.IsEnabled $true 'Cleanup button enabled'
 
-    # Never click any other control. In particular, do not invoke the action
-    # in the task dialog or send Enter, regardless of which element has focus.
-    if ($process.HasExited -or [MemReductDesktopTest]::IsElevated($process.SafeHandle)) {
-        throw 'An ordinary preview process is required'
+    # 203 and 165 can start cleanup or UAC. Never invoke either of them.
+    # Post the read-only menu command to the verified main HWND, with both
+    # HIWORD(wParam) and lParam zero. Never send Enter to the task dialog.
+    if (!$Plan -or !$ExpectedDesktop -or $process.HasExited -or
+        [MemReductDesktopTest]::IsElevated($process.SafeHandle) -or
+        [MemReductDesktopTest]::ReadProcessImagePath($process.Id) -ine $testExe -or
+        ![PreviewInput]::OnTestDesktop($ExpectedDesktop) -or
+        ![PreviewInput]::OnDesktop($main, $process.Id, $ExpectedDesktop) -or
+        ![PreviewInput]::OnDesktop($button, $process.Id, $ExpectedDesktop)) {
+        throw 'Expected an ordinary preview process on the private test desktop'
     }
-    [PreviewInput]::OpenPlan($main, $button, $process.Id, $title)
+    Assert-Equal ([PreviewInput]::Text($main, $process.Id)) 'Mem Reduct (Rust Preview)' 'Main caption'
+    [MemReductDesktopTest]::Post($main, 0x111, 208, $process.Id)
     $dialog = Wait-For "$Prefix plan dialog" {
         $owned = [MemReductDesktopTest]::FindOwnedDialog($process.Id, $main)
         if ([MemReductDesktopTest]::IsWindowVisible($owned)) { $owned }
     }
+    Assert-Equal ([PreviewInput]::OnDesktop($dialog, $process.Id, $ExpectedDesktop)) $true 'Plan desktop'
     Assert-Equal ([PreviewInput]::Text($dialog, $process.Id)) 'Mem Reduct (Rust Preview)' 'Plan caption'
+    Assert-Equal ([MemReductDesktopTest]::GetDlgItem($dialog, 100)) ([IntPtr]::Zero) 'No native cleanup action'
     $focus = Wait-For "$Prefix plan focus" {
         $focused = [PreviewInput]::Focus($dialog, $process.Id)
         if ($focused -ne [IntPtr]::Zero) { $focused }
@@ -863,47 +901,45 @@ function Test-PlanDialog([string]$Language, [string]$Prefix, [string]$Mask, [str
     if ($SnapshotDirectory) { Save-PreviewWindow $dialog "$Prefix-plan" }
     $items = $rootElement.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
     $names = [Collections.Generic.List[string]]::new()
-    $buttons = @{}
+    $close = $null
     $elements = [Collections.Generic.List[string]]::new()
     foreach ($item in $items) {
         $current = $item.Current
+        if ($current.ProcessId -ne $process.Id) { continue }
         $type = $current.ControlType.ProgrammaticName
         $nativeId = if ($current.NativeWindowHandle) { [PreviewInput]::GetDlgCtrlID([IntPtr]$current.NativeWindowHandle) }
         $elements.Add("$type/$($current.AutomationId)/$nativeId/off=$($current.IsOffscreen)/focus=$($current.HasKeyboardFocus)")
-        if ($current.ProcessId -ne $process.Id -or $current.IsOffscreen) { continue }
-        $names.Add($current.Name)
-        # On an isolated desktop DirectUI exposes its command HWNDs as
-        # Panes with a CommandButton_* ID, not native dialog control IDs.
-        if ($type -in @('ControlType.Button','ControlType.Pane') -and
-            $current.AutomationId -match '^CommandButton_(100|2)$') {
-            $buttons[[int]$Matches[1]] = $current
-        } elseif ($type -eq 'ControlType.Button' -and $current.NativeWindowHandle) {
-            $buttons[$nativeId] = $current
+        # DirectUI may expose command buttons as Panes. Reject an unexpected
+        # command even if it is currently offscreen.
+        if (($current.AutomationId -cmatch '^CommandButton_' -and $current.AutomationId -cne 'CommandButton_8') -or
+            ($type -eq 'ControlType.Button' -and $nativeId -in 2,100)) {
+            throw "Unexpected plan command $($current.AutomationId)/$nativeId"
         }
+        if ($current.IsOffscreen) { continue }
+        $names.Add($current.Name)
+        if (($type -in 'ControlType.Button','ControlType.Pane' -and $current.AutomationId -ceq 'CommandButton_8') -or
+            ($type -eq 'ControlType.Button' -and $nativeId -eq 8)) { $close = $current }
     }
     if (!$names.Contains($title)) { throw "Missing $Prefix task dialog instruction" }
     $content = $names -join ' '
     foreach ($fragment in $Expected) {
         if (!$content.Contains($fragment)) { throw "Missing $Prefix plan text [$fragment]" }
     }
-    if (!$buttons.ContainsKey(100) -or !$buttons.ContainsKey(2)) {
-        throw "Missing action or Cancel in plan dialog (UIA elements [$($elements -join ',')])"
+    if (!$close -or !$close.IsEnabled) {
+        throw "Missing Close in plan dialog (UIA elements [$($elements -join ',')])"
     }
-    Assert-Equal $buttons[100].Name $action 'Elevation action label'
-    $cancelHandle = [IntPtr]$buttons[2].NativeWindowHandle
-    $actionHandle = [IntPtr]$buttons[100].NativeWindowHandle
+    $closeHandle = [IntPtr]$close.NativeWindowHandle
     # DM_GETDEFID describes native dialog IDs. A DirectUI container can
-    # return IDOK even though neither command has that native ID. Verify
+    # return IDOK even though Close has a different command ID. Verify
     # the actual HWND in the preview thread's focus queue in either case.
     $default = [MemReductDesktopTest]::Send($dialog, 0x400, 0, $process.Id)
     $defaultId = if (($default -shr 16) -eq 0x534B) { $default -band 0xFFFF }
-    if ($cancelHandle -and [PreviewInput]::GetDlgCtrlID($cancelHandle) -eq 2 -and $null -ne $defaultId) {
-        Assert-Equal $defaultId 2 'Native default button'
+    if ($closeHandle -and [PreviewInput]::GetDlgCtrlID($closeHandle) -eq 8 -and $null -ne $defaultId) {
+        Assert-Equal $defaultId 8 'Native default button'
     }
     $nativeFocus = [PreviewInput]::GetDlgCtrlID($focus)
-    if (!$buttons[2].HasKeyboardFocus -and $nativeFocus -ne 2 -and
-        ($focus -ne $cancelHandle -or $cancelHandle -eq $actionHandle)) {
-        throw "Cancel focus unverified (native ID $nativeFocus, default $default, action $($focus -eq $actionHandle), shared HWND $($actionHandle -eq $cancelHandle))"
+    if (!$close.HasKeyboardFocus -and $nativeFocus -ne 8 -and $focus -ne $closeHandle) {
+        throw "Close focus unverified (native ID $nativeFocus, default $default)"
     }
     $rtl = [PreviewInput]::LayoutRtl($dialog)
     Assert-Equal $rtl ($Prefix -eq 'ar') 'Plan RTL'
@@ -916,12 +952,13 @@ function Test-PlanDialog([string]$Language, [string]$Prefix, [string]$Mask, [str
     Stop-PreviewFixture
     Assert-Equal (Get-FileHash -LiteralPath $profileFile).Hash $initialHash 'Read-only plan profile'
     $report.plans.Add([ordered]@{
-        language=$Language; mask=$Mask; planButton=203; actionButton=100; cancelFocused=$true
-        planRole=$role; initiallyFocusable=$initialFocusable; focusableAfterEscape=$afterEscape
-        nativeDefaultId=$defaultId; cancelHwndFocused=($focus -eq $cancelHandle)
+        language=$Language; mask=$Mask; planCommand=208; cleanButton=203; cleanCaption=$caption
+        closeButton=8; actionButton=$null; closeFocused=$true
+        cleanRole=$role; initiallyFocusable=$initialFocusable; focusableAfterEscape=$afterEscape
+        nativeDefaultId=$defaultId; closeHwndFocused=($focus -eq $closeHandle)
         escape=$true; focusReturned=$true; profileUnchanged=$true; rtl=$rtl
     })
-    Write-Host "PASS $Prefix plan, Cancel focus, Escape and unchanged profile"
+    Write-Host "PASS $Prefix read-only plan, Close focus, Escape and unchanged profile"
 }
 
 try {
@@ -935,7 +972,7 @@ try {
         return
     }
     if ($Plan) {
-        $report.schema = 'memreduct-plan-uia/1'
+        $report.schema = 'memreduct-plan-uia/2'
         $report.status = 'failed'
         $report.guiLaunched = $false
         $report.isolatedDesktop = $false

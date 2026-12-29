@@ -80,10 +80,12 @@ const SETTINGS_TITLES: [&str; 5] = ["General", "Memory", "Appearance", "Tray", "
 const SETTINGS_CLOSE_COMMAND: u32 = 200;
 const SETTINGS_APPLY_COMMAND: u32 = 201;
 const SETTINGS_AUTOSTART_COMMAND: u32 = 202;
-const PLAN_COMMAND: u32 = 203;
+// Keep the native control ID stable for the standard-token primary button.
+const ELEVATE_CLEAN_COMMAND: u32 = 203;
 const SETTINGS_TOOL_COMMAND: u32 = 205;
 const TRAY_OBSERVE: u32 = 206;
 const TRAY_PAUSE: u32 = 207;
+const VIEW_PLAN_COMMAND: u32 = 208;
 const CLEAN_HOTKEY_IDS: [i32; 2] = [1, 2];
 const DEFAULT_SMOKE_MS: u64 = 2_500;
 const MIN_SMOKE_MS: u64 = 1_000;
@@ -226,6 +228,7 @@ pub struct DesktopOptions {
     portable: bool,
     allow_auto: bool,
     elevated_handoff: bool,
+    handoff_ticket: Option<g2_desktop::HandoffTicket>,
     import_profile: Option<ProfileImport>,
 }
 
@@ -260,7 +263,15 @@ where
             "--start-minimized" => desktop.start_minimized = true,
             "--portable" => desktop.portable = true,
             "--enable-preview-auto" => desktop.allow_auto = true,
-            g2_desktop::ELEVATED_HANDOFF_ARG => desktop.elevated_handoff = true,
+            g2_desktop::ELEVATED_HANDOFF_ARG if !desktop.elevated_handoff => desktop.elevated_handoff = true,
+            argument if argument.starts_with(g2_desktop::HANDOFF_PREFIX) => {
+                let Some(ticket) = g2_desktop::parse_handoff_intent(argument) else {
+                    return CliAction::Error("invalid cleanup handoff".to_owned());
+                };
+                if desktop.handoff_ticket.replace(ticket).is_some() {
+                    return CliAction::Error("duplicate cleanup handoff".to_owned());
+                }
+            }
             "--import-profile" | "--import-ansi-profile" => {
                 let ansi = argument == "--import-ansi-profile";
                 if desktop.import_profile.as_ref().is_some_and(|previous| {
@@ -342,8 +353,13 @@ where
         if log.is_some() || profile.is_some() || write_profile {
             return CliAction::Error("smoke options require --smoke or --smoke-auto".to_owned());
         }
-        if desktop.elevated_handoff && (desktop.allow_auto || desktop.import_profile.is_some()) {
-            return CliAction::Error("elevation handoff does not accept import or auto opt-in".to_owned());
+        if desktop.handoff_ticket.is_some() && !desktop.elevated_handoff {
+            return CliAction::Error("cleanup handoff requires an elevation request".to_owned());
+        }
+        if desktop.elevated_handoff && (desktop.allow_auto || desktop.import_profile.is_some()
+            || desktop.start_minimized)
+        {
+            return CliAction::Error("elevation handoff requires an interactive desktop without import or auto opt-in".to_owned());
         }
         return CliAction::Desktop(desktop);
     }
@@ -1325,7 +1341,7 @@ struct Host {
     commit_label: Option<Hwnd>,
     clean_button: Option<Hwnd>,
     settings_button: Option<Hwnd>,
-    plan_button: Option<Hwnd>,
+    elevate_button: Option<Hwnd>,
     last_commit_text: Option<String>,
     /// Last nine cell pairs actually written to the ListView. `None` means a
     /// full refill is required (first heavy snapshot or failed update).
@@ -1472,6 +1488,7 @@ struct DesktopRuntime {
     low_sample: Option<g2_rules::LowSample>,
     log_health: Cell<LogHealth>,
     modal_action_open: bool,
+    elevation_pending: bool,
     tray_available: bool,
     autostart_action: Option<bool>,
     dark: bool,
@@ -1545,7 +1562,7 @@ impl DesktopStatus {
             Self::Result { outcome, notice } => notice.as_deref().unwrap_or(&outcome.summary),
             Self::Message(text) if !text.is_empty() => text,
             _ => hotkey_error.unwrap_or_else(|| {
-                if elevated { "" } else { PreviewText::NeedsAdministrator.get(labels) }
+                if elevated { "" } else { PreviewText::ElevationHint.get(labels) }
             }),
         }
     }
@@ -1953,17 +1970,15 @@ extern "system" fn window_proc(
                     is_clean_command(wparam, lparam, host.clean_button)
                 }) == Some(true) => run_manual_command(hwnd, ManualEntry::Normal, None),
                 id if wparam >> 16 == 0 && lparam == 0 && let Some(entry) = cleanup_menu_entry(id) => {
-                    let origin = if entry.region.bit() & mask::FREEZES != 0 {
-                        ManualEntry::RequireReview
-                    } else { ManualEntry::Normal };
-                    run_manual_command(hwnd, origin, Some(entry.region));
+                    run_manual_command(hwnd, ManualEntry::Normal, Some(entry.region));
                 }
                 g2_win_gui::ABOUT_COMMAND => run_about_command(hwnd),
                 TRAY_ABOUT if wparam >> 16 == 0 && lparam == 0 => run_about_command(hwnd),
                 TRAY_WEBSITE if wparam >> 16 == 0 && lparam == 0 => run_tray_website(hwnd),
-                PLAN_COMMAND if wparam >> 16 == 0 && with_host(|host| {
-                    host.plan_button.is_some_and(|button| button.as_raw() as Lparam == lparam)
-                }) == Some(true) => run_manual_command(hwnd, ManualEntry::RequireReview, None),
+                ELEVATE_CLEAN_COMMAND if with_host(|host| {
+                    is_elevate_click(wparam, lparam, host.elevate_button)
+                }) == Some(true) => run_manual_command(hwnd, ManualEntry::Normal, None),
+                VIEW_PLAN_COMMAND if wparam >> 16 == 0 && lparam == 0 => run_plan_view(hwnd),
                 g2_dashboard::DETAILS_COMMAND if wparam >> 16 == 0 => run_result_details(hwnd, lparam),
                 SETTINGS_APPLY_COMMAND if wparam >> 16 == 0 => run_apply_command(hwnd, lparam),
                 SETTINGS_TOOL_COMMAND if wparam >> 16 == 0 => run_settings_tool(hwnd, lparam),
@@ -1987,10 +2002,11 @@ extern "system" fn window_proc(
                     && host.desktop.as_ref().and_then(|desktop| desktop.hotkey)
                         .is_some_and(|(id, _)| id as usize == wparam)
             }).unwrap_or(false) {
-                run_manual_command(hwnd, ManualEntry::RequireReview, None);
+                run_manual_command(hwnd, ManualEntry::Normal, None);
             }
             0
         }
+        WM_CONTEXTMENU if show_plan_menu(hwnd, wparam, lparam) => 0,
         g2_desktop::ACTIVATE_MESSAGE => {
             with_host(|host| {
                 if host.desktop.is_some() && host.main_hwnd() == Some(hwnd) && !host.exiting {
@@ -2002,7 +2018,7 @@ extern "system" fn window_proc(
         WM_NOTIFY => {
             // Only style the real desktop push buttons. The native split
             // button retains its entire renderer, including its arrow hit area.
-            if matches!(wparam as u32, PLAN_COMMAND | g2_dashboard::DETAILS_COMMAND | SETTINGS_APPLY_COMMAND
+            if matches!(wparam as u32, ELEVATE_CLEAN_COMMAND | g2_dashboard::DETAILS_COMMAND | SETTINGS_APPLY_COMMAND
                 | SETTINGS_CLOSE_COMMAND | SETTINGS_AUTOSTART_COMMAND | SETTINGS_TOOL_COMMAND)
                 || wparam == TrayCommand::Settings.id() as usize
             {
@@ -2134,7 +2150,7 @@ fn dispatch_tray_callback(hwnd: Hwnd, wparam: Wparam, lparam: Lparam) {
                 Some(TrayAction::ShowHide) => {
                     with_host(|host| host.toggle_desktop_window_from_tray(hwnd));
                 }
-                Some(TrayAction::Clean) => run_manual_command(hwnd, ManualEntry::RequireReview, None),
+                Some(TrayAction::Clean) => run_manual_command(hwnd, ManualEntry::Normal, None),
                 Some(TrayAction::TaskManager) => run_task_manager_action(hwnd),
                 None => {}
             }
@@ -2265,13 +2281,7 @@ fn build_desktop_tray_menu(
     menu.append_item(TrayCommand::ShowWindow.id(), labels.text(ids::IDS_TRAY_SHOW))?;
     menu.append_separator()?;
     let ru = labels.language() == "Русский";
-    let plan = manual_request(settings, None).plan();
-    let action = match manual_route(elevated, ManualEntry::Normal, settings.is_show_reduct_confirmation, &plan) {
-        ManualRoute::Preview => format!("{}…", g2_plan_preview::title(labels)),
-        ManualRoute::Confirm => format!("{}…", labels.text(ids::IDS_CLEAN)),
-        ManualRoute::Start => if ru { "Очистить сейчас" } else { "Clean now" }.to_owned(),
-    };
-    menu.append_item_state(TrayCommand::Clean.id(), if can_clean { &action }
+    menu.append_item_state(TrayCommand::Clean.id(), if can_clean { labels.text(ids::IDS_CLEAN) }
         else if ru { "Очистка недоступна" } else { "Cleanup unavailable" }, false, can_clean)?;
     menu.append_separator()?;
 
@@ -2409,18 +2419,88 @@ fn is_clean_command(wparam: Wparam, lparam: Lparam, button: Option<Hwnd>) -> boo
         && (lparam == 0 || button.is_some_and(|button| button.as_raw() as Lparam == lparam))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+fn is_elevate_click(wparam: Wparam, lparam: Lparam, button: Option<Hwnd>) -> bool {
+    wparam == ELEVATE_CLEAN_COMMAND as Wparam && lparam != 0
+        && button.is_some_and(|item| item.as_raw() as Lparam == lparam)
+}
+
+/// Right-click or the keyboard context key is the only menu for the optional
+/// preview. Neither this menu nor the read-only dialog contains a start action.
+fn show_plan_menu(hwnd: Hwnd, source: Wparam, position: Lparam) -> bool {
+    let context = with_host(|host| {
+        let desktop = host.desktop.as_ref()?;
+        let button = host.elevate_button.or(host.clean_button)?;
+        if host.main_hwnd() != Some(hwnd) || button.as_raw() as Wparam != source || host.exiting
+            || host.menu_open || desktop.modal_action_open || host.coordinator.is_busy()
+            || !desktop.cleanup_available
+        {
+            return None;
+        }
+        let title = g2_plan_preview::title(&desktop.labels);
+        host.menu_open = true;
+        Some((button, title))
+    }).flatten();
+    let Some((button, title)) = context else { return false; };
+    let result = PopupMenu::new().and_then(|mut menu| {
+        menu.append_item(VIEW_PLAN_COMMAND, &format!("{title}…"))?;
+        if position == -1 {
+            let rect = g2_win_gui::get_window_rect(button)?;
+            menu.track_popup(hwnd, rect.left, rect.bottom)
+        } else {
+            menu.track_popup(hwnd, position as i16 as i32, (position >> 16) as i16 as i32)
+        }
+    });
+    with_host(|host| {
+        host.menu_open = false;
+        if let Err(error) = result && let Some(desktop) = &host.desktop {
+            host.set_cleanup_status(PreviewText::CleanupMenuFailed.with_error(&desktop.labels, error));
+        }
+        if !host.exiting { let _ = host.arm_timer(host.now_ms()); }
+    });
+    true
+}
+
+fn run_plan_view(hwnd: Hwnd) {
+    let view = with_host(|host| {
+        if host.main_hwnd() != Some(hwnd) || host.exiting || host.menu_open || host.coordinator.is_busy() {
+            return None;
+        }
+        let desktop = host.desktop.as_mut()?;
+        if desktop.modal_action_open || !desktop.cleanup_available { return None; }
+        let plan = manual_request(&desktop.settings, None).plan();
+        let labels = &desktop.labels;
+        let content = g2_plan_preview::format_plan(labels, &plan, win::windows_version().ok());
+        desktop.modal_action_open = true;
+        Some((g2_plan_preview::title(labels), content, uses_rtl(labels)))
+    }).flatten();
+    let Some((title, content, rtl)) = view else { return; };
+    let previous = g2_win_gui::focused_window();
+    let _ = g2_win_gui::set_foreground_window(hwnd);
+    if let Err(hr) = g2_win_gui::action_dialog::inspect(hwnd, DESKTOP_WINDOW_TITLE, title, &content, rtl) {
+        report_dialog_error(hr);
+    }
+    finish_modal_action(hwnd, previous);
+}
+
+fn report_dialog_error(hr: i32) {
+    with_host(|host| {
+        if let Some(desktop) = host.desktop.as_ref() {
+            host.set_cleanup_status(PreviewText::PlanFailed.with_error(&desktop.labels, format_args!("0x{hr:08X}")));
+        }
+    });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ManualEntry {
     Normal,
-    RequireReview,
-    // Only the new process sees this value. It has already loaded its own
-    // profile and received neither a mask nor consent from the old process.
-    Handoff,
+    // These are considered only after Windows has granted elevation.
+    VerifiedHandoff,
+    RecheckHandoff,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ManualRoute {
-    Preview,
+    Elevate,
     Confirm,
     Start,
 }
@@ -2428,28 +2508,42 @@ enum ManualRoute {
 fn manual_route(
     elevated: bool, entry: ManualEntry, confirmation: bool, plan: &CleanupPlan,
 ) -> ManualRoute {
-    if !elevated {
-        ManualRoute::Preview
-    } else if entry != ManualEntry::Normal || confirmation || plan.defaulted || plan.unknown_bits != 0 {
-        // An imported zero or unknown mask can expand to six operations.
-        // Never silently substitute areas when confirmations are disabled.
-        ManualRoute::Confirm
-    } else {
-        ManualRoute::Start
+    // A verified, single-use request includes any consent already given in
+    // the previous process. Never ask twice for the same operation.
+    if entry == ManualEntry::VerifiedHandoff && elevated {
+        return ManualRoute::Start;
     }
+    if entry != ManualEntry::Normal || confirmation || plan.defaulted || plan.unknown_bits != 0
+        || plan.effective_mask & mask::FREEZES != 0
+    {
+        return ManualRoute::Confirm;
+    }
+    if elevated { ManualRoute::Start } else { ManualRoute::Elevate }
 }
 
 fn manual_request(settings: &G2Settings, only: Option<mask::Region>) -> CleanupRequest {
     desktop_cleanup_request(settings.reduct_mask, settings.allow_standby_list_cleanup, false, only)
 }
 
+fn cleanup_intent(desktop: &DesktopRuntime) -> g2_desktop::HandoffIntent {
+    g2_desktop::HandoffIntent::new(&desktop.profile, desktop.settings.reduct_mask,
+        desktop.settings.is_show_reduct_confirmation, desktop.portable)
+}
+
+fn handoff_entry(
+    received: Option<&g2_desktop::HandoffIntent>, current: &g2_desktop::HandoffIntent,
+) -> ManualEntry {
+    if received == Some(current) { ManualEntry::VerifiedHandoff } else { ManualEntry::RecheckHandoff }
+}
+
 struct ManualPrompt {
     request: CleanupRequest,
     title: &'static str,
-    content: String,
+    content: Option<String>,
     action: &'static str,
     rtl: bool,
     elevate: bool,
+    confirmation: bool,
 }
 
 fn run_manual_command(hwnd: Hwnd, entry: ManualEntry, only: Option<mask::Region>) {
@@ -2474,100 +2568,100 @@ fn run_manual_command(hwnd: Hwnd, entry: ManualEntry, only: Option<mask::Region>
             host.update_dashboard_status();
             return None;
         }
-        let version = win::windows_version().ok();
-        if only.is_some_and(|region| !TraySetting::Region(region).enabled(desktop.elevated, version)) {
+        // Split-button actions never cross the elevation boundary.
+        if only.is_some_and(|region| !TraySetting::Region(region).enabled(
+            desktop.elevated, win::windows_version().ok(),
+        )) {
             return None;
         }
         let request = manual_request(&desktop.settings, only);
         let plan = request.plan();
-        let route = manual_route(
-            desktop.elevated, entry, desktop.settings.is_show_reduct_confirmation, &plan,
-        );
+        let confirmation = desktop.settings.is_show_reduct_confirmation;
+        let route = manual_route(desktop.elevated, entry, confirmation, &plan);
         if route == ManualRoute::Start {
             host.start_manual_clean(hwnd, only);
             return None;
         }
         let labels = &desktop.labels;
-        let mut content = g2_plan_preview::format_plan(labels, &plan, version);
-        let elevate = route == ManualRoute::Preview;
-        let action = if elevate {
-            content.push_str("\n\n");
-            content.push_str(PreviewText::ElevationPlan.get(labels));
-            PreviewText::Elevate
-        } else {
-            if entry == ManualEntry::Handoff {
-                content.push_str("\n\n");
-                content.push_str(PreviewText::ReviewPlan.get(labels));
+        let elevate = !desktop.elevated;
+        let content = (route == ManualRoute::Confirm).then(|| {
+            let mut text = g2_plan_preview::format_plan(labels, &plan, win::windows_version().ok());
+            if elevate || entry == ManualEntry::RecheckHandoff {
+                text.push_str("\n\n");
+                text.push_str(if elevate { PreviewText::ElevationPlan } else { PreviewText::ReviewPlan }.get(labels));
             }
-            PreviewText::ConfirmCleanup
-        };
+            text
+        });
+        let action = if elevate { PreviewText::Elevate } else { PreviewText::ConfirmCleanup };
         let prompt = ManualPrompt {
             request, title: g2_plan_preview::title(labels), content, action: action.get(labels),
-            rtl: uses_rtl(labels), elevate,
+            rtl: uses_rtl(labels), elevate, confirmation,
         };
         desktop.modal_action_open = true;
-        if elevate || entry == ManualEntry::Handoff {
+        if prompt.content.is_some() {
             host.show_window_from_tray(hwnd);
         }
         Some(prompt)
     }).flatten();
     let Some(prompt) = prompt else { return; };
     let previous = g2_win_gui::focused_window();
-    let _ = g2_win_gui::set_foreground_window(hwnd);
-    // Both TaskDialog and ShellExecute pump window messages. Never retain a
-    // Host borrow over either call. The modal guard also pauses auto decisions.
-    let mut cancelled = None;
-    loop {
+    // TaskDialog and ShellExecute pump window messages. Never retain a Host
+    // borrow over either call. The modal guard also pauses auto decisions.
+    if let Some(content) = &prompt.content {
+        let _ = g2_win_gui::set_foreground_window(hwnd);
         let confirmed = g2_win_gui::action_dialog::confirm(
-            hwnd, DESKTOP_WINDOW_TITLE, prompt.title,
-            cancelled.as_deref().unwrap_or(&prompt.content), prompt.action, prompt.elevate, prompt.rtl,
+            hwnd, DESKTOP_WINDOW_TITLE, prompt.title, content, prompt.action, prompt.elevate, prompt.rtl,
         );
-        let handoff = with_host(|host| {
-            let desktop = host.desktop.as_mut()?;
-            if host.exiting || !desktop.cleanup_available || host.coordinator.is_busy()
-                || manual_request(&desktop.settings, only) != prompt.request
-            {
-                return None;
-            }
-            match confirmed {
-                Ok(true) if prompt.elevate && !desktop.elevated => return Some(desktop.portable),
-                Ok(true) if !prompt.elevate && desktop.elevated => {
-                    desktop.modal_action_open = false;
-                    host.start_manual_clean(hwnd, only);
+        if confirmed != Ok(true) {
+            if let Err(hr) = confirmed { report_dialog_error(hr); }
+            finish_modal_action(hwnd, previous);
+            return;
+        }
+    }
+    let handoff = with_host(|host| {
+        if host.main_hwnd() != Some(hwnd) || host.exiting || host.coordinator.is_busy() { return None; }
+        let desktop = host.desktop.as_mut()?;
+        if !desktop.cleanup_available || !desktop.modal_action_open
+            || manual_request(&desktop.settings, only) != prompt.request
+            || desktop.settings.is_show_reduct_confirmation != prompt.confirmation
+            || desktop.elevated == prompt.elevate
+        {
+            return None;
+        }
+        if !prompt.elevate {
+            desktop.modal_action_open = false;
+            host.start_manual_clean(hwnd, only);
+            return None;
+        }
+        let intent = cleanup_intent(desktop);
+        let portable = desktop.portable;
+        desktop.elevation_pending = true;
+        host.update_dashboard_status();
+        Some((portable, intent))
+    }).flatten();
+    if let Some((portable, intent)) = handoff {
+        let previous_args = portable.then(|| OsString::from("--portable"));
+        let outcome = g2_desktop::request_elevated_handoff(hwnd, previous_args, &intent);
+        with_host(|host| {
+            let Some(desktop) = host.desktop.as_mut() else { return; };
+            desktop.elevation_pending = false;
+            if host.exiting { return; }
+            match outcome {
+                Ok(g2_desktop::ElevationOutcome::Started) => host.request_exit(hwnd, "elevated handoff"),
+                // Returning to the dashboard is the entire cancellation flow.
+                Ok(g2_desktop::ElevationOutcome::Cancelled) => {
+                    let text = PreviewText::ElevationCancelled.get(&desktop.labels).to_owned();
+                    host.set_cleanup_status(text);
                 }
-                Err(hr) => {
-                    let text = PreviewText::PlanFailed.with_error(&desktop.labels, format_args!("0x{hr:08X}"));
+                Err(error) => {
+                    let text = PreviewText::ElevationFailed.with_error(&desktop.labels, error);
+                    // A request from the tray can fail while the window is
+                    // hidden. Surface the existing status area, not a popup.
                     host.show_window_from_tray(hwnd);
                     host.set_cleanup_status(text);
                 }
-                _ => {}
             }
-            None
-        }).flatten();
-        let Some(portable) = handoff else { break; };
-        let previous_args = portable.then(|| OsString::from("--portable"));
-        match g2_desktop::request_elevated_handoff(hwnd, previous_args) {
-            Ok(g2_desktop::ElevationOutcome::Started) => {
-                with_host(|host| host.request_exit(hwnd, "elevated handoff"));
-                break;
-            }
-            Ok(g2_desktop::ElevationOutcome::Cancelled) => {
-                cancelled = with_host(|host| {
-                    let desktop = host.desktop.as_ref()?;
-                    if host.exiting { return None; }
-                    Some(format!("{}\n\n{}", PreviewText::ElevationCancelled.get(&desktop.labels), prompt.content))
-                }).flatten();
-                if cancelled.is_none() { break; }
-            }
-            Err(error) => {
-                with_host(|host| {
-                    if let Some(desktop) = &host.desktop {
-                        host.set_cleanup_status(PreviewText::ElevationFailed.with_error(&desktop.labels, error));
-                    }
-                });
-                break;
-            }
-        }
+        });
     }
     finish_modal_action(hwnd, previous);
 }
@@ -2577,7 +2671,7 @@ fn finish_modal_action(hwnd: Hwnd, previous: Hwnd) {
         host.desktop.as_mut()?.modal_action_open = false;
         if host.exiting || host.main_hwnd() != Some(hwnd) { return None; }
         let _ = host.arm_timer(host.now_ms());
-        host.plan_button.or(host.clean_button)
+        host.elevate_button.or(host.clean_button)
     }).flatten();
     if let Some(button) = fallback && !g2_win_gui::focus_child(hwnd, previous) {
         g2_win_gui::focus_child(hwnd, button);
@@ -2727,7 +2821,7 @@ fn run_settings_tool(hwnd: Hwnd, control: Lparam) {
                 let route = manual_route(desktop.elevated, ManualEntry::Normal,
                     draft.is_show_reduct_confirmation, &manual_request(&draft, None).plan());
                 let access = desktop.access(host.coordinator.is_busy(), host.menu_open);
-                let content = g2_rules::compare(&desktop.labels, &draft, access, route == ManualRoute::Start);
+                let content = g2_rules::compare(&desktop.labels, &draft, access, route != ManualRoute::Confirm);
                 host.desktop.as_mut()?.modal_action_open = true;
                 Some((if ru { "Сравнение команд" } else { "Compare commands" }, content))
             }
@@ -3188,7 +3282,7 @@ impl Host {
         let mut commit_label = None;
         let mut clean_button = None;
         let mut settings_button = None;
-        let mut plan_button = None;
+        let mut elevate_button = None;
         let mut dashboard = None;
         if let Some(desktop) = desktop.as_ref() {
             place_desktop_window(hwnd, hwnd, false, g2_dashboard::DEFAULT_SIZE)
@@ -3205,7 +3299,7 @@ impl Host {
                     hwnd, TrayCommand::Clean.id(), desktop.labels.text(ids::IDS_CLEAN),
                 ).map_err(|error| format!("Cannot create the cleanup button: {error}"))?);
             } else {
-                plan_button = Some(button(PLAN_COMMAND, g2_plan_preview::title(&desktop.labels))?);
+                elevate_button = Some(button(ELEVATE_CLEAN_COMMAND, desktop.labels.text(ids::IDS_CLEAN))?);
             }
             let _ = g2_win_gui::set_topmost(hwnd, desktop.settings.always_on_top);
         } else if wants_main_window {
@@ -3617,7 +3711,7 @@ impl Host {
             commit_label,
             clean_button,
             settings_button,
-            plan_button,
+            elevate_button,
             last_commit_text: None,
             last_rows: None,
             smoke_listview,
@@ -3782,14 +3876,12 @@ impl Host {
         let details = desktop.cleanup_status.visible_result(busy)
             .map(|outcome| outcome.details_label(&desktop.labels));
         let layout_changed = dashboard.show_status(status, details);
-        if let Some(button) = self.plan_button {
-            g2_win_gui::enable_control(button, desktop.cleanup_available && !busy);
-        }
-        if let Some(clean) = self.clean_button {
-            let text = if busy { PreviewText::Cleaning.get(&desktop.labels) }
+        if let Some(clean) = self.clean_button.or(self.elevate_button) {
+            let text = if desktop.elevation_pending { PreviewText::RequestingElevation.get(&desktop.labels) }
+                else if busy { PreviewText::Cleaning.get(&desktop.labels) }
                 else { desktop.labels.text(ids::IDS_CLEAN) };
             let _ = g2_win_gui::set_window_text(clean, text);
-            g2_win_gui::enable_control(clean, desktop.cleanup_available && !busy);
+            g2_win_gui::enable_control(clean, desktop.cleanup_available && !busy && !desktop.elevation_pending);
         }
         if layout_changed { self.layout_main("result details"); }
     }
@@ -3842,7 +3934,7 @@ impl Host {
             g2_win_gui::set_dark_caption(hwnd, dark && self.main_hwnd() == Some(hwnd));
             g2_win_gui::set_rtl_layout(hwnd, rtl);
         }
-        for hwnd in [self.clean_button, self.settings_button, self.plan_button, self.settings_tab,
+        for hwnd in [self.clean_button, self.settings_button, self.elevate_button, self.settings_tab,
             self.settings_status, self.settings_apply_button, self.settings_close_button,
             self.settings_tool_button, self.settings_autostart_button, self.settings_autostart_hint].into_iter().flatten()
         {
@@ -4032,7 +4124,7 @@ impl Host {
             }
             handles.extend(self.clean_button);
             handles.extend(self.settings_button);
-            handles.extend(self.plan_button);
+            handles.extend(self.elevate_button);
         }
         for handle in &handles {
             g2_win_gui::set_control_font(*handle, &font);
@@ -4133,7 +4225,7 @@ impl Host {
             return;
         }
         if let (Some(dashboard), Some(settings), Some(primary)) = (
-            self.dashboard.as_mut(), self.settings_button, self.clean_button.or(self.plan_button),
+            self.dashboard.as_mut(), self.settings_button, self.clean_button.or(self.elevate_button),
         ) {
             if let Err(error) = dashboard.layout(width, height, dpi, settings, primary) {
                 self.log.line(&format!("layout: dashboard update failed: {error}"));
@@ -4708,9 +4800,6 @@ impl Host {
             if let Some(hwnd) = hwnd {
                 let _ = g2_win_gui::set_window_text(hwnd, desktop.labels.text(id));
             }
-        }
-        if let Some(button) = self.plan_button {
-            let _ = g2_win_gui::set_window_text(button, g2_plan_preview::title(&desktop.labels));
         }
         if let Some(button) = self.settings_apply_button {
             let _ = g2_win_gui::set_window_text(button, PreviewText::Apply.get(&desktop.labels));
@@ -6379,20 +6468,27 @@ fn run_desktop(options: DesktopOptions) -> i32 {
     if options.elevated_handoff && !elevated {
         return desktop_error("Elevation handoff requires an elevated token.");
     }
-    let _instance = match g2_desktop::SingleInstanceGuard::acquire(options.elevated_handoff) {
-        Ok(Some(guard)) => guard,
-        Ok(None) if options.import_profile.is_some() => {
-            return desktop_error("Exit the running preview before importing a profile.");
+    // In a live handoff, the old window holds the mutex until its successor
+    // has loaded the profile and built the hidden controls. Ordinary launches
+    // still acquire before any profile access or import.
+    let initial_guard = if options.handoff_ticket.is_some() {
+        None
+    } else {
+        match g2_desktop::SingleInstanceGuard::acquire(options.elevated_handoff) {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) if options.import_profile.is_some() => {
+                return desktop_error("Exit the running preview before importing a profile.");
+            }
+            Ok(None) if options.elevated_handoff => {
+                return desktop_error("The previous preview instance did not exit.");
+            }
+            Ok(None) => match g2_desktop::signal_existing_instance(DESKTOP_WINDOW_CLASS, DESKTOP_WINDOW_TITLE) {
+                Ok(true) => return 0,
+                Ok(false) => return desktop_error("The running preview window is unavailable."),
+                Err(error) => return desktop_error(format!("Cannot activate the preview: {error}")),
+            },
+            Err(error) => return desktop_error(format!("Cannot open the preview instance mutex: {error}")),
         }
-        Ok(None) if options.elevated_handoff => {
-            return desktop_error("The previous preview instance did not exit.");
-        }
-        Ok(None) => match g2_desktop::signal_existing_instance(DESKTOP_WINDOW_CLASS, DESKTOP_WINDOW_TITLE) {
-            Ok(true) => return 0,
-            Ok(false) => return desktop_error("The running preview window is unavailable."),
-            Err(error) => return desktop_error(format!("Cannot activate the preview: {error}")),
-        },
-        Err(error) => return desktop_error(format!("Cannot open the preview instance mutex: {error}")),
     };
     let log = Logger::silent(origin);
     let environment = ProfileEnvironment::from_process(options.portable);
@@ -6416,6 +6512,10 @@ fn run_desktop(options: DesktopOptions) -> i32 {
     });
     let profile_error = loaded.read_error.as_ref()
         .filter(|error| **error != config::ProfileError::NotFound);
+    if options.handoff_ticket.is_some() && profile_error.is_some() {
+        // The requesting process retains its window and reports the failure.
+        return 1;
+    }
     let catalog = LocaleCatalog::load(&g2_locale::locale_path(&environment.exe_dir)).unwrap_or_default();
     let labels = catalog.select(loaded.settings.language.as_deref());
     let desktop = DesktopRuntime {
@@ -6437,28 +6537,51 @@ fn run_desktop(options: DesktopOptions) -> i32 {
         low_sample: None,
         log_health: Cell::new(LogHealth::Unknown),
         modal_action_open: false,
+        elevation_pending: false,
         tray_available: false,
         autostart_action: None,
         dark: false,
     };
-    let host = match Host::new(origin, HostMode::Desktop(Box::new(desktop)), log.clone()) {
+    let mut host = match Host::new(origin, HostMode::Desktop(Box::new(desktop)), log.clone()) {
         Ok(host) => host,
         Err(error) => return desktop_error(error),
     };
     let Some(main_window) = host.main_hwnd() else {
         return desktop_error("The preview window is unavailable.");
     };
+    let (_instance, received) = if let Some(ticket) = &options.handoff_ticket {
+        // Prove the timer can be armed before allowing the old UI to exit.
+        // Do not register a competing hotkey, publish a tray icon, dispatch
+        // work or show this window until ownership has actually transferred.
+        if host.arm_timer(host.now_ms()).is_err() { return 1; }
+        let (received, receipt) = match ticket.claim() {
+            Ok(intent) => intent,
+            Err(_) => return 1,
+        };
+        match g2_desktop::SingleInstanceGuard::acquire(true) {
+            Ok(Some(guard)) if receipt.committed() => (Some(guard), received),
+            // A later ordinary exit must never turn a failed handoff into a cleanup.
+            Ok(Some(_)) => return 1,
+            Ok(None) => return desktop_error("The previous preview instance did not exit."),
+            Err(error) => return desktop_error(format!("Cannot open the preview instance mutex: {error}")),
+        }
+    } else { (initial_guard, None) };
     replace_host(Some(host));
     let started = with_host(|host| {
         host.initialize_desktop();
-        host.arm_timer(host.now_ms())
+        if options.handoff_ticket.is_some() { Ok(()) } else { host.arm_timer(host.now_ms()) }
     });
     if let Some(Err(error)) = started {
         drop_host_with_cleanup(&log, "SetTimer failure");
         return desktop_error(error);
     }
     if options.elevated_handoff {
-        run_manual_command(main_window, ManualEntry::Handoff, None);
+        let entry = with_host(|host| host.desktop.as_ref().map(|desktop| {
+            handoff_entry(received.as_ref(), &cleanup_intent(desktop))
+        })).flatten();
+        if let Some(entry) = entry {
+            run_manual_command(main_window, entry, None);
+        }
     }
     let loop_result = g2_win_gui::run_desktop_message_loop(main_window, |hwnd| {
         g2_win_gui::is_window_visible(hwnd) && with_host(|host| {
@@ -6898,32 +7021,93 @@ mod tests {
         assert!(!is_clean_command(clean, 0x5678, Some(button)));
         assert!(!is_clean_command(clean, 0x1234, None));
         assert!(!is_clean_command(clean | (1 << 16), 0x1234, Some(button)));
-        assert!(!is_clean_command(PLAN_COMMAND as Wparam, 0, Some(button)));
+        assert!(!is_clean_command(ELEVATE_CLEAN_COMMAND as Wparam, 0, Some(button)));
     }
 
     #[test]
-    fn manual_review_handoff_reloads_the_profile_even_if_confirmation_is_off() {
-        let mut settings = G2Settings { reduct_mask: 0x01, is_show_reduct_confirmation: false, ..G2Settings::default() };
-        let before = manual_request(&settings, None).plan();
-        assert_eq!(manual_route(false, ManualEntry::Normal, false, &before), ManualRoute::Preview);
-        settings.reduct_mask = 0x80;
-        let after = manual_request(&settings, None).plan();
-        assert_eq!(after.effective_mask, 0x80);
-        assert_ne!(before.request, after.request);
-        assert_eq!(manual_route(true, ManualEntry::Handoff, false, &after), ManualRoute::Confirm);
-        assert_eq!(manual_route(true, ManualEntry::RequireReview, false, &after), ManualRoute::Confirm);
-        assert_eq!(manual_route(true, ManualEntry::Normal, true, &after), ManualRoute::Confirm);
-        assert_eq!(manual_route(true, ManualEntry::Normal, false, &after), ManualRoute::Start);
-        for mask in [0, 0x100, 0x101] {
-            settings.reduct_mask = mask;
+    fn standard_token_button_only_accepts_a_click_from_the_actual_control() {
+        let button = Hwnd::from_raw(0x5678usize as _);
+        let id = ELEVATE_CLEAN_COMMAND as Wparam;
+        assert!(is_elevate_click(id, 0x5678, Some(button)));
+        assert!(!is_elevate_click(id, 0x5678, None));
+        assert!(!is_elevate_click(id, 0, Some(button)));
+        assert!(!is_elevate_click(id, 0xbeef, Some(button)));
+        assert!(!is_elevate_click(id | (1 << 16), 0x5678, Some(button)));
+        assert!(!is_elevate_click(VIEW_PLAN_COMMAND as Wparam, 0, Some(button)));
+        assert!(!is_clean_command(VIEW_PLAN_COMMAND as Wparam, 0, Some(button)));
+    }
+
+    #[test]
+    fn default_manual_action_goes_straight_to_windows_or_the_worker() {
+        let settings = G2Settings::default();
+        assert!(!settings.is_show_reduct_confirmation && !settings.balloon_clean_results);
+        let plan = manual_request(&settings, None).plan();
+        assert_eq!(plan.effective_mask, mask::DEFAULT);
+        for (elevated, route) in [(false, ManualRoute::Elevate), (true, ManualRoute::Start)] {
+            assert_eq!(manual_route(elevated, ManualEntry::Normal, false, &plan), route);
+            assert_eq!(manual_route(elevated, ManualEntry::Normal, true, &plan), ManualRoute::Confirm);
+        }
+    }
+
+    #[test]
+    fn manual_masks_and_split_actions_never_silently_substitute_or_run_freeze_regions() {
+        for raw in 0..=0x1ff {
+            let settings = G2Settings { reduct_mask: raw, ..G2Settings::default() };
             let plan = manual_request(&settings, None).plan();
-            assert_eq!(manual_route(true, ManualEntry::Normal, false, &plan), ManualRoute::Confirm);
+            let warn = raw == 0 || raw > 0xff || raw & mask::FREEZES != 0;
+            for elevated in [false, true] {
+                let route = if warn { ManualRoute::Confirm }
+                    else if elevated { ManualRoute::Start } else { ManualRoute::Elevate };
+                assert_eq!(manual_route(elevated, ManualEntry::Normal, false, &plan), route, "{raw:#x}");
+                assert_eq!(manual_route(elevated, ManualEntry::Normal, true, &plan), ManualRoute::Confirm);
+            }
         }
-        for arg in ["--enable-preview-auto", "--import-profile", "--import-ansi-profile"] {
-            let mut args = vec![g2_desktop::ELEVATED_HANDOFF_ARG, arg];
+        let profile = G2Settings { reduct_mask: 0xff, ..G2Settings::default() };
+        for region in mask::Region::ORDER {
+            let plan = manual_request(&profile, Some(region)).plan();
+            let warn = region.bit() & mask::FREEZES != 0;
+            assert_eq!(manual_route(true, ManualEntry::Normal, false, &plan) == ManualRoute::Confirm, warn);
+        }
+    }
+
+    #[test]
+    fn handoff_consent_is_bound_to_profile_mask_confirmation_and_portability() {
+        use g2_desktop::HandoffIntent;
+        let path = Path::new(r"C:\Temp\Профиль.ini");
+        for (raw, ask) in [(mask::DEFAULT, false), (mask::FREEZES, false), (1, true), (0x100, false)] {
+            let plan = manual_request(&G2Settings { reduct_mask: raw, ..G2Settings::default() }, None).plan();
+            let request = HandoffIntent::new(path, raw, ask, true);
+            let fresh = HandoffIntent::new(path, raw, ask, true);
+            let verified = handoff_entry(Some(&request), &fresh);
+            assert_eq!(verified, ManualEntry::VerifiedHandoff);
+            assert_eq!(manual_route(true, verified, ask, &plan), ManualRoute::Start);
+            assert_ne!(manual_route(false, verified, ask, &plan), ManualRoute::Start);
+            for changed in [
+                None,
+                Some(HandoffIntent::new(path, raw ^ 1, ask, true)),
+                Some(HandoffIntent::new(path, raw, !ask, true)),
+                Some(HandoffIntent::new(path, raw, ask, false)),
+                Some(HandoffIntent::new(Path::new("other.ini"), raw, ask, true)),
+            ] {
+                let entry = handoff_entry(changed.as_ref(), &fresh);
+                assert_eq!(entry, ManualEntry::RecheckHandoff);
+                assert_eq!(manual_route(true, entry, ask, &plan), ManualRoute::Confirm);
+            }
+        }
+    }
+
+    #[test]
+    fn internal_handoff_switches_cannot_be_combined_with_other_launch_modes() {
+        let flag = g2_desktop::ELEVATED_HANDOFF_ARG;
+        for arg in ["--enable-preview-auto", "--import-profile", "--import-ansi-profile",
+            "--start-minimized", "--smoke", flag, "--handoff-intent=", "--handoff-intent=bad"] {
+            let mut args = vec![flag, arg];
             if arg.contains("import") { args.push("ignored.ini"); }
-            assert!(matches!(parse_args(args), CliAction::Error(_)));
+            assert!(matches!(parse_args(args), CliAction::Error(_)), "{arg}");
         }
+        assert!(matches!(parse_args([flag]), CliAction::Desktop(
+            DesktopOptions { elevated_handoff: true, handoff_ticket: None, .. }
+        )));
     }
 
     #[test]
@@ -6932,9 +7116,9 @@ mod tests {
         let english = Labels::english();
         let russian = catalog.select(Some("ru"));
         let turkish = catalog.select(Some("Türkçe"));
-        let hint = DesktopStatus::Hint(PreviewText::NeedsAdministrator);
-        assert_eq!(hint.text(&english, false, false, None), "Administrator rights are needed to clean memory.");
-        assert_eq!(hint.text(&russian, false, false, Some("hotkey")), "Для очистки памяти нужны права администратора.");
+        let hint = DesktopStatus::Hint(PreviewText::ElevationHint);
+        assert_eq!(hint.text(&english, false, false, None), "Windows will ask for permission to clean memory.");
+        assert_eq!(hint.text(&russian, false, false, Some("hotkey")), "При запуске очистки Windows запросит разрешение.");
         let empty = DesktopStatus::Message(String::new());
         assert_eq!(empty.text(&russian, false, false, None), hint.text(&russian, false, false, None));
         assert_eq!(empty.text(&russian, false, false, Some("hotkey")), "hotkey");

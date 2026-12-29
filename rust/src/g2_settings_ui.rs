@@ -86,6 +86,15 @@ impl Description {
     fn label_text(self, labels: &Labels) -> &str {
         let text = labels.text(self.label);
         match (self.field, labels.language(), text) {
+            // These switches affect the app's prompt and notification only.
+            // Windows can still request elevation, and the dashboard keeps the result.
+            (Field::Confirm, _, "Confirm memory cleaning start") => "Confirm manual cleanup in Mem Reduct",
+            (Field::Confirm, "Русский", "Требовать подтверждение запуска очистки") =>
+                "Подтверждать ручную очистку в Mem Reduct",
+            (Field::NotificationResult, _, "Show memory cleaning results") =>
+                "Show a notification after cleanup",
+            (Field::NotificationResult, "Русский", "Показывать результат очистки памяти") =>
+                "Показывать уведомление о результате очистки",
             (Field::AutoThresholdEnabled, _, _) => labels.threshold_label(self.label),
             (Field::WarningLevel, ENGLISH, "\"Warning level\" started at: (%)") => "Warning at or above: (%)",
             (Field::DangerLevel, ENGLISH, "\"Danger level\" started at: (%)") => "Critical at or above: (%)",
@@ -129,9 +138,6 @@ impl Description {
             // Correct only the shipped wording. Respect a customized catalog.
             (Field::HotkeyEnabled, "Русский", "Очистка памяти:") => "Очистка по горячей клавише".to_owned(),
             (Field::HotkeyEnabled, ENGLISH, "Clean memory:") => "Clean memory with a hotkey".to_owned(),
-            (Field::Confirm, _, "Confirm memory cleaning start") => "Ask before manual cleanup".to_owned(),
-            (Field::Confirm, "Русский", "Требовать подтверждение запуска очистки") =>
-                "Запрашивать подтверждение перед ручной очисткой".to_owned(),
             (Field::ChangeBackground, ENGLISH, "Change background color (instead text and border)") =>
                 "Change the background color instead of the text and border".to_owned(),
             (Field::ChangeBackground, "Română",
@@ -2363,6 +2369,29 @@ mod tests {
     }
 
     #[test]
+    fn manual_prompt_and_notification_labels_describe_separate_options() {
+        let confirm = check(Field::Confirm, ids::IDS_REDUCTCONFIRMATION_CHK);
+        let result = check(Field::NotificationResult, ids::IDS_SHOW_CLEAN_RESULT_CHK);
+        let catalog = crate::g2_locale::LocaleCatalog::parse(
+            "[Русский]\n041=Требовать подтверждение запуска очистки\n071=Показывать результат очистки памяти\n"
+        );
+        for (labels, prompt, notification) in [
+            (Labels::english(), "Confirm manual cleanup in Mem Reduct", "Show a notification after cleanup"),
+            (catalog.select(Some("ru")), "Подтверждать ручную очистку в Mem Reduct",
+                "Показывать уведомление о результате очистки"),
+        ] {
+            for (field, expected) in [(confirm, prompt), (result, notification)] {
+                assert_eq!(field.caption(&labels), expected);
+                assert_eq!(field.text(&labels), expected);
+            }
+        }
+        let custom = crate::g2_locale::LocaleCatalog::parse("[Русский]\n041=Мой запрос\n071=Мой результат\n")
+            .select(Some("ru"));
+        assert_eq!(confirm.caption(&custom), "Мой запрос");
+        assert_eq!(result.caption(&custom), "Мой результат");
+    }
+
+    #[test]
     fn shipped_clarifications_respect_custom_wording() {
         let catalog = crate::g2_locale::LocaleCatalog::parse(
             "[Русский]\n037=Оповещения\n053=Моя клавиша\n089=Мои параметры автоочистки\n"
@@ -2570,6 +2599,25 @@ mod tests {
         for invalid in [0, 0x027B, 0x1270, 0x0211] {
             assert!(!valid_hotkey(invalid));
         }
+    }
+
+    #[test]
+    fn confirmation_and_notification_switches_round_trip_independently() {
+        let mut current = G2Settings::default();
+        for (key, value) in [
+            ("IsShowReductConfirmation", "1"),
+            ("BalloonCleanResults", "1"),
+            ("IsShowReductConfirmation", "0"),
+            ("BalloonCleanResults", "0"),
+        ] {
+            let mut next = current.clone();
+            next.apply_pairs([(key, value)]);
+            let updates = changes(&current, &next);
+            assert_eq!(updates, [(key, value.to_owned())]);
+            current.apply_pairs(updates);
+            assert_eq!(current, next);
+        }
+        assert_eq!(current, G2Settings::default());
     }
 
     #[test]

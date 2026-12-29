@@ -3,7 +3,8 @@
     Run only the UI Automation fixture on a separate Win32 desktop under the
     caller's ordinary token. Never switch the user's input desktop. Explorer,
     real foreground navigation and tray tests belong to separate probes.
-    -Plan selects the read-only plan and Escape checks instead of Settings.
+    -Plan posts the separate read-only command (208) and checks Close/Escape.
+    The ordinary cleanup button (203) is inspected without invoking it.
     -Diagnostics checks the logging flag and JSONL output on a temporary
     portable profile, with no keyboard injection or cleanup operations.
 #>
@@ -49,7 +50,7 @@ if ($Plan -or $Diagnostics) {
     try {
         if ([Threading.Mutex]::TryOpenExisting('Local\MemReduct.RsGui.Preview.Instance.v1', [ref]$slot)) {
             $blocked = [ordered]@{
-                schema=if ($Diagnostics) { 'memreduct-diagnostics-uia/1' } else { 'memreduct-plan-uia/1' }
+                schema=if ($Diagnostics) { 'memreduct-diagnostics-uia/1' } else { 'memreduct-plan-uia/2' }
                 status='blocked'; passed=$false
                 exeSha256=(Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash
                 guiLaunched=$false; isolatedDesktop=$false; error='Preview slot occupied'
@@ -149,7 +150,7 @@ if ($Diagnostics) {
         'onlyDiagnosticFlagChanged', 'profile_repeat', 'repeatUnchanged', 'languageUnchangedLog',
         'restartUnchangedLog', 'profile_disable', 'disablePreservesLog', 'finalLogUnchanged', 'noCleanupLog',
         'watchControl', 'observeOnly', 'observeOff', 'compareTool', 'testButton', 'lockedNoWrite',
-        'probeWritten', 'v1Preserved', 'draftOptOut', 'draftCompared', 'compareUnchanged',
+        'probeWritten', 'v1Preserved', 'draftOptOut', 'directCompared', 'draftCompared', 'compareUnchanged',
         'incompletePreserved', 'limitPreserved', 'lowObserved', 'blockedHistory', 'historyPreserved',
         'pending_cancel', 'pending_enable', 'pending_disable', 'stableRecoveryHint'
     )) {
@@ -165,12 +166,15 @@ if ($Diagnostics) {
     exit 0
 }
 if ($Plan) {
-    if ($result.schema -ne 'memreduct-plan-uia/1' -or $result.status -ne 'passed' -or !$result.guiLaunched -or
-        $result.completedCases -ne 3 -or ($result.plans.language -join ',') -cne 'English,Русский,العربية') {
+    if ($result.schema -cne 'memreduct-plan-uia/2' -or $result.status -ne 'passed' -or !$result.guiLaunched -or
+        $result.completedCases -ne 3 -or ($result.plans.language -join ',') -cne 'English,Русский,العربية' -or
+        ($result.plans.mask -join ',') -cne '0x80,0x100,0xFF' -or
+        ($result.plans.cleanCaption -join ',') -cne 'Clean memory,Очистить память,محو الذاكرة') {
         throw 'Missing plan languages'
     }
     foreach ($case in $result.plans) {
-        if ($case.planButton -ne 203 -or $case.actionButton -ne 100 -or !$case.cancelFocused -or
+        if ($case.planCommand -ne 208 -or $case.cleanButton -ne 203 -or $case.closeButton -ne 8 -or
+            $null -ne $case.actionButton -or !$case.closeFocused -or
             !$case.escape -or !$case.focusReturned -or !$case.profileUnchanged -or
             $case.rtl -ne ($case.language -ceq 'العربية')) { throw 'Incomplete plan verification' }
     }

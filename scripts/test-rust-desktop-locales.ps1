@@ -354,14 +354,13 @@ function Get-ExpectedTrayPopupEntries($Labels, [string]$Language) {
     if ($thresholdLabels.ContainsKey($Language) -and $thresholdTitle -ceq $thresholdLabels[$Language][0]) {
         $thresholdTitle = $thresholdLabels[$Language][1]
     }
-    $plan = if ($russian) { 'План очистки…' } else { 'Cleanup plan…' }
     $areas = if ($russian) { 'Области в профиле' } elseif ($Language -ceq 'English') { 'Saved memory areas' } else { $Labels['014'] }
     $watch = if ($russian) { 'Наблюдать за правилами без автоочистки' } else { 'Observe rules without auto cleanup' }
     $pause = if ($russian) { 'Приостановить автоочистку' } else { 'Pause auto cleanup' }
     @(
         New-TrayMenuEntry 164 $Labels['012']
         $separator
-        New-TrayMenuEntry 165 $plan
+        New-TrayMenuEntry 165 $Labels['017']
         $separator
         New-TrayMenuEntry -Label $areas -Children $regions
         New-TrayMenuEntry -Label $thresholdTitle -Children $threshold
@@ -468,7 +467,9 @@ function Get-LocaleResult([string]$Language, $Expected, [string]$ExpectedSaved, 
         phase = $Phase
         language = $Language
         expected = [ordered]@{
-            elevate = if ($russian) { 'План очистки' } else { 'Cleanup plan' }
+            # Keep the /3 report key. Both the ordinary button and the tray
+            # command use the full catalog label. This test invokes neither.
+            elevate = $Expected['017']
             apply = if ($russian) { 'Применить' } else { 'Apply' }
             settings = $Expected['004']
             mainRtlStyle = $ExpectedStyle

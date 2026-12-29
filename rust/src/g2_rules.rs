@@ -165,7 +165,7 @@ pub(crate) fn describe(
 }
 
 pub(crate) fn compare(
-    labels: &Labels, s: &G2Settings, access: Access, immediate: bool,
+    labels: &Labels, s: &G2Settings, access: Access, without_dialog: bool,
 ) -> String {
     let ru = labels.language() == "Русский";
     let t = |r: &'static str, e: &'static str| if ru { r } else { e };
@@ -173,12 +173,12 @@ pub(crate) fn compare(
     let mut lines = vec![t("Черновик · без сохранения и запуска", "Draft · no changes or cleanup").to_owned()];
     let manual_state = if !access.available { t("очистка недоступна", "cleanup unavailable") }
         else if access.busy { t("занято", "busy") }
-        else if !access.elevated { t("план → запрос прав → подтверждение", "plan → elevation → confirmation") }
-        else if immediate { t("сразу", "immediately") }
+        else if !access.elevated && without_dialog { t("запрос Windows → очистка", "Windows permission → cleanup") }
+        else if !access.elevated { t("подтверждение → запрос Windows", "confirmation → Windows permission") }
+        else if without_dialog { t("сразу", "immediately") }
         else { t("с подтверждением", "confirmation required") };
     let key_state = if !s.hotkey_clean_enable { t("выключена", "disabled") }
-        else if !access.available || access.busy || !access.elevated { manual_state }
-        else { t("всегда с подтверждением", "always asks for confirmation") };
+        else { manual_state };
     lines.push(format!("{} · 0x{:02X} · {manual_state}", t("Кнопка", "Button"), manual.effective_mask));
     lines.push(format!("{} · 0x{:02X} · {key_state}", t("Горячая клавиша", "Hotkey"), manual.effective_mask));
     let enabled = s.autoreduct_enable || s.autoreduct_interval_enable;
@@ -356,6 +356,21 @@ mod tests {
         let (title, detail) = view(&high, 5_011);
         assert!(title.contains("waiting for RAM"));
         assert_eq!(detail, "RAM ? / 80% · stale sample");
+    }
+
+    #[test]
+    fn comparison_matches_button_and_hotkey_with_at_most_one_app_question() {
+        let settings = G2Settings { hotkey_clean_enable: true, ..G2Settings::default() };
+        for (elevated, direct, expected) in [
+            (true, true, "immediately"),
+            (true, false, "confirmation required"),
+            (false, true, "Windows permission → cleanup"),
+            (false, false, "confirmation → Windows permission"),
+        ] {
+            let view = compare(&Labels::english(), &settings, Access { elevated, ..access() }, direct);
+            assert!(view.lines().nth(1).unwrap().ends_with(expected), "{view}");
+            assert!(view.lines().nth(2).unwrap().ends_with(expected), "{view}");
+        }
     }
 
     #[test]
