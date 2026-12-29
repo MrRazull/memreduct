@@ -431,11 +431,11 @@ where
 // ---------------------------------------------------------------------------
 
 fn tooltip_labels(labels: &Labels) -> TooltipLabels {
-    use g2_locale::ids::{IDS_GROUP_1, IDS_GROUP_2, IDS_GROUP_3};
+    use g2_locale::ids::IDS_GROUP_1;
     TooltipLabels {
         physical: labels.text(IDS_GROUP_1).to_owned(),
-        pagefile: labels.text(IDS_GROUP_2).to_owned(),
-        system_cache: labels.text(IDS_GROUP_3).to_owned(),
+        pagefile: labels.pagefile_title().to_owned(),
+        system_cache: labels.cache_title().to_owned(),
         unknown: "n/a".to_owned(),
         russian: labels.language() == "Русский",
     }
@@ -1414,6 +1414,16 @@ struct Host {
 enum LogHealth { Unknown, Written, Full, Failed }
 
 impl LogHealth {
+    fn test_control(self, ru: bool, saved: bool, draft: bool) -> (&'static str, bool) {
+        match (saved, draft, ru) {
+            (true, false, true) => ("Нажмите «Применить», чтобы отключить диагностику.", false),
+            (true, false, false) => ("Select Apply to turn off diagnostics.", false),
+            (false, true, true) => ("Нажмите «Применить», чтобы включить диагностику.", false),
+            (false, true, false) => ("Select Apply to turn on diagnostics.", false),
+            _ => (self.label(ru, saved), saved && draft),
+        }
+    }
+
     fn label(self, ru: bool, enabled: bool) -> &'static str {
         match (enabled, self, ru) {
             (false, _, true) => "Для проверки включите диагностику и нажмите «Применить».",
@@ -1427,6 +1437,19 @@ impl LogHealth {
             (_, Self::Failed, true) => "Сбой записи. Проверьте доступ, свободное место и целостность журнала.",
             (_, Self::Failed, false) => "Write failed. Check folder access, disk space and the log file.",
         }
+    }
+}
+
+// A transient sharing/writer conflict does not invalidate the in-memory
+// scheduler. Undecodable or incompatible history does, even after startup.
+fn history_problem_on_write(error: &g2_store::StoreError) -> Option<g2_store::HistoryProblem> {
+    use g2_store::{HistoryProblem, StoreError};
+    match error {
+        StoreError::InvalidValue { key, .. } if key == g2_store::STATISTIC_LAST_REDUCT_KEY =>
+            Some(HistoryProblem::InvalidStatistic),
+        StoreError::InvalidValue { .. } => Some(HistoryProblem::InvalidAutoHistory),
+        StoreError::Profile(_) => Some(HistoryProblem::Unreadable),
+        StoreError::Io { .. } | StoreError::InvalidKey { .. } => None,
     }
 }
 
@@ -1534,8 +1557,16 @@ enum HostMode<'a> {
 }
 
 fn desktop_policy(desktop: &DesktopRuntime) -> AutoPolicy {
-    if desktop.allow_auto && desktop.elevated && desktop.cleanup_available && desktop.startup_history.is_ok() {
-        g2_config::auto_policy(&desktop.settings)
+    active_policy(&desktop.settings, desktop.access(false, false))
+}
+
+// The scheduler still owns pauses and busy jobs. An empty automatic plan,
+// however, must never count as a failed attempt or alter retry history.
+fn active_policy(settings: &G2Settings, access: Access) -> AutoPolicy {
+    if access.opted_in && access.elevated && access.available && access.history_problem.is_none()
+        && g2_rules::has_automatic_actions(settings)
+    {
+        g2_config::auto_policy(settings)
     } else {
         AutoPolicy::default()
     }
@@ -1779,6 +1810,15 @@ extern "system" fn window_proc(
             with_host(|host| host.on_job_done(hwnd, wparam, lparam));
             0
         }
+        g2_settings_ui::DIAGNOSTIC_DRAFT_CHANGED => {
+            with_host(|host| {
+                if !host.exiting && host.settings_window.as_ref().map(Window::hwnd) == Some(hwnd)
+                    && host.active_settings_page == 4 && g2_win_gui::is_window_visible(hwnd) {
+                    host.refresh_settings_tool();
+                }
+            });
+            0
+        }
         WM_APP_RESTORE_TRAY => {
             with_host(|host| {
                 if host.main_hwnd() == Some(hwnd) && !host.exiting && TRAY_RESTORE_PENDING.replace(false) {
@@ -1925,7 +1965,7 @@ extern "system" fn window_proc(
                     host.plan_button.is_some_and(|button| button.as_raw() as Lparam == lparam)
                 }) == Some(true) => run_manual_command(hwnd, ManualEntry::RequireReview, None),
                 g2_dashboard::DETAILS_COMMAND if wparam >> 16 == 0 => run_result_details(hwnd, lparam),
-                SETTINGS_APPLY_COMMAND => run_apply_command(hwnd, lparam),
+                SETTINGS_APPLY_COMMAND if wparam >> 16 == 0 => run_apply_command(hwnd, lparam),
                 SETTINGS_TOOL_COMMAND if wparam >> 16 == 0 => run_settings_tool(hwnd, lparam),
                 TRAY_OBSERVE | TRAY_PAUSE if wparam >> 16 == 0 && lparam == 0 => {
                     with_host(|host| {
@@ -1963,7 +2003,7 @@ extern "system" fn window_proc(
             // Only style the real desktop push buttons. The native split
             // button retains its entire renderer, including its arrow hit area.
             if matches!(wparam as u32, PLAN_COMMAND | g2_dashboard::DETAILS_COMMAND | SETTINGS_APPLY_COMMAND
-                | SETTINGS_CLOSE_COMMAND | SETTINGS_AUTOSTART_COMMAND)
+                | SETTINGS_CLOSE_COMMAND | SETTINGS_AUTOSTART_COMMAND | SETTINGS_TOOL_COMMAND)
                 || wparam == TrayCommand::Settings.id() as usize
             {
                 // SAFETY: This is the synchronous WM_NOTIFY payload. The
@@ -2261,7 +2301,7 @@ fn build_desktop_tray_menu(
             settings.autoreduct_enable && current == value, elevated,
         )?;
     }
-    menu.append_submenu(threshold, labels.text(ids::IDS_TRAY_POPUP_2))?;
+    menu.append_submenu(threshold, labels.threshold_label(ids::IDS_TRAY_POPUP_2))?;
 
     let mut interval = PopupMenu::new()?;
     interval.append_item_state(
@@ -2271,7 +2311,7 @@ fn build_desktop_tray_menu(
     let current = u32::from(settings.autoreduct_interval_value);
     for value in tray_presets(current, TRAY_MAX_INTERVAL) {
         interval.append_item_state(
-            TRAY_INTERVAL_BASE + value, &format!("{value} min."),
+            TRAY_INTERVAL_BASE + value, &format!("{value} {}", if ru { "мин." } else { "min." }),
             settings.autoreduct_interval_enable && current == value, elevated,
         )?;
     }
@@ -2566,21 +2606,27 @@ fn run_result_details(hwnd: Hwnd, control: Lparam) {
 
 fn run_task_manager_action(hwnd: Hwnd) {
     let prompt = with_host(|host| {
+        if host.exiting || host.main_hwnd() != Some(hwnd) || host.menu_open { return None; }
         let desktop = host.desktop.as_mut()?;
+        if desktop.modal_action_open { return None; }
         desktop.modal_action_open = true;
-        Some(desktop.elevated)
+        Some((desktop.elevated, desktop.labels.language() == "Русский"))
     }).flatten();
-    let Some(prompt) = prompt else { return; };
-    let accepted = !prompt || g2_win_gui::confirm(hwnd, DESKTOP_WINDOW_TITLE, "Open Task Manager?");
-    let result = accepted.then(g2_desktop::open_task_manager);
+    let Some((elevated, ru)) = prompt else { return; };
+    let accepted = !elevated || g2_win_gui::confirm(hwnd, DESKTOP_WINDOW_TITLE,
+        if ru { "Открыть Диспетчер задач?" } else { "Open Task Manager?" });
+    let active = with_host(|host| !host.exiting && host.main_hwnd() == Some(hwnd)).unwrap_or(false);
+    let result = (accepted && active).then(g2_desktop::open_task_manager);
     with_host(|host| {
         if let Some(desktop) = host.desktop.as_mut() {
             desktop.modal_action_open = false;
         }
         if let Some(Err(error)) = result {
             host.show_window_from_tray(hwnd);
-            host.set_cleanup_status(format!("Cannot open Task Manager: {error}"));
+            let hint = if ru { "Не удалось открыть Диспетчер задач" } else { "Cannot open Task Manager" };
+            host.set_cleanup_status(format!("{hint}: {error}"));
         }
+        let _ = host.arm_timer(host.now_ms());
     });
 }
 
@@ -2644,21 +2690,22 @@ fn run_tray_setting(hwnd: Hwnd, edit: TraySetting) {
         }
         if edit.requires_warning(&desktop.settings) {
             desktop.modal_action_open = true;
-            Some(desktop.labels.text(ids::IDS_QUESTION_WARNING).to_owned())
+            Some((desktop.labels.text(ids::IDS_QUESTION_WARNING).to_owned(), desktop.settings.clone()))
         } else {
             host.apply_tray_setting(hwnd, edit);
             None
         }
     }).flatten();
-    if let Some(question) = prompt {
+    if let Some((question, reviewed)) = prompt {
         let accepted = g2_win_gui::confirm(hwnd, DESKTOP_WINDOW_TITLE, &question);
         with_host(|host| {
-            if let Some(desktop) = host.desktop.as_mut() {
-                desktop.modal_action_open = false;
-            }
-            if accepted && !host.exiting {
+            let Some(desktop) = host.desktop.as_mut() else { return; };
+            desktop.modal_action_open = false;
+            let unchanged = desktop.settings == reviewed;
+            if accepted && unchanged && !host.exiting && host.main_hwnd() == Some(hwnd) {
                 host.apply_tray_setting(hwnd, edit);
             }
+            if !host.exiting { let _ = host.arm_timer(host.now_ms()); }
         });
     }
 }
@@ -2684,17 +2731,30 @@ fn run_settings_tool(hwnd: Hwnd, control: Lparam) {
                 host.desktop.as_mut()?.modal_action_open = true;
                 Some((if ru { "Сравнение команд" } else { "Compare commands" }, content))
             }
+            2 => {
+                let message = match host.settings_editor.as_ref()?.improve_contrast() {
+                    Ok(true) if ru => "Цвета в черновике изменены. Нажмите «Применить», чтобы сохранить.",
+                    Ok(true) => "Draft colors adjusted. Select Apply to save them.",
+                    Ok(false) if ru => "Для непрозрачных пар коррекция не нужна. Прозрачный фон зависит от панели задач.",
+                    Ok(false) => "Opaque pairs need no adjustment. Transparent colors depend on the taskbar.",
+                    Err(error) => { host.set_settings_status(&error); return None; }
+                };
+                host.set_settings_status(message);
+                None
+            }
             3 => { host.toggle_rule_mode(RuleMode::Observe); None }
             4 => {
                 // A draft never grants permission to write a file. Also respect
                 // a pending opt-out while the user is still editing the page.
-                if desktop.settings.diagnostic_logging && host.settings_editor.as_ref()?.diagnostics_checked() {
+                let (hint, allowed) = desktop.log_health.get().test_control(ru,
+                    desktop.settings.diagnostic_logging, host.settings_editor.as_ref()?.diagnostics_checked());
+                if allowed {
                     let result = desktop.record_write(g2_diagnostics::append_check(&desktop.profile));
                     let mut text = desktop.log_health.get().label(ru, true).to_owned();
                     if let Err(error) = result { text.push_str(&format!(" ({error})")); }
                     host.set_settings_status(&text);
                 } else {
-                    host.set_settings_status(LogHealth::Unknown.label(ru, false));
+                    host.set_settings_status(hint);
                 }
                 None
             }
@@ -2718,10 +2778,22 @@ fn run_settings_tool(hwnd: Hwnd, control: Lparam) {
     }
 }
 
+fn approved_settings(
+    accepted: bool, reviewed: G2Settings, current: impl FnOnce() -> Result<G2Settings, String>, ru: bool,
+) -> Result<Option<G2Settings>, String> {
+    if !accepted { return Ok(None); }
+    if current()? != reviewed {
+        return Err(if ru { "Настройки изменились. Проверьте их и нажмите «Применить» ещё раз." }
+            else { "Settings changed. Review them and select Apply again." }.to_owned());
+    }
+    Ok(Some(reviewed))
+}
+
 fn run_apply_command(hwnd: Hwnd, control: Lparam) {
     let prompt = with_host(|host| {
         if host.exiting || host.settings_window.as_ref().map(Window::hwnd) != Some(hwnd)
             || host.settings_apply_button.map(|button| button.as_raw() as Lparam) != Some(control)
+            || !g2_win_gui::is_window_visible(hwnd)
         {
             return None;
         }
@@ -2741,27 +2813,32 @@ fn run_apply_command(hwnd: Hwnd, control: Lparam) {
             & mask::FREEZES != 0;
         if enables_freeze_regions || (settings.allow_standby_list_cleanup && !desktop.settings.allow_standby_list_cleanup) {
             desktop.modal_action_open = true;
-            Some(desktop.labels.text(ids::IDS_QUESTION_WARNING).to_owned())
+            Some((desktop.labels.text(ids::IDS_QUESTION_WARNING).to_owned(), settings))
         } else {
-            host.apply_settings();
+            host.apply_settings(settings);
             None
         }
     }).flatten();
-    if let Some(question) = prompt {
+    if let Some((question, reviewed)) = prompt {
         let previous = g2_win_gui::focused_window();
         let accepted = g2_win_gui::confirm(hwnd, DESKTOP_WINDOW_TITLE, &question);
         let tab = with_host(|host| {
-            if let Some(desktop) = host.desktop.as_mut() {
-                desktop.modal_action_open = false;
+            let desktop = host.desktop.as_mut()?;
+            desktop.modal_action_open = false;
+            if host.exiting || host.settings_window.as_ref().map(Window::hwnd) != Some(hwnd)
+                || host.settings_apply_button.map(|b| b.as_raw() as Lparam) != Some(control)
+                || !g2_win_gui::is_window_visible(hwnd) { return None; }
+            // MessageBox runs a nested event loop. Never transfer its approval
+            // to a different draft, including a changed hotkey or logging flag.
+            let editor = host.settings_editor.as_ref()?;
+            let current = || editor.read(&desktop.settings);
+            match approved_settings(accepted, reviewed, current, desktop.labels.language() == "Русский") {
+                Ok(Some(settings)) => host.apply_settings(settings),
+                Ok(None) => {}
+                Err(error) => host.set_settings_status(&error),
             }
-            if accepted && !host.exiting {
-                host.apply_settings();
-            }
-            if !host.exiting && host.settings_window.as_ref().map(Window::hwnd) == Some(hwnd) {
-                host.settings_tab
-            } else {
-                None
-            }
+            let _ = host.arm_timer(host.now_ms());
+            host.settings_tab
         }).flatten();
         // MessageBox can return focus to the modeless parent. Changes to
         // settings can also hide the previous child. Never hold the host
@@ -3644,7 +3721,9 @@ impl Host {
         let access = desktop.access(self.coordinator.is_busy(), self.menu_open);
         let (mut state, mut detail) = g2_rules::describe(&desktop.settings, self.coordinator.scheduler(),
             self.last_sample.as_ref(), now, access, desktop.labels.language() == "Русский");
-        if desktop.rule_mode == RuleMode::Observe {
+        if desktop.rule_mode == RuleMode::Observe && access.history_problem.is_none()
+            && g2_rules::has_automatic_actions(&desktop.settings)
+        {
             g2_rules::observation_notes(&desktop.settings, desktop.low_sample, now,
                 desktop.labels.language() == "Русский", &mut state, &mut detail);
         }
@@ -3841,8 +3920,10 @@ impl Host {
                     self.hide_settings_window("WM_COMMAND: settings Close");
                 }
                 2 => self.hide_settings_window("keyboard Cancel"),
-                SETTINGS_AUTOSTART_COMMAND if self.active_settings_page == 0
-                    && Some(control) == self.settings_autostart_button => {
+                SETTINGS_AUTOSTART_COMMAND if self.active_settings_page == 0 && wparam >> 16 == 0
+                    && !self.exiting && !self.menu_open && self.desktop.as_ref().is_some_and(|d| !d.modal_action_open)
+                    && Some(control) == self.settings_autostart_button
+                    && g2_win_gui::is_window_visible(control) => {
                     self.toggle_autostart();
                 }
                 _ => {}
@@ -4419,7 +4500,7 @@ impl Host {
         self.settings_autostart_button = Some(autostart);
         self.settings_autostart_hint = Some(autostart_hint);
         self.settings_status = Some(status);
-        g2_dashboard::attach_settings(hwnd, apply, close, autostart);
+        g2_dashboard::attach_settings(hwnd, apply, close, autostart, tool);
         self.settings_dpi = g2_win_gui::get_dpi_for_window(hwnd);
         self.refresh_desktop_appearance();
         self.rebuild_ui_font(true);
@@ -4447,6 +4528,9 @@ impl Host {
         let (caption, hint, enabled) = match self.active_settings_page {
             1 => (t("Сравнить команды…", "Compare commands…"),
                   t("Можно сравнить черновик без сохранения.", "Compare the draft before applying it."), true),
+            2 => (t("Повысить контраст", "Improve contrast"),
+                  t("Для цифр нужен контраст от 4,5:1. Прозрачный фон зависит от панели задач.",
+                    "Aim for at least 4.5:1. Transparent backgrounds depend on the taskbar."), true),
             3 if desktop.rule_mode == RuleMode::Observe =>
                 (t("Завершить наблюдение", "Stop observing"),
                  t("Автоочистка на паузе. Low — сигнал нехватки памяти Windows в момент опроса.",
@@ -4458,19 +4542,25 @@ impl Host {
                       t("Только на этот сеанс. Наблюдение приостанавливает автоочистку.",
                         "This session only. Observing suspends automatic cleanup.")
                   }, desktop.rule_mode != RuleMode::Paused),
-            4 => (t("Проверить запись", "Test log write"),
-                  desktop.log_health.get().label(ru, desktop.settings.diagnostic_logging),
-                  desktop.settings.diagnostic_logging),
+            4 => {
+                let draft = self.settings_editor.as_ref().is_some_and(|editor| editor.diagnostics_checked());
+                let (hint, enabled) = desktop.log_health.get().test_control(
+                    ru, desktop.settings.diagnostic_logging, draft);
+                (t("Проверить запись", "Test log write"), hint, enabled)
+            }
             _ => {
                 g2_win_gui::set_control_visible(button, false);
                 self.set_settings_status("");
                 return;
             }
         };
-        let _ = g2_win_gui::set_window_text(button, caption);
         g2_win_gui::enable_control(button, enabled);
+        let _ = g2_win_gui::set_window_text(button, caption);
         g2_win_gui::set_control_visible(button, true);
-        if self.active_settings_page == 3 && desktop.rule_mode == RuleMode::Observe
+        if self.active_settings_page == 3 && let Err(problem) = desktop.startup_history {
+            self.set_settings_status(&format!("{}\r\n{}", t("Автоочистка заблокирована", "Auto cleanup blocked"),
+                g2_rules::history_warning(problem, ru)));
+        } else if self.active_settings_page == 3 && desktop.rule_mode == RuleMode::Observe
             && let Some(reason) = desktop.access(self.coordinator.is_busy(), self.menu_open).blocked(ru) {
             self.set_settings_status(&format!("{hint}\r\n{} {reason}.",
                 t("Дополнительное ограничение —", "Also blocked by")));
@@ -4492,7 +4582,14 @@ impl Host {
             let _ = g2_win_gui::set_window_text(hwnd, text.get(&desktop.labels));
             g2_win_gui::enable_control(hwnd, action.is_some());
             if let Some(hint) = self.settings_autostart_hint {
-                let _ = g2_win_gui::set_window_text(hint, PreviewText::AutostartImmediate.get(&desktop.labels));
+                let info = match (text, desktop.labels.language() == "Русский") {
+                    (PreviewText::AutostartConflict, true) => "Запись автозапуска отличается",
+                    (PreviewText::AutostartConflict, false) => "The saved startup entry differs",
+                    (PreviewText::AutostartUnavailable, true) => "Проверьте доступ к автозапуску",
+                    (PreviewText::AutostartUnavailable, false) => "Check access to startup settings",
+                    _ => PreviewText::AutostartImmediate.get(&desktop.labels),
+                };
+                let _ = g2_win_gui::set_window_text(hint, info);
             }
         }
     }
@@ -4522,8 +4619,8 @@ impl Host {
         }
     }
 
-    fn apply_settings(&mut self) {
-        let result = self.apply_settings_transaction();
+    fn apply_settings(&mut self, settings: G2Settings) {
+        let result = self.apply_settings_transaction(settings);
         match result {
             Ok(text) => self.set_settings_status(&text),
             Err(error) => self.set_settings_status(&error),
@@ -4555,13 +4652,12 @@ impl Host {
             }
         }
         self.refresh_timer_mode();
+        self.show_rule_status();
         let _ = self.arm_timer(self.now_ms());
     }
 
-    fn apply_settings_transaction(&mut self) -> Result<String, String> {
-        let editor = self.settings_editor.as_ref().ok_or("Settings are unavailable.")?;
+    fn apply_settings_transaction(&mut self, settings: G2Settings) -> Result<String, String> {
         let desktop = self.desktop.as_ref().ok_or("The preview profile is unavailable.")?;
-        let settings = editor.read(&desktop.settings)?;
         let enable_diagnostics = settings.diagnostic_logging && !desktop.settings.diagnostic_logging;
         let previous_hotkey = desktop.hotkey;
         let desired = settings.hotkey_clean_enable.then_some(settings.hotkey_clean_value);
@@ -4626,6 +4722,13 @@ impl Host {
             if desktop.settings.autoreduct_enable || desktop.settings.autoreduct_interval_enable {
                 if let Err(problem) = desktop.startup_history {
                     return g2_rules::history_warning(problem, desktop.labels.language() == "Русский").to_owned();
+                }
+                if !g2_rules::has_automatic_actions(&desktop.settings) {
+                    return if desktop.labels.language() == "Русский" {
+                        "Сохранено. Для автоочистки нет доступных операций. Проверьте раздел «Очистка памяти»."
+                    } else {
+                        "Saved. No actions are available for automatic cleanup. Check Memory cleaning."
+                    }.to_owned();
                 }
                 if !desktop.allow_auto || !desktop.elevated {
                     return PreviewText::AutoOptIn.get(&desktop.labels).to_owned();
@@ -4985,7 +5088,8 @@ impl Host {
     /// smoke supplies its own policy and launches a FakeBackend worker. A
     /// `Deferred` result means
     /// the coordinator set its single `auto_reeval` flag because a job is
-    /// active (the follow-up happens inside the next `complete`).
+    /// active. Only smoke repeats inside `complete`. The desktop persists
+    /// history first and re-evaluates on the next fresh timer sample.
     fn evaluate_auto_now(&mut self, now: u64, context: &str) {
         if !self.auto_active() || self.exiting || self.menu_open
             || self.desktop.as_ref().is_some_and(|desktop| desktop.modal_action_open)
@@ -5129,17 +5233,31 @@ impl Host {
         }
     }
 
+    fn block_invalid_history(&mut self, problem: g2_store::HistoryProblem) {
+        let Some(desktop) = self.desktop.as_mut() else { return; };
+        desktop.startup_history = Err(problem);
+        self.coordinator.suspend_auto(true);
+        self.coordinator.set_policy(desktop_policy(desktop));
+        self.auto_timer_deadline = None;
+        self.refresh_timer_mode();
+        if self.active_settings_page == 3 { self.refresh_settings_tool(); }
+    }
+
     fn show_worker_start_failure(&mut self, is_auto: bool, reason: StartFailure) {
         let Some(desktop) = &self.desktop else { return; };
         let mut text = desktop_worker_start_failure(&desktop.labels, is_auto, reason);
         let mut history_saved = None;
+        let mut problem = None;
         if !reason.is_busy() {
             let history = self.coordinator.scheduler().completion_history();
             let saved = profile_parent(&desktop.profile).and_then(|_| {
                 g2_store::write_scheduled_attempt(
                     &desktop.profile, history, is_auto, AttemptOutcome::Failure,
                     || (self.now_ms(), unix_now_millis()),
-                ).map_err(|error| error.to_string())
+                ).map_err(|error| {
+                    problem = history_problem_on_write(&error);
+                    error.to_string()
+                })
             });
             history_saved = Some(saved.is_ok());
             if let Err(error) = saved {
@@ -5156,6 +5274,7 @@ impl Host {
         if desktop.settings.diagnostic_logging && self.active_settings_page == 4 {
             self.refresh_settings_tool();
         }
+        if let Some(problem) = problem { self.block_invalid_history(problem); }
         self.set_cleanup_status(text);
     }
 
@@ -5250,7 +5369,10 @@ impl Host {
         let sample = read_light_sample(win::light_memory_reading, || self.now_ms());
         let evaluated_at = self.now_ms();
         let kind = self.worker_kind();
-        if self.menu_open || self.desktop.as_ref().is_some_and(|desktop| desktop.modal_action_open) {
+        // Desktop writes the accepted history below. A follow-up launch inside
+        // complete() would precede validation of that file. Wait for the next
+        // fresh timer sample instead. The fake host has no persistent scheduler.
+        if self.menu_open || self.desktop.is_some() {
             self.coordinator.skip_pending_auto_reevaluation();
         }
         let worker = &mut self.worker;
@@ -5347,11 +5469,15 @@ impl Host {
             &desktop.labels, completion.report.as_ref(), completion.not_started,
         );
         let mut history_saved = None;
+        let mut problem = None;
         if completion.auto_history.is_some() {
             let recorded = profile_parent(&desktop.profile).and_then(|_| {
                 g2_store::write_auto_completion(&desktop.profile, completion, || {
                     (self.now_ms(), unix_now_millis())
-                }).map_err(|error| error.to_string())
+                }).map_err(|error| {
+                    problem = history_problem_on_write(&error);
+                    error.to_string()
+                })
             });
             history_saved = Some(recorded.is_ok());
             if let Err(error) = recorded {
@@ -5383,6 +5509,7 @@ impl Host {
             );
             g2_win_gui::shell_notify_icon(NotifyIconAction::Modify, &data);
         }
+        if let Some(problem) = problem { self.block_invalid_history(problem); }
         if restore_failed {
             if let Some(desktop) = self.desktop.as_mut() {
                 desktop.cleanup_available = false;
@@ -6283,13 +6410,12 @@ fn run_desktop(options: DesktopOptions) -> i32 {
     {
         return desktop_error(format!("Profile import failed: {error}"));
     }
-    let loaded = g2_config::load_settings(&ProfileEnvironment {
+    let (loaded, startup_history) = g2_config::load_startup(&ProfileEnvironment {
         explicit: Some(profile.clone()),
         ..environment.clone()
     });
     let profile_error = loaded.read_error.as_ref()
         .filter(|error| **error != config::ProfileError::NotFound);
-    let startup_history = g2_store::read_scheduling_history(&profile, loaded.read_error.as_ref());
     let catalog = LocaleCatalog::load(&g2_locale::locale_path(&environment.exe_dir)).unwrap_or_default();
     let labels = catalog.select(loaded.settings.language.as_deref());
     let desktop = DesktopRuntime {
@@ -7017,6 +7143,7 @@ mod tests {
 
     #[test]
     fn tray_menu_native_order_and_medium_item_states() {
+        assert_eq!(Labels::english().threshold_label(ids::IDS_TRAY_POPUP_2), "Clean at or above");
         let settings = G2Settings { reduct_mask: mask::DEFAULT, autoreduct_enable: true, ..G2Settings::default() };
         let menu = build_desktop_tray_menu(&Labels::english(), &settings, false, None, RuleMode::Normal, true).unwrap();
         let locked = build_desktop_tray_menu(&Labels::english(), &settings, true, None, RuleMode::Paused, false).unwrap();
@@ -7485,9 +7612,70 @@ mod tests {
     fn english_tooltip_labels_come_from_the_locale_catalog() {
         let labels = tooltip_labels(&Labels::english());
         assert_eq!(labels.physical, "Physical memory");
-        assert_eq!(labels.pagefile, "Pagefile");
-        assert_eq!(labels.system_cache, "System working set");
+        assert_eq!(labels.pagefile, "Pagefile on disk");
+        assert_eq!(labels.system_cache, "System cache");
         assert_eq!(labels.unknown, "n/a");
+    }
+
+    #[test]
+    fn invalid_history_after_start_is_distinct_from_a_competing_writer() {
+        use g2_store::{HistoryProblem, StoreError};
+        for (key, problem) in [
+            ("RustPreviewAutoHistory", HistoryProblem::InvalidAutoHistory),
+            ("StatisticLastReduct", HistoryProblem::InvalidStatistic),
+        ] {
+            let error = StoreError::InvalidValue { key: key.to_owned(), reason: "invalid" };
+            assert_eq!(history_problem_on_write(&error), Some(problem));
+        }
+        let busy = StoreError::Io { kind: std::io::ErrorKind::WouldBlock, message: "busy".to_owned() };
+        assert_eq!(history_problem_on_write(&busy), None);
+    }
+
+    #[test]
+    fn desktop_never_schedules_a_filtered_out_plan_or_bypasses_an_interlock() {
+        let access = Access { elevated: true, opted_in: true, available: true, history_problem: None,
+            busy: false, modal: false, mode: RuleMode::Normal };
+        let mut settings = G2Settings { reduct_mask: mask::FREEZES, allow_standby_list_cleanup: false,
+            autoreduct_enable: true, autoreduct_interval_enable: true, ..G2Settings::default() };
+        assert!(!auto_enabled(active_policy(&settings, access)));
+        settings.allow_standby_list_cleanup = true;
+        let allowed = active_policy(&settings, access);
+        assert!(allowed.threshold_enabled && allowed.interval_enabled);
+        for blocked in [
+            Access { elevated: false, ..access }, Access { opted_in: false, ..access },
+            Access { available: false, ..access },
+            Access { history_problem: Some(g2_store::HistoryProblem::InvalidAutoHistory), ..access },
+        ] {
+            assert!(!auto_enabled(active_policy(&settings, blocked)));
+        }
+        settings.allow_standby_list_cleanup = false;
+        settings.reduct_mask |= 1;
+        assert!(auto_enabled(active_policy(&settings, access)));
+    }
+
+    #[test]
+    fn approval_never_moves_to_another_or_invalid_settings_draft() {
+        let draft = G2Settings { reduct_mask: mask::FREEZES, ..G2Settings::default() };
+        let mut changed = draft.clone();
+        changed.diagnostic_logging = !changed.diagnostic_logging;
+        assert!(approved_settings(true, draft.clone(), || Ok(changed), true).unwrap_err().contains("изменились"));
+        assert!(approved_settings(true, draft.clone(), || Err("bad".to_owned()), false).is_err());
+        assert_eq!(approved_settings(false, draft.clone(), || panic!("cancelled draft read"), false), Ok(None));
+        assert_eq!(approved_settings(true, draft.clone(), || Ok(draft.clone()), false), Ok(Some(draft)));
+    }
+
+    #[test]
+    fn diagnostic_test_needs_saved_and_current_consent_even_after_a_successful_write() {
+        for ru in [true, false] {
+            for saved in [true, false] {
+                for draft in [true, false] {
+                    let (hint, enabled) = LogHealth::Written.test_control(ru, saved, draft);
+                    assert_eq!(enabled, saved && draft);
+                    assert_eq!(hint == LogHealth::Written.label(ru, true), enabled);
+                    if draft != saved { assert!(hint.contains(if ru { "Применить" } else { "Apply" })); }
+                }
+            }
+        }
     }
 
     #[test]

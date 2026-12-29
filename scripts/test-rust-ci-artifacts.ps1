@@ -15,6 +15,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/rust-preview-artifacts.ps1"
+. "$PSScriptRoot/rust-ci-receipts.ps1"
 if (!$PSBoundParameters.ContainsKey('Elevated')) {
     # Match the native/standard-token split in ci-rust.ps1 on this runner.
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -57,73 +58,18 @@ function Get-MrRequiredArtifact([string]$Name, [string]$Pattern = $Name) {
     return $items[0]
 }
 
-function Test-MrReceiptInteger($Value, [int]$Expected) {
-    # The left operand controls PowerShell coercion: $false -eq 0 and
-    # '0' -eq 0 both succeed. JSON integers deserialize as Int32 or Int64.
-    return ($Value -is [int] -or $Value -is [long]) -and $Value -eq $Expected
-}
-
 function Get-MrInstallResult([string]$Name, [bool]$Owner) {
     $file = Get-MrRequiredArtifact $Name
     if (!$file) { return 'MISSING' }
-    try { $receipt = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate }
+    try { $receipt = Read-MrCiObject $file.FullName }
     catch { return 'FAIL' }
-    if ($receipt -isnot [Collections.IDictionary]) { return 'FAIL' }
-    foreach ($flag in 'standardUser','hostedOwner','elevated','server2022','policyRejected','passed','installed','removed') {
-        if ($receipt[$flag] -isnot [bool]) { return 'FAIL' }
-    }
-    if ($receipt['schema'] -isnot [string] -or $receipt['schema'] -cne 'memreduct-hosted-msi/1' -or
-        $receipt['architecture'] -isnot [string] -or $receipt['architecture'] -ine $Architecture -or
-        $receipt['stage'] -isnot [string] -or $receipt.Contains('error') -or
-        $receipt.standardUser -eq $Owner -or $receipt.hostedOwner -ne $Owner -or $receipt.elevated -ne $Owner -or
-        $receipt.server2022 -ne ($Architecture -eq 'x64') -or
-        ($receipt.server2022 -and !(Test-MrReceiptInteger $receipt['osBuild'] 20348)) -or
-        $receipt['cleanupErrors'] -isnot [array] -or $receipt.cleanupErrors.Count -ne 0 -or
-        $receipt['statuses'] -isnot [array] -or !$receipt.Contains('guiLaunch')) { return 'FAIL' }
+    return Get-MrMsiOutcome $receipt $Architecture $Owner
+}
 
-    # Both branches of test-rust-msi-hosted.ps1 must prove the final state.
-    foreach ($flag in 'registrationAbsent','directoryAbsent','shortcutRemoved','markerKeyInitiallyAbsent','markerKeyAbsent') {
-        if ($receipt[$flag] -isnot [bool] -or !$receipt[$flag]) { return 'FAIL' }
-    }
-    # These exercises run only after the first successful install and removal.
-    foreach ($flag in 'profilePreserved','occupiedRejected','fixtureRemoved','shortcutVerified',
-        'foreignShortcutPreserved','markersVerified','occupiedReasonVerified','menuReasonVerified') {
-        if ($receipt[$flag] -isnot [bool] -or $receipt[$flag] -eq $receipt.policyRejected) { return 'FAIL' }
-    }
-    if ($receipt.policyRejected) {
-        # A policy refusal stops at the initial /i. Even a null exit_x
-        # contradicts the producer's evidence that /x was never called.
-        if ($Owner -or !$receipt.server2022 -or $receipt.stage -cne 'policyRejected' -or
-            !(Test-MrReceiptInteger $receipt['exit_i'] 1625) -or $receipt.passed -or
-            $receipt.installed -or $receipt.removed -or $receipt.statuses.Count -or $null -ne $receipt.guiLaunch -or
-            @($receipt.Keys | Where-Object { $_ -like 'exit_*' -and $_ -cne 'exit_i' }).Count) { return 'FAIL' }
-        return 'POLICY_REJECTED (1625)'
-    }
-
-    if (!$receipt.passed -or $receipt.stage -cne 'finished' -or !$receipt.installed -or !$receipt.removed -or
-        $receipt.statuses.Count -ne 2 -or $receipt.guiLaunch -isnot [Collections.IDictionary]) { return 'FAIL' }
-    foreach ($key in 'exit_i','exit_x','exit_profile_i','exit_profile_x') {
-        if (!(Test-MrReceiptInteger $receipt[$key] 0)) { return 'FAIL' }
-    }
-    foreach ($key in 'exit_occupied_i','exit_menu_i') {
-        if (!(Test-MrReceiptInteger $receipt[$key] 1603)) { return 'FAIL' }
-    }
-    $binaries = [Collections.Generic.HashSet[string]]::new([string[]]@('memreduct-rs.exe','memreduct-rs-gui.exe'))
-    foreach ($probe in $receipt.statuses) {
-        if ($probe -isnot [Collections.IDictionary] -or $probe['binary'] -isnot [string] -or
-            !$binaries.Remove($probe.binary) -or $probe['command'] -isnot [string] -or $probe.command -cne 'status' -or
-            $probe['elevated'] -isnot [bool] -or $probe.elevated -ne $Owner -or
-            !(Test-MrReceiptInteger $probe['exitCode'] 0)) { return 'FAIL' }
-    }
-    $gui = $receipt.guiLaunch
-    foreach ($flag in 'passed','imageVerified','tokenVerified','noArguments','mainVisible','wmNull',
-        'f2Settings','settingsClosed','filesUnchanged','noProfileOrLog') {
-        if ($gui[$flag] -isnot [bool] -or !$gui[$flag]) { return 'FAIL' }
-    }
-    if ($gui['forcedStop'] -isnot [bool] -or $gui.forcedStop -or
-        $gui['elevated'] -isnot [bool] -or $gui.elevated -ne $Owner -or
-        ($gui['pid'] -isnot [int] -and $gui['pid'] -isnot [long]) -or $gui.pid -le 0 -or
-        !(Test-MrReceiptInteger $gui['settingsTabs'] 5) -or !(Test-MrReceiptInteger $gui['exitCode'] 0)) { return 'FAIL' }
+function Get-MrDesktopResult($Locales, $Uia) {
+    if (!$Locales -or !$Uia) { return 'FAIL' }
+    try { Assert-MrCiDesktopEvidence $Locales.FullName $Uia.FullName $Architecture }
+    catch { return 'FAIL' }
     return 'PASS'
 }
 
@@ -136,16 +82,18 @@ try {
             $null = Get-MrRequiredArtifact $name
         }
         if (!$Elevated) {
-            $checks[$desktop] = 'PASS'
-            foreach ($suite in 'locales','uia') {
-                if (!(Get-MrRequiredArtifact "Native $suite" "desktop-$suite-$('?' * 32).json")) { $checks[$desktop] = 'FAIL' }
-            }
+            $locales = Get-MrRequiredArtifact 'Native locales' "desktop-locales-$('?' * 32).json"
+            $uia = Get-MrRequiredArtifact 'Native uia' "desktop-uia-$('?' * 32).json"
+            $checks[$desktop] = Get-MrDesktopResult $locales $uia
         }
     }
     if ($checks.restricted -eq 'PASS') { $null = Get-MrRequiredArtifact 'desktop-restricted.json' }
     if ($checks.isolated -eq 'PASS') {
         # test-hosted-basic-user.ps1 copies reference.json here after the C step.
-        foreach ($name in 'desktop-basic.json','desktop-locales-basic.json','desktop-uia-basic.json',
+        $locales = Get-MrRequiredArtifact 'desktop-locales-basic.json'
+        $uia = Get-MrRequiredArtifact 'desktop-uia-basic.json'
+        $checks['Isolated user locales and UIA'] = Get-MrDesktopResult $locales $uia
+        foreach ($name in 'desktop-basic.json',
             'worker-latency.json','reference.json','pairs/manifest.json','pairs/stand-noise-v1.json',
             'pairs/thresholds-v1.json','pairs/c-rust.json','msi-source.json',"$base-unsigned.msi","$base-msi-source.zip") {
             $null = Get-MrRequiredArtifact $name
@@ -153,6 +101,9 @@ try {
         $checks['MSI standard user'] = Get-MrInstallResult 'msi-basic.json' $false
         $checks['MSI hosted owner'] = if ($checks['MSI standard user'] -eq 'POLICY_REJECTED (1625)') {
             Get-MrInstallResult 'msi-owner.json' $true
+        } elseif (Test-Path -LiteralPath (Join-Path $PackageDirectory 'msi-owner.json')) {
+            # A second receipt contradicts a successful standard-user installation.
+            'FAIL'
         } else { 'NOT_RUN' }
     }
 } finally {

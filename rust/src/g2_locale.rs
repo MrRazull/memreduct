@@ -919,6 +919,134 @@ impl Labels {
     pub fn text(&self, id: u16) -> &str {
         self.get(id).unwrap_or("")
     }
+
+    /// The scheduler uses >=. Keep the menu, accessible edit name and visible
+    /// threshold consistent. Only replace exact labels in the original catalog.
+    #[cfg(feature = "gui")]
+    pub(crate) fn threshold_label(&self, id: u16) -> &str {
+        let raw = self.text(id);
+        let (menu, field, title, caption) = match self.language() {
+            "English" => ("Clean when above", "Clean when above: (%)",
+                "Clean at or above", "Clean at or above: (%)"),
+            "العربية" => ("نظف عندما يكون أكبر من", "تنظيف عندما تكون أكبر من: (٪)",
+                "تنظيف عند بلوغ النسبة", "تنظيف عند بلوغ النسبة: (٪)"),
+            "Български" => ("Почистване над", "Почистване над: (%)",
+                "Почистване от", "Почистване от: (%)"),
+            "Català" => ("Netejar per sobre de", "Netejar per sobre de: (%)",
+                "Neteja a partir de", "Neteja a partir de: (%)"),
+            "中文（繁體）" => ("清理 當超過(%)", "清理 當超過：(%)",
+                "用量達到門檻時清理", "用量達到門檻時清理: (%)"),
+            "Čeština" => ("Vyčistit, pokud je větší než", "Vyčistit, když je více než: (%)",
+                "Vyčistit při dosažení", "Vyčistit při dosažení: (%)"),
+            "Nederlands" => ("Schoon boven de", "Schoon het geheugen boven de: (%)",
+                "Opschonen vanaf", "Opschonen vanaf: (%)"),
+            "Français" => ("Nettoyer lorsque supérieur à", "Nettoyer lorsque supérieur à : (%)",
+                "Nettoyer à partir de", "Nettoyer à partir de: (%)"),
+            "Deutsch" => ("Bereinigen, wenn übervoll", "Säubern, wenn über: (%)",
+                "Bereinigen ab", "Bereinigen ab: (%)"),
+            "עברית" => ("נקה כשהזיכרון מעל", "(%) :נקה כאשר מלא",
+                "ניקוי החל מ־", "ניקוי החל מ־: (%)"),
+            "Bahasa Indonesia" => ("Bersihkan ketika lewati...", "Bersihkan ketika diatas (%)",
+                "Bersihkan mulai dari", "Bersihkan mulai dari: (%)"),
+            "Italiano" => ("Pulisci quando è superiore al", "Pulisci quando è superiore al: (%)",
+                "Pulisci a partire da", "Pulisci a partire da: (%)"),
+            "日本語" => ("自動クリーンアップ (上限到達)", "自動クリーンアップ (上限超過): (%)",
+                "自動クリーンアップ (上限到達)", "自動クリーンアップ (上限到達): (%)"),
+            "Polski" => ("Czyść Kiedy przekroczy", "Czyść gdy powyżej: (%)",
+                "Czyść po osiągnięciu", "Czyść po osiągnięciu: (%)"),
+            "Português do Brasil" => ("Limpar acima de", "Limpar quando acima de: (%)",
+                "Limpar a partir de", "Limpar a partir de: (%)"),
+            "Português" => ("Limpar quando superior a", "Limpar quando superior a: (%)",
+                "Limpar a partir de", "Limpar a partir de: (%)"),
+            "Română" => ("Curata cand este peste", "Curata cand este peste: (%)",
+                "Curățare de la", "Curățare de la: (%)"),
+            "Русский" => ("Очистка при заполнении", "Очистка при заполнении: (%)",
+                "Очистка при загрузке от", "Очистка при загрузке от: (%)"),
+            "Српски (ћирилица)" => ("Очисти када пребаци", "Очисти када пребаци: (%)",
+                "Очисти када достигне", "Очисти када достигне: (%)"),
+            "Srpski (latinica)" => ("Očisti kada prebaci", "Očisti kada prebaci: (%)",
+                "Očisti kada dostigne", "Očisti kada dostigne: (%)"),
+            "Slovenčina" => ("Vyčistiť ak je väčšie ako", "Vyčistiť pri viac ako: (%)",
+                "Vyčistiť pri dosiahnutí", "Vyčistiť pri dosiahnutí: (%)"),
+            "Español" => ("Limpiar por encima de", "Limpiar cuando sobrepase: (%)",
+                "Limpiar a partir de", "Limpiar a partir de: (%)"),
+            "Svenska" => ("Rensa vid mer än", "Rensa vid mer än: (%)",
+                "Rensa från och med", "Rensa från och med: (%)"),
+            "Türkçe" => ("Yukarıdayken temizle", "Şu oranın üzerine çıktığında temizle: (%)",
+                "Bu orana ulaşınca temizle", "Bu orana ulaşınca temizle: (%)"),
+            "Українська" => ("Очищення при заповненні", "Очищення при заповненні: (%)",
+                "Очищення за навантаження від", "Очищення за навантаження від: (%)"),
+            _ => return raw,
+        };
+        match id {
+            ids::IDS_TRAY_POPUP_2 if raw == menu => title,
+            ids::IDS_AUTOREDUCTENABLE_CHK if raw == field => caption,
+            _ => raw,
+        }
+    }
+
+    /// The dashboard and tray report the on-disk paging file, separately from
+    /// system commit. A number of the original labels refer to virtual memory
+    /// in general. Correct only the known strings, keeping custom translations
+    /// and the underlying C catalog intact.
+    #[cfg(any(feature = "gui", test))]
+    pub(crate) fn pagefile_title(&self) -> &str {
+        match (self.language(), self.text(ids::IDS_GROUP_2)) {
+            ("English", "Pagefile") => "Pagefile on disk",
+            ("Русский", "Файл подкачки") => "Файл подкачки на диске",
+            ("العربية", "الذاكرة الظاهرية") => "ملف ترحيل الصفحات",
+            ("Български", "Виртуална памет") => "Файл за виртуална памет",
+            ("Català", "Memoria virtual") => "Fitxer de paginació",
+            ("中文（简体）", "虚拟内存") => "分页文件",
+            ("中文（繁體）", "虛擬記憶體") => "分頁檔",
+            ("Čeština", "Virtuální paměť") => "Stránkovací soubor",
+            ("Nederlands", "Virtueel gehugen") => "Wisselbestand",
+            ("Français", "Mémoire virtuelle") => "Fichier d’échange",
+            ("Deutsch", "Ausgelagerte Dateien") => "Auslagerungsdatei",
+            ("עברית", "זיכרון וירטואלי") => "קובץ החלפה",
+            ("日本語", "仮想メモリ") => "ページ ファイル",
+            ("Қазақша", "Виртуалды жады") => "Беттеу файлы",
+            ("한국어", "가상 메모리") => "페이징 파일",
+            ("Română", "Memorie virtuala") => "Fișier de paginare",
+            ("Српски (ћирилица)", "Виртуална меморија") => "Датотека страничења",
+            ("Srpski (latinica)", "Virtualna memorija") => "Datoteka straničenja",
+            ("Slovenčina", "Virtuálna pamäť") => "Stránkovací súbor",
+            ("Español", "Memoria virtual (paginada)") => "Archivo de paginación",
+            ("Tiếng Việt", "Pagefile") => "Pagefile on disk",
+            (_, label) => label,
+        }
+    }
+
+    /// The measured value comes from the system cache, not a process working
+    /// set, reserved memory or all memory used by Windows.
+    #[cfg(any(feature = "gui", test))]
+    pub(crate) fn cache_title(&self) -> &str {
+        match (self.language(), self.text(ids::IDS_GROUP_3)) {
+            ("English", "System working set") => "System cache",
+            ("Български", "Работен пакет на системата") => "Системен кеш",
+            ("Català", "Conjunt de treball del sistema") => "Memòria cau del sistema",
+            ("中文（简体）", "系统工作集") => "系统缓存",
+            ("中文（繁體）", "系統工作集") => "系統快取",
+            ("Čeština", "Systémová pracovní sada") => "Systémová mezipaměť",
+            ("Nederlands", "Systeem werkset") => "Systeemcache",
+            ("Deutsch", "Systemreserviert") => "Systemcache",
+            ("Magyar", "A Rendszer által használt") => "Rendszergyorsítótár",
+            ("Bahasa Indonesia", "System Working Set") => "Cache sistem",
+            ("日本語", "システム ワーキング セット") => "システム キャッシュ",
+            ("한국어", "시스템 작업 집합") => "시스템 캐시",
+            ("فارسی", "تنظیمات درحال کارکرد سیستم") => "حافظهٔ نهان سیستم",
+            ("Polski", "Praca systemu") => "Pamięć podręczna systemu",
+            ("Português do Brasil", "Conjunto de trabalho do sistema") => "Cache do sistema",
+            ("Română", "System working set") => "Cache de sistem",
+            ("Српски (ћирилица)", "Системски радни сет") => "Системска кеш меморија",
+            ("Srpski (latinica)", "Sistemski radni set") => "Sistemska keš memorija",
+            ("Slovenčina", "Pracovná súprava systému") => "Systémová vyrovnávacia pamäť",
+            ("Svenska", "Systemarbetsminne") => "Systemcache",
+            ("Türkçe", "Sistem çalışma kümesi") => "Sistem önbelleği",
+            ("Tiếng Việt", "System working set") => "System cache",
+            (_, label) => label,
+        }
+    }
 }
 
 fn preview_region_translation(language: &str, id: u16) -> Option<&'static str> {
@@ -1568,6 +1696,36 @@ mod tests {
                 "{full} must expose all 92 translatable IDs"
             );
         }
+    }
+
+    #[test]
+    fn preview_readings_distinguish_pagefile_and_cache_without_changing_user_labels() {
+        let catalog = real_catalog();
+        let mut corrections = [0; 2];
+        for language in catalog.language_names().chain([ENGLISH]) {
+            let labels = catalog.select(Some(language));
+            corrections[0] += usize::from(labels.pagefile_title() != labels.text(ids::IDS_GROUP_2));
+            corrections[1] += usize::from(labels.cache_title() != labels.text(ids::IDS_GROUP_3));
+            assert_ne!(labels.pagefile_title(), labels.cache_title());
+            assert!(!labels.pagefile_title().is_empty() && !labels.cache_title().is_empty());
+        }
+        assert_eq!(corrections, [21, 22]);
+        for (language, pagefile, cache) in [
+            ("en", "Pagefile on disk", "System cache"),
+            ("ru", "Файл подкачки на диске", "Системный кэш"),
+            ("ro", "Fișier de paginare", "Cache de sistem"),
+            ("ar", "ملف ترحيل الصفحات", "ذاكرة التخزين المؤقت للنظام"),
+            ("tr", "Sayfa dosyası", "Sistem önbelleği"),
+        ] {
+            let labels = catalog.select(Some(language));
+            assert_eq!(labels.pagefile_title(), pagefile);
+            assert_eq!(labels.cache_title(), cache);
+        }
+        let custom = LocaleCatalog::parse("[Română]\n019=My pages\n020=My cache\n");
+        let labels = custom.select(Some("ro"));
+        assert_eq!(labels.pagefile_title(), "My pages");
+        assert_eq!(labels.cache_title(), "My cache");
+        assert_eq!(catalog.select(Some("ro")).text(ids::IDS_GROUP_2), "Memorie virtuala");
     }
 
     #[test]

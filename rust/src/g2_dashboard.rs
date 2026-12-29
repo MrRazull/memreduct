@@ -27,6 +27,7 @@ const BAR_ID: u32 = 1150;
 const STATUS_ID: u32 = 1160;
 pub(crate) const DETAILS_COMMAND: u32 = 1161;
 const RULE_ID: u32 = 1170;
+const LEVEL_ID: u32 = 1172;
 
 struct Text {
     hwnd: Hwnd,
@@ -89,6 +90,7 @@ struct DashboardFonts {
 pub(crate) struct Dashboard {
     parent: Hwnd,
     metrics: [Metric; 3],
+    level: Text,
     physical_available: Text,
     headroom: Text,
     commit_title: Text,
@@ -119,6 +121,7 @@ impl Dashboard {
                 Metric::new(parent, 1, false)?,
                 Metric::new(parent, 2, false)?,
             ],
+            level: Text::new(parent, LEVEL_ID, TextAlignment::Start)?,
             physical_available: Text::new(parent, PHYSICAL_AVAILABLE_ID, TextAlignment::End)?,
             headroom: Text::new(parent, HEADROOM_ID, TextAlignment::End)?,
             commit_title: Text::new(parent, COMMIT_TITLE_ID, TextAlignment::Start)?,
@@ -154,8 +157,9 @@ impl Dashboard {
             win::set_control_font(metric.percent.hwnd, percent_font);
             win::set_control_font(metric.detail.hwnd, &fonts.body);
         }
+        win::set_control_font(self.level.hwnd, &fonts.body);
         win::set_control_font(self.physical_available.hwnd, &fonts.heading);
-        win::set_control_font(self.headroom.hwnd, &fonts.heading);
+        win::set_control_font(self.headroom.hwnd, &fonts.body);
         win::set_control_font(self.commit_title.hwnd, &fonts.heading);
         win::set_control_font(self.commit_value.hwnd, &fonts.heading);
         win::set_control_font(self.commit_peak.hwnd, &fonts.body);
@@ -177,7 +181,7 @@ impl Dashboard {
                 win::set_rtl_layout(hwnd, rtl);
             }
         }
-        for text in [&self.physical_available, &self.headroom, &self.commit_title, &self.commit_value,
+        for text in [&self.level, &self.physical_available, &self.headroom, &self.commit_title, &self.commit_value,
             &self.commit_peak, &self.rules[0], &self.rules[1], &self.status] {
             win::set_rtl_layout(text.hwnd, rtl);
         }
@@ -238,13 +242,20 @@ impl Dashboard {
             state.set(Some(Paint {
                 parent: self.parent,
                 palette: self.palette.unwrap_or(Palette::LIGHT),
-                cards: [view.card(12, 148), view.card(158, BODY_UNITS)],
-                rules: [view.rule(234), view.rule(306), view.rule(363)],
+                hero: view.card(12, 148),
+                readings: view.card(158, 359),
+                automation: view.card(364, BODY_UNITS),
+                rail: view.rail(),
+                dividers: [view.rule(234), view.rule(306)],
                 icon: Rect::new(left, center - glyph(10), left + glyph(22), center + glyph(10)),
                 split: self.elevated.then_some(actions),
                 pressure: self.pressure,
-                percent: physical.percent.hwnd,
-                muted: [physical.detail.hwnd, pagefile.detail.hwnd, cache.detail.hwnd],
+                hero_labels: [physical.title.hwnd, physical.percent.hwnd, physical.detail.hwnd,
+                    self.level.hwnd, self.physical_available.hwnd, self.headroom.hwnd],
+                rule_labels: [self.rules[0].hwnd, self.rules[1].hwnd],
+                accented: [physical.percent.hwnd, self.level.hwnd],
+                muted: [physical.detail.hwnd, self.headroom.hwnd, pagefile.detail.hwnd,
+                    cache.detail.hwnd, self.commit_peak.hwnd, self.rules[1].hwnd],
                 status: self.status.hwnd,
                 settings,
                 plan: (!self.elevated).then_some(primary),
@@ -255,7 +266,10 @@ impl Dashboard {
 
         let icon_space = glyph(32).min(content_width);
         place(physical.title.hwnd, left + icon_space, 20, content_width - icon_space, 26)?;
-        place(physical.percent.hwnd, left, 46, columns.percent, 71)?;
+        // Keep the entire first row for long titles and stale markers.
+        // The small line explains the color using the user's tray thresholds.
+        place(physical.percent.hwnd, left, 46, columns.percent, 56)?;
+        place(self.level.hwnd, left, 102, columns.percent, 21)?;
         place(physical.detail.hwnd, right - columns.text, 46, columns.text, 23)?;
         place(self.physical_available.hwnd, right - columns.text, 69, columns.text, 24)?;
         place(self.headroom.hwnd, right - columns.text, 93, columns.text, 25)?;
@@ -267,9 +281,9 @@ impl Dashboard {
             place(metric.detail.hwnd, left, top + 23, content_width, 22)?;
             bar(metric.bar, top + 49, 5)?;
         }
-        place(self.commit_title.hwnd, left, 310, columns.commit_title, 25)?;
-        place(self.commit_value.hwnd, right - columns.commit_value, 310, columns.commit_value, 25)?;
-        place(self.commit_peak.hwnd, left, 335, content_width, 23)?;
+        place(self.commit_title.hwnd, left, 309, columns.commit_title, 23)?;
+        place(self.commit_value.hwnd, right - columns.commit_value, 309, columns.commit_value, 23)?;
+        place(self.commit_peak.hwnd, left, 332, content_width, 22)?;
         place(self.rules[0].hwnd, left, 368, content_width, 22)?;
         place(self.rules[1].hwnd, left, 390, content_width, 22)?;
 
@@ -297,32 +311,25 @@ impl Dashboard {
         let percent = monitor.physical.value().and_then(|m| m.usage_percent)
             .filter(|_| monitor.physical.stale_age_ms(now).is_none());
         let pressure = Pressure::from_percent(percent, levels);
+        self.level.set(&pressure.caption(percent, levels, ru));
         if pressure != self.pressure {
             self.pressure = pressure;
             PAINT.with(|state| {
                 if let Some(mut paint) = state.get() {
                     paint.pressure = pressure;
                     state.set(Some(paint));
-                    win::repaint_decoration(self.parent, &paint.icon);
+                    win::repaint_decoration(self.parent, &paint.hero);
+                    for child in paint.hero_labels {
+                        win::repaint_controls(child);
+                    }
                 }
             });
             if let Some(palette) = self.palette {
                 win::color_memory_bar(self.metrics[0].bar, palette.usage(pressure), palette.track);
-                win::repaint_controls(self.metrics[0].percent.hwnd);
             }
         }
-        let cache_title = match labels.language() {
-            "English" => "System cache",
-            "Русский" => "Системный кэш",
-            _ => labels.text(ids::IDS_GROUP_3),
-        };
         let physical_title = if ru { "Оперативная память" }
             else { labels.text(ids::IDS_GROUP_1) };
-        let pagefile_title = match labels.language() {
-            "English" => "Pagefile on disk",
-            "Русский" => "Файл подкачки на диске",
-            _ => labels.text(ids::IDS_GROUP_2),
-        };
 
         let amount = |bytes| memory_amount(bytes, ru);
         let available = |bytes| available_text(labels.text(ids::IDS_ITEM_2), &amount(bytes), self.rtl);
@@ -334,8 +341,8 @@ impl Dashboard {
 
         let readings = [
             (physical_title, &monitor.physical),
-            (pagefile_title, &monitor.pagefile),
-            (cache_title, &monitor.system_cache),
+            (labels.pagefile_title(), &monitor.pagefile),
+            (labels.cache_title(), &monitor.system_cache),
         ];
         let suffix = format!(" {}", PreviewText::OfPeak.get(labels));
         for (index, metric) in self.metrics.iter_mut().enumerate() {
@@ -518,6 +525,13 @@ impl Layout {
     fn rule(self, top: i32) -> Rect {
         Rect::new(self.left, self.y(top), self.right, self.y(top) + 1)
     }
+
+    fn rail(self) -> Rect {
+        // Mirrored by the window DC in RTL. Stay inside the card's padding
+        // so the two potentially long rule summaries retain their full width.
+        let x = self.left - self.inset * 2 / 3;
+        Rect::new(x, self.y(373), x + self.inset / 4, self.y(409))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -536,6 +550,23 @@ impl Pressure {
             Some(p) if p >= warning.min(100) => Self::Warning,
             _ => Self::Normal,
         }
+    }
+
+    fn caption(self, percent: Option<u32>, [warning, danger]: [u32; 2], russian: bool) -> String {
+        if percent.is_none() { return String::new(); }
+        let threshold = match self {
+            Self::Normal => warning.min(danger),
+            Self::Warning => warning,
+            Self::Danger => danger,
+        };
+        // Automatic cleanup has an independent trigger in the rules card.
+        let label = match (russian, self) {
+            (true, Self::Normal) => "Цвет значка до",
+            (true, _) => "Цвет значка от",
+            (false, Self::Normal) => "Icon color below",
+            (false, _) => "Icon color from",
+        };
+        format!("{label} {}%", threshold.min(100))
     }
 }
 
@@ -594,6 +625,24 @@ impl Palette {
         }
     }
 
+    fn hero(self, pressure: Pressure) -> u32 {
+        if self.contrast { return self.panel; }
+        match (self == Self::DARK, pressure) {
+            (false, Pressure::Normal) => rgb(0xF1F7FE),
+            (false, Pressure::Warning) => rgb(0xFFF8EC),
+            (false, Pressure::Danger) => rgb(0xFFF4F4),
+            (true, Pressure::Normal) => rgb(0x203248),
+            (true, Pressure::Warning) => rgb(0x382F24),
+            (true, Pressure::Danger) => rgb(0x3C2830),
+        }
+    }
+
+    fn automation(self) -> u32 {
+        if self.contrast { self.panel }
+        else if self == Self::DARK { rgb(0x203349) }
+        else { rgb(0xE9F1FA) }
+    }
+
     fn settings(self) -> Self {
         // The native edit, checkbox and combo controls use light surfaces.
         if self.contrast { self } else { Self::LIGHT }
@@ -607,8 +656,10 @@ impl Palette {
         let (normal, hot, pressed, edge, text) = match (primary, dark) {
             (true, false) => (self.accent, rgb(0x005DA9), rgb(0x004C8E), self.accent, rgb(0xFFFFFF)),
             (true, true) => (self.accent, rgb(0x96CEFF), rgb(0x5EADF1), self.accent, rgb(0x0C2033)),
-            (false, false) => (self.panel, rgb(0xF9FCFF), rgb(0xE6EFF7), rgb(0xBEC9D5), self.text),
-            (false, true) => (self.panel, rgb(0x333C46), rgb(0x21272E), rgb(0x536172), self.text),
+            // Secondary buttons need a visible edge even without keyboard
+            // focus. Their fill alone is close to the window background.
+            (false, false) => (self.panel, rgb(0xF9FCFF), rgb(0xE6EFF7), rgb(0x798797), self.text),
+            (false, true) => (self.panel, rgb(0x333C46), rgb(0x21272E), rgb(0x8295AA), self.text),
         };
         Some(win::ButtonStyle {
             surface: self.background, normal, hot, pressed, edge, text, focus: self.text,
@@ -622,13 +673,18 @@ impl Palette {
 struct Paint {
     parent: Hwnd,
     palette: Palette,
-    cards: [Rect; 2],
-    rules: [Rect; 3],
+    hero: Rect,
+    readings: Rect,
+    automation: Rect,
+    rail: Rect,
+    dividers: [Rect; 2],
     icon: Rect,
     split: Option<Rect>,
     pressure: Pressure,
-    percent: Hwnd,
-    muted: [Hwnd; 3],
+    hero_labels: [Hwnd; 6],
+    rule_labels: [Hwnd; 2],
+    accented: [Hwnd; 2],
+    muted: [Hwnd; 6],
     status: Hwnd,
     settings: Hwnd,
     plan: Option<Hwnd>,
@@ -642,6 +698,7 @@ struct SettingsPaint {
     apply: Hwnd,
     close: Hwnd,
     autostart: Hwnd,
+    tool: Hwnd,
 }
 
 thread_local! {
@@ -649,8 +706,8 @@ thread_local! {
     static SETTINGS_PAINT: Cell<Option<SettingsPaint>> = const { Cell::new(None) };
 }
 
-pub(crate) fn attach_settings(parent: Hwnd, apply: Hwnd, close: Hwnd, autostart: Hwnd) {
-    SETTINGS_PAINT.with(|state| state.set(Some(SettingsPaint { parent, apply, close, autostart })));
+pub(crate) fn attach_settings(parent: Hwnd, apply: Hwnd, close: Hwnd, autostart: Hwnd, tool: Hwnd) {
+    SETTINGS_PAINT.with(|state| state.set(Some(SettingsPaint { parent, apply, close, autostart, tool })));
 }
 
 pub(crate) fn button_style(parent: Hwnd, button: Hwnd) -> Option<win::ButtonStyle> {
@@ -662,7 +719,9 @@ pub(crate) fn button_style(parent: Hwnd, button: Hwnd) -> Option<win::ButtonStyl
         }
     }
     let settings = SETTINGS_PAINT.with(Cell::get)?;
-    if settings.parent != parent || ![settings.apply, settings.close, settings.autostart].contains(&button) {
+    if settings.parent != parent
+        || ![settings.apply, settings.close, settings.autostart, settings.tool].contains(&button)
+    {
         return None;
     }
     paint.palette.settings().button(button == settings.apply)
@@ -676,12 +735,13 @@ fn memory_icon(dc: win::Hdc, paint: &Paint) {
     let x = icon.left;
     let palette = paint.palette;
     let color = if palette.contrast { palette.text } else { palette.usage(paint.pressure) };
+    let surface = palette.hero(paint.pressure);
     // Different silhouettes also work when all foregrounds use COLOR_WINDOWTEXT.
     // An outlined warning and a solid critical symbol share a visible '!'.
     if paint.pressure != Pressure::Normal {
         let danger = paint.pressure == Pressure::Danger;
-        let fill = if danger { color } else { palette.panel };
-        let ink = if danger { palette.panel } else { color };
+        let fill = if danger { color } else { surface };
+        let ink = if danger { surface } else { color };
         let bounds = Rect { left: x + px(1), right: x + px(21), ..icon };
         win::round_panel(dc, &bounds, px(if danger { 10 } else { 4 }), fill, color);
         for (start, end) in [(4, 12), (14, 16)] {
@@ -691,7 +751,7 @@ fn memory_icon(dc: win::Hdc, paint: &Paint) {
         return;
     }
     let y = icon.top + px(3);
-    win::round_panel(dc, &Rect { top: y, bottom: y + px(12), ..icon }, px(2), palette.panel, color);
+    win::round_panel(dc, &Rect { top: y, bottom: y + px(12), ..icon }, px(2), surface, color);
     for start in [3, 9, 15] {
         let r = Rect::new(x + px(start), y + px(3), x + px(start + 4), y + px(9));
         win::fill_color(dc, &r, color);
@@ -724,23 +784,32 @@ pub(crate) fn handle_paint(hwnd: Hwnd, message: u32, wparam: Wparam, lparam: Lpa
     let palette = paint.palette;
     if message == WM_CTLCOLORSTATIC {
         let control = Hwnd::from_raw(lparam as win::HwndRaw);
-        let (text, background) = if control == paint.status {
-            (palette.muted, palette.background)
-        } else if control == paint.percent && !palette.contrast {
-            (palette.usage(paint.pressure), palette.panel)
-        } else if paint.muted.contains(&control) {
-            (palette.muted, palette.panel)
+        let background = if control == paint.status {
+            palette.background
+        } else if paint.hero_labels.contains(&control) {
+            palette.hero(paint.pressure)
+        } else if paint.rule_labels.contains(&control) {
+            palette.automation()
         } else {
-            (palette.text, palette.panel)
+            palette.panel
+        };
+        let text = if !palette.contrast && paint.accented.contains(&control) {
+            palette.usage(paint.pressure)
+        } else if control == paint.status || paint.muted.contains(&control) {
+            palette.muted
+        } else {
+            palette.text
         };
         return Some(win::static_colors(dc, text, background));
     }
     let px = |value| win::scale_for_dpi(value, paint.dpi);
     win::fill_color(dc, &win::get_client_rect(hwnd).ok()?, palette.background);
-    for card in paint.cards {
-        win::round_panel(dc, &card, px(8), palette.panel, palette.border);
-    }
-    for rule in paint.rules {
+    win::round_panel(dc, &paint.hero, px(8), palette.hero(paint.pressure), palette.border);
+    win::round_panel(dc, &paint.readings, px(8), palette.panel, palette.border);
+    win::round_panel(dc, &paint.automation, px(8), palette.automation(), palette.border);
+    let rail = if palette.contrast { palette.text } else { palette.accent };
+    win::round_panel(dc, &paint.rail, px(2), rail, rail);
+    for rule in paint.dividers {
         win::fill_color(dc, &rule, palette.border);
     }
     memory_icon(dc, &paint);
@@ -767,13 +836,26 @@ mod tests {
     }
 
     #[test]
+    fn threshold_line_explains_the_active_color_without_guessing_a_missing_reading() {
+        let line = |p, levels, ru| Pressure::from_percent(p, levels).caption(p, levels, ru);
+        assert_eq!(line(None, [0, 0], true), "");
+        assert_eq!(line(Some(61), [62, 88], true), "Цвет значка до 62%");
+        assert_eq!(line(Some(62), [62, 88], true), "Цвет значка от 62%");
+        assert_eq!(line(Some(88), [62, 88], false), "Icon color from 88%");
+        assert_eq!(line(Some(20), [80, 60], false), "Icon color below 60%");
+        assert_eq!(line(Some(60), [80, 60], false), "Icon color from 60%");
+        assert_eq!(line(Some(100), [101, 105], true), "Цвет значка от 100%");
+    }
+
+    #[test]
     fn groups_and_actions_stay_together_from_minimum_to_maximized() {
         for dpi in [96, 120, 144, 168, 192, 240, 288] {
             let px = |value| win::scale_for_dpi(value, dpi);
             for (w, h) in [(494, 413), (520, 441), (800, 590), (1920, 1040)] {
                 let view = Layout::new(px(w), px(h), dpi);
                 let top = view.card(12, 148);
-                let lower = view.card(158, BODY_UNITS);
+                let lower = view.card(158, 359);
+                let automation = view.card(364, BODY_UNITS);
                 assert!(top.top > 0 && top.bottom < lower.top);
                 assert_eq!(top.left, lower.left);
                 assert_eq!(top.right, lower.right);
@@ -784,9 +866,12 @@ mod tests {
                 assert!(view.y(127) + px(8) < top.bottom);
                 assert!(view.y(217) + px(5) < view.rule(234).top);
                 assert!(view.y(289) + px(5) < view.rule(306).top);
-                assert!(view.y(358) < view.rule(363).top);
-                assert!(view.y(412) < lower.bottom);
-                assert!(lower.bottom + px(6) <= view.end - px(90) + 1);
+                assert!(view.y(354) < lower.bottom && lower.bottom < automation.top);
+                assert!(automation.top < view.y(368) && view.y(412) < automation.bottom);
+                assert!(automation.bottom + px(6) <= view.end - px(90) + 1);
+                let rail = view.rail();
+                assert!(automation.left < rail.left && rail.left < rail.right && rail.right < view.left);
+                assert!(automation.top < rail.top && rail.top < rail.bottom && rail.bottom < automation.bottom);
                 assert!(view.end <= px(h));
                 assert!(((px(h) - view.end) - view.top).abs() <= 1);
             }
@@ -813,6 +898,11 @@ mod tests {
                     let font_dpi = view.font_dpi(dpi);
                     assert!(font_dpi <= dpi && font_dpi >= 48);
                     let text_height = win::scale_for_dpi(14, font_dpi);
+                    assert!(view.y(102) - view.y(46) >= win::scale_for_dpi(48, font_dpi));
+                    assert!(view.y(123) - view.y(102) >= text_height);
+                    assert!(view.y(123) < view.y(127));
+                    // Longest string is "Icon color below 100%" (141 DIP).
+                    assert!(view.reading_widths(dpi, true).percent >= win::scale_for_dpi(144, font_dpi));
                     assert!(view.y(390) - view.y(368) >= text_height);
                     assert!(view.y(412) - view.y(390) >= text_height);
                     assert!(view.y(118) - view.y(93) >= win::scale_for_dpi(15, font_dpi));
@@ -909,25 +999,22 @@ mod tests {
         assert_eq!(available_text("Доступно", "1,15 ГиБ", false), "Доступно 1,15 ГиБ");
     }
 
-    fn contrast(a: u32, b: u32) -> f64 {
-        fn luminance(color: u32) -> f64 {
-            let channel = |shift| {
-                let c = f64::from((color >> shift) & 0xFFu32) / 255.0;
-                if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * channel(0) + 0.7152 * channel(8) + 0.0722 * channel(16)
-        }
-        let (a, b) = (luminance(a), luminance(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    }
-
     #[test]
     fn both_palettes_keep_text_and_indicator_contrast() {
+        use crate::g2_icon::contrast_ratio as contrast;
         for p in [Palette::LIGHT, Palette::DARK] {
             for color in [p.text, p.muted, p.accent, p.warning, p.danger] {
                 assert!(contrast(p.panel, color) >= 4.5);
             }
             assert!(contrast(p.background, p.muted) >= 4.5);
+            for pressure in [Pressure::Normal, Pressure::Warning, Pressure::Danger] {
+                for ink in [p.text, p.muted, p.usage(pressure)] {
+                    assert!(contrast(p.hero(pressure), ink) >= 4.5);
+                }
+            }
+            for ink in [p.text, p.muted, p.accent] {
+                assert!(contrast(p.automation(), ink) >= 4.5);
+            }
             for fill in [p.accent, p.secondary, p.warning, p.danger] {
                 assert!(contrast(p.track, fill) >= 3.0);
             }
@@ -935,9 +1022,23 @@ mod tests {
                 let b = p.button(primary).unwrap();
                 for fill in [b.normal, b.hot, b.pressed] {
                     assert!(contrast(fill, b.text) >= 4.5);
+                    if !primary { assert!(contrast(fill, b.edge) >= 3.0); }
                 }
+                assert!(contrast(b.edge, b.surface) >= 3.0);
                 assert!(contrast(b.focus, b.surface) >= 3.0);
             }
         }
+    }
+
+    #[test]
+    fn system_high_contrast_keeps_native_surfaces_and_action_buttons() {
+        let p = Palette { panel: 0x0012_3456, contrast: true, ..Palette::LIGHT };
+        assert_eq!(p.settings().panel, p.panel);
+        assert_eq!(p.automation(), p.panel);
+        for pressure in [Pressure::Normal, Pressure::Warning, Pressure::Danger] {
+            assert_eq!(p.hero(pressure), p.panel);
+        }
+        assert!(p.button(false).is_none());
+        assert!(p.button(true).is_none());
     }
 }

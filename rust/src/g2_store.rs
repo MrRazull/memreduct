@@ -303,7 +303,7 @@ pub enum StoreError {
     Io { kind: ErrorKind, message: String },
     /// Rejected key; nothing was read or written.
     InvalidKey { key: String, reason: &'static str },
-    /// Rejected value; nothing was read or written.
+    /// Rejected input or stored scheduling value; nothing was written.
     InvalidValue { key: String, reason: &'static str },
 }
 
@@ -408,12 +408,12 @@ where
     if updates.is_empty() {
         return Ok(IniWriteOutcome::default());
     }
-    update_profile(path, |_| updates)
+    update_profile(path, |_| Ok(updates))
 }
 
 fn update_profile(
     path: &Path,
-    updates: impl FnOnce(&str) -> Vec<(String, String)>,
+    updates: impl FnOnce(&str) -> Result<Vec<(String, String)>, StoreError>,
 ) -> Result<IniWriteOutcome, StoreError> {
     let _lock = lock_profile(path)?;
     let original = match read_for_update(path) {
@@ -425,7 +425,7 @@ fn update_profile(
         Some(bytes) => decode_for_update(bytes)?,
         None => (TextEncoding::Utf8, String::new()),
     };
-    let updates = updates(&text);
+    let updates = updates(&text)?;
     if updates.is_empty() {
         return Ok(IniWriteOutcome::default());
     }
@@ -533,22 +533,32 @@ pub(crate) enum HistoryProblem {
 #[cfg(any(test, feature = "gui"))]
 pub(crate) type StartupHistory = Result<(Option<u64>, Option<PersistedAutoHistory>), HistoryProblem>;
 
-/// The settings read establishes whether this is a fresh profile. If a
-/// previously readable file disappears before the history read, fail closed.
+/// Decode the section already captured by the settings reader. Only a
+/// missing profile is a first run. Other read errors block scheduling.
 #[cfg(any(test, feature = "gui"))]
-pub(crate) fn read_scheduling_history(path: &Path, settings_error: Option<&ProfileError>) -> StartupHistory {
-    match settings_error {
-        Some(ProfileError::NotFound) => return Ok((None, None)),
-        Some(_) => return Err(HistoryProblem::Unreadable),
-        None => {}
-    }
-    let text = read_profile_file(path).map_err(|_| HistoryProblem::Unreadable)?;
-    let section = parse_config_section(&text);
-    let seed = config_value(&section, STATISTIC_LAST_REDUCT_KEY)
-        .map(|raw| parse_integer64(raw, true).map(|s| s as u64).ok_or(HistoryProblem::InvalidStatistic))
+pub(crate) fn scheduling_history(section: Result<&ConfigSection, &ProfileError>) -> StartupHistory {
+    let section = match section {
+        Err(ProfileError::NotFound) => return Ok((None, None)),
+        Err(_) => return Err(HistoryProblem::Unreadable),
+        Ok(section) => section,
+    };
+    let (seed, history) = scheduling_values(section).map_err(|key| match key {
+        STATISTIC_LAST_REDUCT_KEY => HistoryProblem::InvalidStatistic,
+        _ => HistoryProblem::InvalidAutoHistory,
+    })?;
+    Ok((seed, history.map(|stored| stored.scheduler_history())))
+}
+
+// Use the same validation at startup and when merging a completion under the
+// write lock. Missing keys are allowed, corrupt or newer history must survive.
+fn scheduling_values(
+    section: &ConfigSection,
+) -> Result<(Option<u64>, Option<StoredAutoHistory>), &'static str> {
+    let seed = config_value(section, STATISTIC_LAST_REDUCT_KEY)
+        .map(|raw| parse_integer64(raw, true).map(|s| s as u64).ok_or(STATISTIC_LAST_REDUCT_KEY))
         .transpose()?;
-    let history = if config_value(&section, AUTO_HISTORY_KEY).is_some() {
-        Some(stored_auto_history(&section).ok_or(HistoryProblem::InvalidAutoHistory)?.scheduler_history())
+    let history = if config_value(section, AUTO_HISTORY_KEY).is_some() {
+        Some(stored_auto_history(section).ok_or(AUTO_HISTORY_KEY)?)
     } else {
         None
     };
@@ -926,18 +936,21 @@ pub(crate) fn write_scheduled_attempt(
         // holding the lock, even if it changed before this writer entered.
         let (now_mono_ms, wall_now) = clock();
         let Some(timestamp) = history.finish_unix_ms(is_auto, now_mono_ms, wall_now) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let section = parse_config_section(text);
-        let previous = stored_auto_history(&section).unwrap_or_default();
+        let (seed, previous) = scheduling_values(&section).map_err(|key| StoreError::InvalidValue {
+            key: key.to_owned(),
+            reason: "stored scheduling value is invalid or unsupported",
+        })?;
+        let previous = previous.unwrap_or_default();
         let mut stored = previous;
         let mut updates = Vec::new();
         if stored.record_completion(
             timestamp, wall_now, is_auto, attempt == AttemptOutcome::Success, history.history_expiry(),
         ) {
-            let statistic = statistic_from_section(&section);
             let unix_seconds = timestamp / 1_000;
-            let previous_seconds = u64::try_from(statistic.unix_seconds).unwrap_or(0);
+            let previous_seconds = seed.unwrap_or(0);
             if previous_seconds > wall_now / 1_000 || unix_seconds >= previous_seconds {
                 updates.push((STATISTIC_LAST_REDUCT_KEY.to_owned(), unix_seconds.to_string()));
             }
@@ -945,7 +958,7 @@ pub(crate) fn write_scheduled_attempt(
         if stored != previous {
             updates.push((AUTO_HISTORY_KEY.to_owned(), stored.encode()));
         }
-        updates
+        Ok(updates)
     })
 }
 
@@ -2341,36 +2354,80 @@ mod tests {
         }
     }
 
+    fn startup_history(profile: &Path) -> StartupHistory {
+        crate::g2_config::load_startup(&crate::config::ProfileEnvironment {
+            explicit: Some(profile.to_owned()),
+            ..Default::default()
+        }).1
+    }
+
+    #[test]
+    fn manual_results_cannot_replace_invalid_or_newer_scheduling_history() {
+        let dir = TempDir::new("schedule-protect");
+        let profile = dir.file("memreduct.ini");
+        let mut coordinator = Coordinator::new(AutoPolicy::default());
+        let mut launch = |_: &ActiveJob| Ok(());
+        let plan = CleanupRequest::new(crate::mask::DEFAULT, CleanupSource::Manual).plan();
+        for (now, report) in [
+            (10, execute(&plan, &mut FakeBackend::all_success())),
+            (20, execute(&plan, &mut FakeBackend::all_fail(STATUS_UNSUCCESSFUL))),
+        ] {
+            let ManualRequestResult::Started { job } = coordinator.request_manual(now, &mut launch)
+            else {
+                panic!("expected a manual attempt");
+            };
+            let result = coordinator.complete(
+                JobOutcome::from_report(job.id, report, now), now, None, &mut launch,
+            );
+            for (key, value) in [
+                (AUTO_HISTORY_KEY, "broken"),
+                (AUTO_HISTORY_KEY, "9:42:0:1"),
+                (STATISTIC_LAST_REDUCT_KEY, "18446744073709551616"),
+                (STATISTIC_LAST_REDUCT_KEY, ""),
+            ] {
+                let original = format!("[memreduct]\nAutoreductIntervalEnable=1\n{key}={value}\n");
+                fs::write(&profile, &original).unwrap();
+                let before = startup_history(&profile).unwrap_err();
+                let saved = write_auto_completion(&profile, result.accepted().unwrap(), || {
+                    (now, 1_766_560_000_000 + now)
+                });
+                assert!(matches!(saved, Err(StoreError::InvalidValue { key: ref k, .. }) if k == key));
+                assert_eq!(fs::read(&profile).unwrap(), original.as_bytes());
+                assert_eq!(startup_history(&profile), Err(before));
+            }
+        }
+        assert_eq!(only_file_in(&dir), vec!["memreduct.ini"]);
+    }
+
     #[test]
     fn schedule_distinguishes_fresh_profiles_broken_history_and_read_failures() {
         let dir = TempDir::new("schedule-read");
         let profile = dir.file("memreduct.ini");
-        assert_eq!(read_scheduling_history(&profile, Some(&ProfileError::NotFound)), Ok((None, None)));
-        // The settings snapshot existed. Its disappearance is an error.
-        assert_eq!(read_scheduling_history(&profile, None), Err(HistoryProblem::Unreadable));
+        assert_eq!(startup_history(&profile), Ok((None, None)));
+        assert_eq!(startup_history(dir.path()), Err(HistoryProblem::Unreadable));
         fs::write(&profile, b"[memreduct]\nAutoreductIntervalEnable=1\n").unwrap();
-        assert_eq!(read_scheduling_history(&profile, None), Ok((None, None)));
-        assert_eq!(read_scheduling_history(&profile, Some(&ProfileError::InvalidEncoding("UTF-8"))),
-            Err(HistoryProblem::Unreadable));
+        assert_eq!(startup_history(&profile), Ok((None, None)));
+        fs::write(&profile, b"[memreduct]\nReductMask2=1\0").unwrap();
+        assert_eq!(startup_history(&profile), Err(HistoryProblem::Unreadable));
         fs::write(&profile, [0xfe, 0xff, 0, 0]).unwrap();
-        assert_eq!(read_scheduling_history(&profile, None), Err(HistoryProblem::Unreadable));
+        assert_eq!(startup_history(&profile), Err(HistoryProblem::Unreadable));
 
         for invalid in ["", "broken", "1:0:2:1", "3:0:0", "9:42:0:1"] {
             let original = format!("[memreduct]\nStatisticLastReduct=42\nRustPreviewAutoHistory={invalid}\n");
             fs::write(&profile, &original).unwrap();
-            assert_eq!(read_scheduling_history(&profile, None), Err(HistoryProblem::InvalidAutoHistory));
+            assert_eq!(startup_history(&profile), Err(HistoryProblem::InvalidAutoHistory));
             assert_eq!(read_auto_history(&profile).unwrap(), None);
             assert_eq!(read_statistic_last_reduct(&profile).unwrap().unix_seconds, 42);
             assert_eq!(fs::read_to_string(&profile).unwrap(), original);
         }
         for invalid in ["", "oops", "-1", "+", "0x", "9223372036854775808", "18446744073709551616"] {
             fs::write(&profile, format!("[memreduct]\nStatisticLastReduct={invalid}\n")).unwrap();
-            assert_eq!(read_scheduling_history(&profile, None), Err(HistoryProblem::InvalidStatistic));
+            assert_eq!(startup_history(&profile), Err(HistoryProblem::InvalidStatistic));
         }
         for (value, expected) in [("0", 0), ("+42", 42), ("0x2a", 42), ("0o52", 42)] {
             let good = format!("[memreduct]\nStatisticLastReduct={value}\nRustPreviewAutoHistory=1:60000:0:2\n");
             fs::write(&profile, good).unwrap();
-            let (seed, history) = read_scheduling_history(&profile, None).unwrap();
+            let (seed, history) = startup_history(&profile).unwrap();
             assert_eq!(seed, Some(expected));
             assert_eq!(history.unwrap().consecutive_failures, 2);
         }
@@ -2681,6 +2738,28 @@ mod tests {
             fs::read(&missing).unwrap(),
             utf16le_with_bom("[memreduct]\r\nLanguage=Русский\r\n")
         );
+    }
+
+    #[test]
+    fn nul_profiles_are_rejected_without_writing_or_importing() {
+        let dir = TempDir::new("profile-nul");
+        let source = dir.file("source.ini");
+        let destination = dir.file("preview.ini");
+        let nul = "[memreduct]\nReductMask2=1\0\n";
+        for (original, encoding) in [
+            (utf16le_with_bom("[memreduct]\nReductMask2=1\n")[2..].to_vec(), "UTF-8"),
+            (nul.as_bytes().to_vec(), "UTF-8"),
+            (utf16le_with_bom(nul), "UTF-16LE"),
+        ] {
+            write_file(&source, &original);
+            let problem = ProfileError::InvalidEncoding(encoding);
+            assert_eq!(read_profile_file(&source), Err(problem.clone()));
+            let error = StoreError::Profile(problem);
+            assert_eq!(write_value(&source, "AlwaysOnTop", "1"), Err(error.clone()));
+            assert_eq!(import_profile_copy(&source, &destination), Err(error));
+            assert_eq!(fs::read(&source).unwrap(), original);
+            assert_eq!(only_file_in(&dir), vec!["source.ini"]);
+        }
     }
 
     #[test]

@@ -34,12 +34,13 @@ impl Access {
 
     pub(crate) fn blocked(self, ru: bool) -> Option<&'static str> {
         let text = |r, e| if ru { r } else { e };
-        if !self.available { Some(text("очистка недоступна", "cleanup unavailable")) }
-        else if self.mode == RuleMode::Paused { Some(text("пауза до возобновления", "paused for this session")) }
+        if let Some(problem) = self.history_problem { Some(history_warning(problem, ru)) }
+        else if !self.available { Some(text("очистка недоступна", "cleanup unavailable")) }
         else if !self.opted_in { Some(text("нет --enable-preview-auto", "requires --enable-preview-auto")) }
         else if !self.elevated { Some(text("нужны права администратора", "administrator required")) }
         else if self.busy { Some(text("выполняется задание", "job in progress")) }
         else if self.modal { Some(text("открыт диалог", "dialog open")) }
+        else if self.mode == RuleMode::Paused { Some(text("возобновить в меню значка", "resume from the tray menu")) }
         else { None }
     }
 }
@@ -60,6 +61,11 @@ pub(crate) fn plans(s: &G2Settings) -> (CleanupPlan, CleanupPlan) {
         mask: 0, configured_mask: s.reduct_mask, source, allow_standby: s.allow_standby_list_cleanup,
     }.plan();
     (request(CleanupSource::Manual), request(CleanupSource::Auto))
+}
+
+/// Apply the same exclusions as an automatic plan without allocating its region list.
+pub(crate) fn has_automatic_actions(settings: &G2Settings) -> bool {
+    mask::effective_mask(0, settings.reduct_mask, true, settings.allow_standby_list_cleanup).mask != 0
 }
 
 /// A point observation only. Never feed this signal to AutoScheduler.
@@ -104,8 +110,11 @@ pub(crate) fn describe(
         return (text("Автоочистка заблокирована", "Auto cleanup blocked").to_owned(),
                 history_warning(problem, ru).to_owned());
     }
-    if !policy.threshold_enabled && !policy.interval_enabled {
-        return (format!("{title} · {}", text("правила выключены", "rules off")),
+    let rules_off = !policy.threshold_enabled && !policy.interval_enabled;
+    if rules_off || !has_automatic_actions(s) {
+        let reason = if rules_off { text("правила выключены", "rules off") }
+            else { text("нет доступных операций", "no available operations") };
+        return (format!("{title} · {reason}"),
             text("Настройки → Очистка памяти", "Settings → Memory cleaning").to_owned());
     }
     // Preserve signed timestamps for successes older than the process clock origin.
@@ -116,9 +125,7 @@ pub(crate) fn describe(
     let triggered = interval == Some(0) || threshold;
     let wait = view.pause_remaining_ms(now);
     let fresh = sample.and_then(|m| m.fresh_usage_percent(now, policy.max_snapshot_age_ms));
-    let mask = mask::effective_mask(0, s.reduct_mask, true, s.allow_standby_list_cleanup).mask;
-    let verdict = if mask == 0 { text("нет операций", "empty plan").to_owned() }
-        else if access.busy { text("задание выполняется", "job in progress").to_owned() }
+    let verdict = if access.busy { text("задание выполняется", "job in progress").to_owned() }
         else if access.modal { text("открыт диалог", "dialog open").to_owned() }
         else if wait > 0 {
             let cause = if scheduler.consecutive_failures() > 0 {
@@ -141,8 +148,12 @@ pub(crate) fn describe(
         conditions.push(if left == 0 { text("срок наступил", "interval due").to_owned() }
             else { format!("{} {} {}", text("через", "in"), left.div_ceil(1000), text("с", "s")) });
     }
-    if watch && let Some(age) = sample.and_then(|m| m.age_at(now)) {
-        conditions.push(format!("{} {} {}", text("замер", "age"), age / 1000, text("с", "s")));
+    if watch && let Some(age) = sample.filter(|m| m.is_valid()).and_then(|m| m.age_at(now)) {
+        if age > policy.max_snapshot_age_ms {
+            conditions.push(text("замер устарел", "stale sample").to_owned());
+        } else {
+            conditions.push(format!("{} {} {}", text("замер", "age"), age / 1000, text("с", "s")));
+        }
     }
     let note = if watch {
         // The title already reports the execution interlock. Show what would be due.
@@ -173,7 +184,9 @@ pub(crate) fn compare(
     let enabled = s.autoreduct_enable || s.autoreduct_interval_enable;
     let state = if !enabled { t("правила выключены", "rules off") }
         else if access.history_problem.is_some() { t("заблокировано", "blocked") }
+        else if auto.is_empty() { t("нет операций", "empty plan") }
         else if access.mode == RuleMode::Observe { t("только наблюдение", "observe only") }
+        else if access.mode == RuleMode::Paused { t("на паузе", "paused") }
         else { access.blocked(ru).unwrap_or(t("по правилу без подтверждения", "on trigger without confirmation")) };
     lines.push(format!("{} · 0x{:02X} · {state}", t("Автоочистка", "Automatic"), auto.effective_mask));
     if let Some(problem) = access.history_problem {
@@ -241,21 +254,67 @@ mod tests {
     }
 
     #[test]
+    fn pause_shows_other_blockers_before_suggesting_resume() {
+        let s = G2Settings { autoreduct_interval_enable: true, ..G2Settings::default() };
+        let scheduler = AutoScheduler::new(g2_config::auto_policy(&s));
+        let paused = Access { mode: RuleMode::Paused, ..access() };
+        let title = |a| describe(&s, &scheduler, None, 10, a, false).0;
+        assert_eq!(title(paused), "Auto cleanup paused · resume from the tray menu");
+        assert_eq!(title(Access { opted_in: false, ..paused }),
+            "Auto cleanup paused · requires --enable-preview-auto");
+        assert_eq!(title(Access { elevated: false, ..paused }),
+            "Auto cleanup paused · administrator required");
+        let damaged = Access { elevated: false, opted_in: false,
+            history_problem: Some(HistoryProblem::InvalidAutoHistory), ..paused };
+        for ru in [true, false] {
+            let (_, detail) = describe(&s, &scheduler, None, 10, damaged, ru);
+            assert_eq!(detail, history_warning(HistoryProblem::InvalidAutoHistory, ru));
+            assert_eq!(damaged.blocked(ru), Some(detail.as_str()));
+        }
+        assert!(compare(&Labels::english(), &s, paused, false).contains(" · paused"));
+    }
+
+    #[test]
+    fn empty_plan_precedes_access_hints_but_not_disabled_rules_or_broken_history() {
+        let mut s = G2Settings { reduct_mask: mask::FREEZES, allow_standby_list_cleanup: false,
+            autoreduct_interval_enable: true, ..G2Settings::default() };
+        let scheduler = AutoScheduler::new(g2_config::auto_policy(&s));
+        let denied = Access { opted_in: false, elevated: false, ..access() };
+        for mode in [RuleMode::Normal, RuleMode::Observe, RuleMode::Paused] {
+            let a = Access { mode, ..denied };
+            for ru in [true, false] {
+                let (title, detail) = describe(&s, &scheduler, None, 10, a, ru);
+                assert!(title.ends_with(if ru { "нет доступных операций" } else { "no available operations" }));
+                assert_eq!(detail, if ru { "Настройки → Очистка памяти" } else { "Settings → Memory cleaning" });
+            }
+        }
+        s.autoreduct_interval_enable = false;
+        assert!(describe(&s, &scheduler, None, 10, denied, false).0.ends_with("rules off"));
+        let damaged = Access { history_problem: Some(HistoryProblem::InvalidStatistic), ..denied };
+        assert_eq!(describe(&s, &scheduler, None, 10, damaged, false).0, "Auto cleanup blocked");
+    }
+
+    #[test]
     fn every_draft_uses_live_masks_and_never_expands_an_empty_auto_plan() {
         for allow in [true, false] {
             for raw in 0..=255 {
-                let s = G2Settings { reduct_mask: raw, allow_standby_list_cleanup: allow, ..G2Settings::default() };
+                let s = G2Settings { reduct_mask: raw, allow_standby_list_cleanup: allow,
+                    autoreduct_enable: true, ..G2Settings::default() };
                 let (m, a) = plans(&s);
                 let standard = if raw == 0 { mask::DEFAULT } else { raw };
                 assert_eq!(m.effective_mask, standard);
                 assert_eq!(a.effective_mask, if allow {standard} else {standard & !mask::FREEZES});
                 assert_eq!(a.is_empty(), !allow && matches!(raw, 8 | 16 | 24));
+                assert_eq!(has_automatic_actions(&s), !a.is_empty());
                 let dialog = compare(&Labels::english(), &s, access(), false);
                 assert_eq!(dialog.contains("No automatic operations"), a.is_empty());
+                assert_eq!(dialog.contains("on trigger without confirmation"), !a.is_empty());
                 assert_eq!(s.reduct_mask, raw);
             }
         }
         let s = G2Settings { reduct_mask: 0x100, ..G2Settings::default() };
+        assert!(has_automatic_actions(&s));
+        assert!(!has_automatic_actions(&G2Settings { reduct_mask: 0x118, ..G2Settings::default() }));
         let text = compare(&Labels::english(), &s, access(), false);
         assert!(text.contains("0x100") && text.contains("Default areas substituted"));
     }
@@ -277,6 +336,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn observation_never_labels_an_invalid_read_as_a_recent_ram_measurement() {
+        let s = G2Settings { autoreduct_enable: true, autoreduct_value: 80, ..G2Settings::default() };
+        let scheduler = AutoScheduler::new(g2_config::auto_policy(&s));
+        let watch = Access { mode: RuleMode::Observe, ..access() };
+        let high = Sample::available(10, MemoryMetrics::from_total_available(100, 10));
+        let view = |sample: &Sample, now| describe(&s, &scheduler, Some(sample), now, watch, false);
+        for invalid in [Sample::api_error(10, "test", 5), Sample::unavailable(10),
+            Sample::available(10, MemoryMetrics::from_total_available(0, 0))] {
+            let (title, detail) = view(&invalid, 10);
+            assert!(title.contains("waiting for RAM"));
+            assert_eq!(detail, "RAM ? / 80%");
+        }
+        assert_eq!(view(&high, 9).1, "RAM ? / 80%");
+        assert!(view(&high, 5_010).0.contains("condition met"));
+        let (title, detail) = view(&high, 5_011);
+        assert!(title.contains("waiting for RAM"));
+        assert_eq!(detail, "RAM ? / 80% · stale sample");
     }
 
     #[test]

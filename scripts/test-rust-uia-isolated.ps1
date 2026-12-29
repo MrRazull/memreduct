@@ -13,11 +13,13 @@ param(
     [Parameter(Mandatory)][string]$ReportPath,
     [switch]$Plan,
     [switch]$Diagnostics,
+    [switch]$Keyboard,
     [string]$SnapshotDirectory
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($Diagnostics -and ($Plan -or $SnapshotDirectory)) { throw 'Use -Diagnostics as a separate test without snapshots' }
+if ($Keyboard -and ($Plan -or $Diagnostics)) { throw 'Use -Keyboard only with the Settings fixture' }
 . (Join-Path $PSScriptRoot 'memreduct-paths.ps1')
 $exePath = Get-MrCanonicalPath $Exe
 $outputPath = Get-MrCanonicalPath $ReportPath
@@ -86,7 +88,7 @@ public static class MrUiaTestDesktop {
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
     [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h,uint ms);
     [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr h,out uint code);
-    public static int Check(string shell,string scripts,string gui,string report,bool plan,bool diagnostics,string snapshots) {
+    public static int Check(string shell,string scripts,string gui,string report,bool plan,bool diagnostics,bool keyboard,string snapshots) {
         string desktop="MemReductUIA-"+Guid.NewGuid().ToString("N");
         string script=System.IO.Path.Combine(scripts,"test-rust-uia.ps1");
         foreach(string value in new[]{shell,script,gui,report,snapshots})
@@ -94,6 +96,7 @@ public static class MrUiaTestDesktop {
         var command=new StringBuilder("\""+shell+"\" -NoLogo -NoProfile -NonInteractive -File \""+
             script+"\" -Exe \""+gui+"\" -ReportPath \""+report+"\" "+(plan?"-Plan":diagnostics?"-Diagnostics":"-SwitchLanguage")+
             " -ExpectedDesktop "+desktop);
+        if (keyboard) command.Append(" -Keyboard");
         if (snapshots.Length != 0) command.Append(" -SnapshotDirectory \""+snapshots+"\"");
         // DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_WRITEOBJECTS.
         IntPtr desk=CreateDesktopW(desktop,IntPtr.Zero,IntPtr.Zero,0,0x83,IntPtr.Zero);
@@ -125,7 +128,7 @@ public static class MrUiaTestDesktop {
 '@
 }
 $exitCode = [MrUiaTestDesktop]::Check((Join-Path $PSHOME 'pwsh.exe'),$PSScriptRoot,$exePath,$outputPath,
-    [bool]$Plan,[bool]$Diagnostics,[string]$SnapshotDirectory)
+    [bool]$Plan,[bool]$Diagnostics,[bool]$Keyboard,[string]$SnapshotDirectory)
 if (!(Test-Path -LiteralPath $outputPath)) { throw "No UIA report (exit $exitCode)" }
 $result = Get-Content -Raw -LiteralPath $outputPath | ConvertFrom-Json
 if ($exitCode -or !$result.passed -or !$result.isolatedDesktop -or
@@ -147,7 +150,8 @@ if ($Diagnostics) {
         'restartUnchangedLog', 'profile_disable', 'disablePreservesLog', 'finalLogUnchanged', 'noCleanupLog',
         'watchControl', 'observeOnly', 'observeOff', 'compareTool', 'testButton', 'lockedNoWrite',
         'probeWritten', 'v1Preserved', 'draftOptOut', 'draftCompared', 'compareUnchanged',
-        'incompletePreserved', 'limitPreserved', 'lowObserved', 'blockedHistory', 'historyPreserved'
+        'incompletePreserved', 'limitPreserved', 'lowObserved', 'blockedHistory', 'historyPreserved',
+        'pending_cancel', 'pending_enable', 'pending_disable', 'stableRecoveryHint'
     )) {
         if ($result.checks.$name -ne $true) { throw "Missing or failed diagnostic check $name" }
     }
@@ -173,8 +177,17 @@ if ($Plan) {
     Write-Host "PASS isolated plan UIA, English, Russian and Arabic. Report: $outputPath"
     exit 0
 }
-if (!$result.immediateEdit.native -or !$result.immediateEdit.automation -or $result.fields.Count -ne 20) {
+$observations = if ($Keyboard) { 24 } else { 20 }
+if (!$result.immediateEdit.native -or !$result.immediateEdit.automation -or $result.fields.Count -ne $observations) {
     throw 'Incomplete Settings verification'
 }
-Write-Host "PASS isolated UIA, 20 visible field observations and direct native/UIA readback. Report: $outputPath"
+if ($Keyboard) {
+    if (($result.keyboard.language -join ',') -cne 'English,Русский,العربية') { throw 'Missing keyboard cases' }
+    foreach ($row in $result.keyboard) {
+        if (!$row.tabFocused -or !$row.cancelledWarningWithEscapeAndEnter -or
+            ($row.visited -join ',') -cne '0,1,2,3,4,3,2,1,0' -or
+            $row.rtl -ne ($row.language -ceq 'العربية')) { throw 'Incomplete keyboard navigation' }
+    }
+}
+Write-Host "PASS isolated UIA, $observations visible field observations and direct native/UIA readback. Report: $outputPath"
 exit 0

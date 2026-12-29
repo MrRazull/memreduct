@@ -107,9 +107,19 @@ public static class PreviewInput {
         Thread(hwnd, pid);
         uint code = 1 | (MapVirtualKeyW(key, 0) << 16);
         if (key == 0x25 || key == 0x27) code |= 0x01000000;
-        if (!PostMessageW(hwnd, 0x100, (UIntPtr)key, (IntPtr)code) ||
-            !PostMessageW(hwnd, 0x101, (UIntPtr)key, (IntPtr)unchecked((int)(code | 0xc0000000))))
-            throw new Win32Exception();
+        if (!PostMessageW(hwnd, 0x100, (UIntPtr)key, (IntPtr)code)) throw new Win32Exception();
+        // A modal dialog may destroy its Cancel button on key-down. Never
+        // redirect the key-up to a recycled handle. The caller must still
+        // verify dismissal, focus and the byte-for-byte unchanged profile.
+        bool dismiss = key == 0x1b || key == 0x0d;
+        uint thread = GetWindowThreadProcessId(hwnd, out int owner);
+        if (dismiss && thread == 0) return;
+        if (owner != pid || thread == 0) throw new InvalidOperationException("Lost keyboard target");
+        if (!PostMessageW(hwnd, 0x101, (UIntPtr)key, (IntPtr)unchecked((int)(code | 0xc0000000)))) {
+            int error = Marshal.GetLastWin32Error();
+            if (!dismiss || error != 1400 || GetWindowThreadProcessId(hwnd, out _) != 0)
+                throw new Win32Exception(error);
+        }
     }
     static string Exchange(IntPtr hwnd, int pid, uint message, int param, StringBuilder data) {
         Thread(hwnd, pid);
@@ -197,9 +207,9 @@ function Set-Language([string]$Language) {
 
 function Test-Names([string]$Phase, [string]$Language, [string]$Threshold = '90') {
     $labels = switch ($Language) {
-        'English' { 'Select language:'; 'Clean when above: (%)'; 'Clean every: (min.)'; 'Clean memory:' }
-        'Русский' { 'Выберите язык:'; 'Очистка при заполнении: (%)'; 'Очистка каждые: (мин.)'; 'Очистка памяти:' }
-        'العربية' { 'إختيار اللغة:'; 'تنظيف عندما تكون أكبر من: (٪)'; 'تنظيف كل: (دقيقة)'; 'مسح الذاكرة:' }
+        'English' { 'Select language:'; 'Clean at or above: (%)'; 'Clean every: (min.)'; 'Clean memory:' }
+        'Русский' { 'Выберите язык:'; 'Очистка при загрузке от: (%)'; 'Очистка каждые: (мин.)'; 'Очистка памяти:' }
+        'العربية' { 'إختيار اللغة:'; 'تنظيف عند بلوغ النسبة: (٪)'; 'تنظيف كل: (دقيقة)'; 'مسح الذاكرة:' }
         default { throw "No assertions for $Language" }
     }
     $values = @($Language, $Threshold, '30', '624')
@@ -318,6 +328,30 @@ function Test-Navigation([string]$Language) {
 }
 
 $temp = Get-MrCanonicalPath ([IO.Path]::GetTempPath())
+function Test-VisibleLogName([string]$Size) {
+    $field = Get-Control 'Edit' 2337
+    $path = [PreviewInput]::Text($field,$process.Id)
+    $expected = [IO.Path]::ChangeExtension($profileFile, 'diagnostics.v2.jsonl')
+    if ($path -ine $expected) { throw "Unexpected log path on $Size" }
+    # For single-line EDIT, EM_GETFIRSTVISIBLELINE returns the first visible
+    # character. Check both ends of the file name with EM_POSFROMCHAR too.
+    $start = $path.Length - [IO.Path]::GetFileName($path).Length
+    $first = [MemReductDesktopTest]::Send($field,0xCE,0,$process.Id)
+    $rect = [int[]]::new(4)
+    if (![PreviewCapture]::GetClientRect($field,$rect) -or $first -lt 0 -or $first -gt $start) {
+        throw "Log name scrolled out of view on $Size (first=$first start=$start)"
+    }
+    $positions = foreach ($index in $start,($path.Length-1)) {
+        $x = [MemReductDesktopTest]::Send($field,0xD6,$index,$process.Id) -band 0xffff
+        if ($x -ge 0x8000) { $x -= 0x10000 }
+        if ($x -lt 0 -or $x -ge $rect[2]) { throw "Log name clipped on $Size (x=$x width=$($rect[2]))" }
+        $x
+    }
+    $report.visibleLogNames.Add([ordered]@{
+        view=$Size; width=$rect[2]; startX=$positions[0]; endX=$positions[1]; fullTextPreserved=$true
+    })
+}
+
 function Save-PreviewWindows([string]$Prefix) {
     if (!$SnapshotDirectory) { return }
     Close-Settings
@@ -331,6 +365,7 @@ function Save-PreviewWindows([string]$Prefix) {
     foreach ($index in 0..4) {
         Select-Page $index
         Save-PreviewWindow $settings "$Prefix-page-$index"
+        if ($index -eq 4) { Test-VisibleLogName "$Prefix-page" }
         if ($index -eq 2 -and $Prefix -eq 'ru') {
             $background = Get-Control 'Edit' 2324
             $original = [PreviewInput]::Text($background, $process.Id)
@@ -339,6 +374,36 @@ function Save-PreviewWindows([string]$Prefix) {
             Save-PreviewWindow $settings 'ru-color-draft'
             [PreviewInput]::SetEdit($background,$process.Id,$original)
             Assert-Equal (Get-FileHash -LiteralPath $profileFile).Hash $hash 'Unapplied swatch'
+            $tool = Get-Control 'Button' 205
+            Assert-Equal ([PreviewInput]::Text($tool,$process.Id)) 'Повысить контраст' 'Contrast tool'
+            $warning = Get-Control 'Edit' 2325
+            $danger = Get-Control 'Edit' 2326
+            $oldWarning = [PreviewInput]::Text($warning,$process.Id)
+            $oldDanger = [PreviewInput]::Text($danger,$process.Id)
+            # Even a late invalid field must prevent edits to earlier valid ones.
+            [PreviewInput]::SetEdit($danger,$process.Id,'#XYZ')
+            $null = [MemReductDesktopTest]::SendAndWait($settings,0x111,205,$process.Id,$tool,10000)
+            Assert-Equal ([PreviewInput]::Text($danger,$process.Id)) '#XYZ' 'Invalid draft preserved'
+            Assert-Equal ([PreviewInput]::Text($warning,$process.Id)) $oldWarning 'No partial color correction'
+            Assert-Equal (Get-FileHash -LiteralPath $profileFile).Hash $hash 'Invalid contrast left profile intact'
+            [PreviewInput]::SetEdit($danger,$process.Id,$oldDanger)
+            $null = [MemReductDesktopTest]::SendAndWait($settings,0x111,205,$process.Id,$tool,10000)
+            $newWarning = [PreviewInput]::Text($warning,$process.Id)
+            $newDanger = [PreviewInput]::Text($danger,$process.Id)
+            if ($oldWarning -ceq $newWarning -or $oldDanger -ceq $newDanger) { throw 'Contrast not corrected' }
+            Assert-Equal ([PreviewInput]::Text($background,$process.Id)) $original 'Good contrast left alone'
+            Save-PreviewWindow $settings 'ru-contrast-draft'
+            $null = [MemReductDesktopTest]::SendAndWait($settings,0x111,205,$process.Id,$tool,10000)
+            Assert-Equal ([PreviewInput]::Text($warning,$process.Id)) $newWarning 'Idempotent warning color'
+            Assert-Equal ([PreviewInput]::Text($danger,$process.Id)) $newDanger 'Idempotent critical color'
+            Assert-Equal (Get-FileHash -LiteralPath $profileFile).Hash $hash 'Unapplied contrast'
+            Close-Settings
+            Open-Settings
+            Select-Page 2
+            Assert-Equal ([PreviewInput]::Text((Get-Control 'Edit' 2325),$process.Id)) $oldWarning 'Cancel warning color'
+            Assert-Equal ([PreviewInput]::Text((Get-Control 'Edit' 2326),$process.Id)) $oldDanger 'Cancel critical color'
+            $report.contrast = [ordered]@{ original=@($oldWarning,$oldDanger); corrected=@($newWarning,$newDanger)
+                invalidDraftPreserved=$true; goodPairPreserved=$true; idempotent=$true; profileUnchanged=$true; cancelRestored=$true }
         }
     }
     $initial = [PreviewCapture]::ResizeOwned($settings, $process.Id, 570, 458)
@@ -346,6 +411,7 @@ function Save-PreviewWindows([string]$Prefix) {
         foreach ($index in 0..4) {
             Select-Page $index
             Save-PreviewWindow $settings "$Prefix-min-$index"
+            if ($index -eq 4) { Test-VisibleLogName "$Prefix-min" }
         }
     } finally { $null = [PreviewCapture]::ResizeOwned($settings, $process.Id, $initial[0], $initial[1]) }
     Select-Page 0
@@ -406,6 +472,7 @@ public static class PreviewCapture {
         } finally { SetThreadDpiAwarenessContext(prev); }
     }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, [Out] int[] rect);
+    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr window, [Out] int[] rect);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr window, IntPtr target, uint flags);
@@ -418,7 +485,7 @@ $ReportPath = Get-MrCanonicalPath $ReportPath
 if (-not (Test-MrChildPath $ReportPath $temp) -or (Test-Path -LiteralPath $ReportPath) -or
     [IO.Path]::GetExtension($ReportPath) -ine '.json') { throw 'ReportPath must name a new JSON file under TEMP' }
 function Assert-PreviewPreflight {
-    if (($Plan -or $Diagnostics) -and ![PreviewInput]::OnTestDesktop($ExpectedDesktop)) {
+    if ($ExpectedDesktop -and ![PreviewInput]::OnTestDesktop($ExpectedDesktop)) {
         throw 'UI Automation worker is not on the expected test desktop'
     }
     if ([MemReductDesktopTest]::IsElevated([Diagnostics.Process]::GetCurrentProcess().SafeHandle)) {
@@ -536,6 +603,11 @@ function Switch-DiagnosticCheckbox([int]$ExpectedState) {
     # BM_CLICK only on the newly identified checkbox owned by the fixture.
     $null = [MemReductDesktopTest]::Send($toggle, 0xf5, 0, $process.Id)
     Assert-Equal ([MemReductDesktopTest]::Send($toggle, 0xf0, 0, $process.Id)) $ExpectedState 'Draft logging state'
+    $writeButton = Get-Control 'Button' 205
+    $null = Wait-For 'disabled log probe while consent is pending' {
+        ![Windows.Automation.AutomationElement]::FromHandle($writeButton).Current.IsEnabled
+    }
+    Assert-DiagnosticCheck "pending_$($report.stage)" (![Windows.Automation.AutomationElement]::FromHandle($writeButton).Current.IsEnabled)
 }
 
 function Submit-DiagnosticSettings([int]$ExpectedState) {
@@ -648,7 +720,8 @@ function Test-DiagnosticSettings {
     Assert-DiagnosticCheck 'restartUnchangedLog' ((Get-FileHash -LiteralPath $diagnosticFile).Hash -ceq $logHash)
     $report.stage = 'probe'
     $test = Get-Control 'Button' 205
-    Assert-DiagnosticCheck 'testButton' ([PreviewInput]::Text($test,$process.Id) -ceq 'Проверить запись')
+    Assert-DiagnosticCheck 'testButton' ([PreviewInput]::Text($test,$process.Id) -ceq 'Проверить запись' -and
+        [Windows.Automation.AutomationElement]::FromHandle($test).Current.IsEnabled)
     $hold = [IO.File]::Open($diagnosticFile, 'Open', 'Read', 'Read')
     try {
         $null = [MemReductDesktopTest]::SendAndWait($settings,0x111,205,$process.Id,$test,10000)
@@ -702,10 +775,13 @@ function Test-DiagnosticSettings {
     $why = [MemReductDesktopTest]::FindControl($main,'Static',1171)
     $null = Wait-For 'history lock' { [PreviewInput]::Text($rules,$process.Id) -ceq 'Auto cleanup blocked' }
     Assert-DiagnosticCheck 'blockedHistory' ([PreviewInput]::Text($why,$process.Id).Contains('RustPreviewAutoHistory'))
+    $instruction = [PreviewInput]::Text($why,$process.Id)
     foreach ($command in 207,207,206,206) {
         $null = [MemReductDesktopTest]::Send($main,0x111,$command,$process.Id)
         Assert-Equal ([PreviewInput]::Text($rules,$process.Id)) 'Auto cleanup blocked' 'History lock after mode change'
+        Assert-Equal ([PreviewInput]::Text($why,$process.Id)) $instruction 'Recovery instruction takes priority'
     }
+    Assert-DiagnosticCheck 'stableRecoveryHint' ([PreviewInput]::Text($why,$process.Id) -ceq $instruction)
     Stop-PreviewFixture
     Assert-DiagnosticCheck 'historyPreserved' ((Get-FileHash -LiteralPath $profileFile).Hash -ceq $badHash -and
         (Get-FileHash -LiteralPath $diagnosticFile).Hash -ceq $logHash)
@@ -850,6 +926,7 @@ try {
         $report.passed = $true
         return
     }
+    if ($SnapshotDirectory) { $report.visibleLogNames = [Collections.Generic.List[object]]::new() }
     Start-PreviewFixture 'English' '0x81'
     Open-Settings
     Test-Names 'initial' 'English'

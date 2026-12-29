@@ -78,6 +78,7 @@
 //! exposed by `read_error: Option<ProfileError>` and a missing section by
 //! `section_present: bool`. No error is silently converted to a zero value.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -435,7 +436,7 @@ impl ConfigRead {
 }
 
 /// Decode profile bytes. UTF-8 BOM, UTF-8 without BOM and UTF-16LE BOM are
-/// accepted; UTF-16BE/UTF-32 BOMs and invalid bytes are explicit errors.
+/// accepted. Reject invalid bytes, UTF-16BE/UTF-32 BOMs and embedded NULs.
 ///
 /// Shared with [`crate::g2_config`] so the G1 and G2 readers accept exactly
 /// the same encodings and report the same [`ProfileError`] values.
@@ -453,8 +454,8 @@ pub(crate) fn decode_profile_bytes(bytes: &[u8]) -> Result<String, ProfileError>
         let mut text = String::with_capacity(data.len() / 2);
         for decoded in char::decode_utf16(units) {
             match decoded {
+                Ok('\0') | Err(_) => return Err(ProfileError::InvalidEncoding("UTF-16LE")),
                 Ok(ch) => text.push(ch),
-                Err(_) => return Err(ProfileError::InvalidEncoding("UTF-16LE")),
             }
         }
         return Ok(text);
@@ -463,6 +464,11 @@ pub(crate) fn decode_profile_bytes(bytes: &[u8]) -> Result<String, ProfileError>
         return Err(ProfileError::UnsupportedEncoding);
     }
     let data = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    // Unmarked UTF-16 with ASCII keys is also valid UTF-8 with interleaved
+    // NULs. Accepting it as a new profile would silently discard its mask.
+    if data.contains(&0) {
+        return Err(ProfileError::InvalidEncoding("UTF-8"));
+    }
     std::str::from_utf8(data)
         .map(str::to_owned)
         .map_err(|_| ProfileError::InvalidEncoding("UTF-8"))
@@ -496,6 +502,9 @@ pub(crate) fn profile_section_name(line: &str) -> Option<&str> {
 /// section, leaving numeric and boolean conversion to each reader.
 pub(crate) fn parse_config_section(text: &str) -> ConfigSection {
     let mut section = ConfigSection::default();
+    // Keep file order and original spelling in entries. Index only the folded
+    // keys so an INI with many unknown settings does not require a nested scan.
+    let mut seen = HashSet::new();
 
     for raw_line in text.split(|ch| ch == '\r' || ch == '\n') {
         let line = trim_profile_whitespace(raw_line);
@@ -518,11 +527,7 @@ pub(crate) fn parse_config_section(text: &str) -> ConfigSection {
         };
         let key = trim_profile_whitespace(key);
         let value = trim_profile_whitespace(value);
-        if !section
-            .entries
-            .iter()
-            .any(|(existing, _)| existing.eq_ignore_ascii_case(key))
-        {
+        if seen.insert(key.to_ascii_lowercase()) {
             section.entries.push((key.to_owned(), value.to_owned()));
         }
     }
@@ -1043,6 +1048,25 @@ mod tests {
         assert_eq!(config.reduct_mask2_status, ValueStatus::FromProfile);
         let statistic = crate::g2_store::read_statistic_last_reduct(&profile).unwrap();
         assert_eq!(statistic.unix_seconds, 1700000000);
+    }
+
+    #[test]
+    fn indexed_keys_keep_order_spelling_and_ascii_only_first_match() {
+        let mut text = String::from("[memreduct]\nКлюч=one\nключ=two\n  ReductMask2 = \n");
+        for i in (0..1024).rev() {
+            text.push_str(&format!(" Unknown{i} = {i}\nUNKNOWN{i}=shadow\n"));
+        }
+        text.push_str("reductmask2=3\nКЛЮЧ=three\n[memreduct]\nIgnored=1\n");
+        let section = parse_config_section(&text);
+        assert_eq!(section.entries.len(), 1028);
+        assert_eq!(section.entries[0], ("Ключ".into(), "one".into()));
+        assert_eq!(section.entries[1], ("ключ".into(), "two".into()));
+        assert_eq!(section.entries[2], ("ReductMask2".into(), String::new()));
+        for (index, pair) in section.entries[3..1027].iter().enumerate() {
+            let i = 1023 - index;
+            assert_eq!(pair, &(format!("Unknown{i}"), i.to_string()));
+        }
+        assert_eq!(section.entries[1027], ("КЛЮЧ".into(), "three".into()));
     }
 
     #[test]

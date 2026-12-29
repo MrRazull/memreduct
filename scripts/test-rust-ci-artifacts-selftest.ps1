@@ -31,6 +31,51 @@ function Set-MrFixture([string]$Name, [string]$Text = '{}') {
     [IO.File]::WriteAllText((Join-Path $root $Name),$Text)
 }
 
+function Set-MrDesktopFixtures([string]$LocaleName, [string]$UiaName) {
+    $uia = @{
+        schema='memreduct-uia/1'; passed=$true; error=$null; isolatedDesktop=$true
+        exeSha256=('a' * 64); catalogSha256=('b' * 64); descendants=25
+        immediateEdit=@{native=$true; automation=$true}; fields=@()
+    }
+    foreach ($phase in 'initial','applied','edited','edited-via-uia','reopened') {
+        $language = if ($phase -ceq 'initial') { 'English' } else { 'Русский' }
+        $threshold = switch ($phase) { 'edited' { '85' } 'edited-via-uia' { '84' } default { '90' } }
+        $values = $language,$threshold,'30','624'
+        for ($i=0; $i -lt 4; $i++) {
+            $uia.fields += @{
+                phase=$phase; id=@(2303,2313,2315,2317)[$i]; value=$values[$i]; name="Field $i"
+                uiaType='ControlType.' + @('ComboBox','Edit','Edit','Custom')[$i]
+                visible=$true; offscreen=$false; uiaFocusable=$true; valuePattern=($i -in 1,2)
+            }
+        }
+    }
+    $languages = @('Русский','العربية','עברית','فارسی') + @(1..26 | ForEach-Object { "Fixture-$_" }) + 'English'
+    $locales = @{
+        schema='memreduct-desktop-locales/3'; passed=$true; error=$null; elevated=$false
+        profile='Release'; target=(Get-MrRustTarget $options.Architecture)
+        executableSha256=$uia.exeSha256; localeSha256=$uia.catalogSha256
+        comboItems=(@('Default (English)') + $languages); cases=@()
+    }
+    $previousRtl = $false
+    for ($i=0; $i -lt 33; $i++) {
+        $language = if ($i -in 0,32) { 'English' } else { $languages[$i-1] }
+        $rtl = $language -cin 'العربية','עברית','فارسی'
+        $phase = if (!$i) { 'UnknownLanguageFallback' } elseif ($i -eq 32) { 'ApplyDefault' }
+                 elseif ($previousRtl -and !$rtl) { 'ApplyReturnToLtr' } else { 'Apply' }
+        $previousRtl = $rtl
+        $style = if ($rtl) { 0x00402000 } else { 0 }
+        $labels = @{
+            elevate='Plan'; settings='Settings'; apply='Apply'; settingsWindowCaption='Preview'
+            mainRtlStyle=$style; settingsRtlStyle=$style
+            saved=if (!$i) { 'unknown-desktop-test-language' } elseif ($i -eq 32) { '' } else { $language }
+            memoryGroups=@('Physical','Pagefile','Cache','Commit'); trayPopup=@(@{Id=164; Label='Show'})
+        }
+        $locales.cases += @{ language=$language; phase=$phase; passed=$true; failedFields=@(); expected=$labels; actual=$labels }
+    }
+    Set-MrFixture $LocaleName ($locales | ConvertTo-Json -Depth 10 -Compress)
+    Set-MrFixture $UiaName ($uia | ConvertTo-Json -Depth 6 -Compress)
+}
+
 function Assert-MrInvalidReceipt([hashtable]$Receipt, [hashtable]$Changes, [switch]$Owner) {
     $changed = $Receipt.Clone()
     foreach ($key in $Changes.Keys) { $changed[$key] = $Changes[$key] }
@@ -59,8 +104,15 @@ try {
     Set-MrFixture 'symbols/memreduct_rs_gui.pdb'
     $options.Elevated = $false
     Assert-MrSummary 'Native locales | MISSING' -Reject
-    foreach ($suite in 'locales','uia') { Set-MrFixture "desktop-$suite-$('a' * 32).json" }
+    $localeName = "desktop-locales-$('a' * 32).json"
+    $uiaName = "desktop-uia-$('a' * 32).json"
+    Set-MrFixture $localeName
+    Set-MrFixture $uiaName
+    Assert-MrSummary 'Native standard-token CLI refusal, locales and UIA | FAIL' -Reject
+    Set-MrDesktopFixtures $localeName $uiaName
     Assert-MrSummary 'Native standard-token CLI refusal, locales and UIA | PASS'
+    $options.Elevated = $true
+    Remove-Item -LiteralPath "$root/$localeName","$root/$uiaName"
     $steps.offline = 'failure'
     Assert-MrSummary 'test-rust-msi.ps1 | FAIL' -Reject
     $steps.offline = 'skipped'
@@ -78,6 +130,7 @@ try {
         'pairs/thresholds-v1.json','pairs/c-rust.json','msi-source.json',"$base-unsigned.msi","$base-msi-source.zip") {
         Set-MrFixture $name
     }
+    Set-MrDesktopFixtures 'desktop-locales-basic.json' 'desktop-uia-basic.json'
     Assert-MrSummary 'msi-basic.json | MISSING' -Reject
     $receipt = @{
         schema='memreduct-hosted-msi/1'
@@ -104,6 +157,7 @@ try {
     $receipt.exit_x = $receipt.exit_i = 0
     $receipt.exit_profile_i = $receipt.exit_profile_x = 0
     $receipt.exit_menu_i = $receipt.exit_occupied_i = 1603
+    $receipt.profileSha256 = 'a' * 64
     foreach ($key in 'markersVerified','profilePreserved','occupiedRejected','fixtureRemoved',
         'shortcutVerified','foreignShortcutPreserved','occupiedReasonVerified','menuReasonVerified') {
         $receipt[$key] = $true
@@ -113,6 +167,7 @@ try {
         @{binary='memreduct-rs-gui.exe'; command='status'; elevated=$true; exitCode=0}
     )
     $receipt.guiLaunch = @{
+        imageSha256='b' * 64
         passed=$true; pid=1234; imageVerified=$true; tokenVerified=$true; elevated=$true; noArguments=$true
         mainVisible=$true; wmNull=$true; f2Settings=$true; settingsTabs=5; settingsClosed=$true
         exitCode=0; forcedStop=$false; filesUnchanged=$true; noProfileOrLog=$true
@@ -122,11 +177,16 @@ try {
     foreach ($bad in @(
         @{exit_i=$false}, @{exit_i='0'}, @{exit_x=$false}, @{exit_x='0'}, @{exit_x=0.0}, @{exit_x=@(0)},
         @{cleanupErrors=@('cleanup failed')}, @{registrationAbsent=$false}, @{directoryAbsent='true'},
+        @{profileSha256=$null}, @{profileSha256='not a digest'},
         @{markerKeyAbsent=$false}, @{fixtureRemoved=$false}, @{shortcutRemoved=$false},
         @{exit_menu_i='1603'}, @{exit_profile_x=$false}, @{statuses=@($receipt.statuses[0],$receipt.statuses[0])},
         @{guiLaunch=$forced}
     )) { Assert-MrInvalidReceipt $receipt $bad -Owner }
     Set-MrFixture 'msi-owner.json' ($receipt | ConvertTo-Json -Depth 6)
+    Set-MrFixture 'desktop-uia-basic.json' '{"passed":true}'
+    Assert-MrSummary 'Isolated user locales and UIA | FAIL' -Reject
+    Set-MrDesktopFixtures 'desktop-locales-basic.json' 'desktop-uia-basic.json'
+    Assert-MrSummary 'Isolated user locales and UIA | PASS'
     Assert-MrSummary 'MSI standard user | POLICY_REJECTED (1625)'
     Assert-MrSummary 'MSI hosted owner | PASS'
     Assert-MrSummary 'MSI on client Windows x64 | NOT_RUN'
@@ -146,6 +206,7 @@ try {
     Assert-MrSummary 'MSI standard user | FAIL' -Reject
 
     $options.Architecture = $receipt.architecture = 'arm64'
+    Set-MrDesktopFixtures 'desktop-locales-basic.json' 'desktop-uia-basic.json'
     $receipt.hostedOwner = $receipt.elevated = $receipt.server2022 = $false
     $receipt.standardUser = $true
     $receipt.osBuild = 26200
@@ -158,6 +219,15 @@ try {
     foreach ($name in "$zip.zip","$zip-source.zip","$base-unsigned.msi","$base-msi-source.zip") { Set-MrFixture $name }
     Assert-MrSummary 'MSI standard user | PASS'
     Assert-MrSummary 'MSI hosted owner | NOT_RUN'
+    # ARM64 still has to report the Windows build as a positive JSON integer.
+    foreach ($badBuild in $null,$false,'26200',0,-1,@(26200)) {
+        Assert-MrInvalidReceipt $receipt @{osBuild=$badBuild}
+    }
+    Set-MrFixture 'msi-basic.json' ($receipt | ConvertTo-Json -Depth 6)
+    # The owner fallback is allowed only after a Server 2022 policy refusal.
+    Set-MrFixture 'msi-owner.json' ($receipt | ConvertTo-Json -Depth 6)
+    Assert-MrSummary 'MSI hosted owner | FAIL' -Reject
+    Remove-Item -LiteralPath "$root/msi-owner.json"
     Set-MrFixture 'msi-source.json' ''
     Assert-MrSummary 'msi-source.json | INVALID' -Reject
 

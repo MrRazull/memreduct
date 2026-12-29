@@ -3758,6 +3758,49 @@ fn draw_icon_pass(
     Ok(())
 }
 
+// Measure with the same DC and actual mapped font as the icon. In particular,
+// "100" can be wider than a 16 px tray slot even with the default 8 pt font.
+fn icon_text_bounds(dc: &MemoryDc, font: &Font, text: &[u16]) -> Result<(i32, i32), Win32Error> {
+    let len = i32::try_from(text.len()).map_err(|_| invalid_parameter())?;
+    let _guard = select_object(dc, font.raw())?;
+    let mut bounds = Rect::new(0, 0, 0, 0);
+    const DT_CALCRECT: u32 = 0x400;
+    // SAFETY: DrawTextW measures a live, length-checked slice into a local
+    // rectangle. Neither DT_MODIFYSTRING nor prefix processing is enabled.
+    let result = unsafe {
+        DrawTextW(dc.raw(), text.as_ptr(), len, &mut bounds, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX)
+    };
+    if result == 0 { return Err(last_error()); }
+    Ok((bounds.right, bounds.bottom))
+}
+
+fn fitted_icon_font(
+    dc: &MemoryDc, paint: &IconPaint, text: &[u16], width: i32, height: i32,
+) -> Result<Font, Win32Error> {
+    let create = |size| Font::create_with_quality(
+        &paint.font.face, size, icon_font_weight(paint.font.weight), false,
+        icon_font_quality(paint.antialiasing),
+    );
+    let mut size = paint.font.height;
+    let mut font = create(size)?;
+    if text.is_empty() { return Ok(font); }
+    let inset = if paint.border { 2 } else { 0 };
+    let (w, h) = ((width - inset).max(1), (height - inset).max(1));
+    // Keep the user's requested size whenever it fits. The first step scales
+    // proportionally. A few decrements handle discrete GDI font sizes.
+    for _ in 0..5 {
+        let (tw, th) = icon_text_bounds(dc, &font, text)?;
+        if tw <= w && th <= h { break; }
+        let current = if size == 0 { th } else { size.saturating_abs() };
+        if current <= 1 { break; }
+        let next = (current.saturating_mul(w) / tw.max(1))
+            .min(current.saturating_mul(h) / th.max(1)).clamp(1, current - 1);
+        size = if size > 0 { next } else { -next };
+        font = create(size)?;
+    }
+    Ok(font)
+}
+
 /// Renders a tray `HICON` from an [`IconPaint`] and a short text (the percent
 /// number, e.g. `"42"`), following the C `_app_iconcreate` path.
 ///
@@ -3782,8 +3825,7 @@ fn draw_icon_pass(
 /// [`Win32Error`]; a failed `CreateIconIndirect` returns that error.
 ///
 /// This is a pure rendering helper: it does not touch the tray, a window, or
-/// any cache. It is not called by unit tests (they only check the pure colour
-/// mapping and layouts).
+/// any cache. Text size is reduced only when the measured glyphs need more space.
 pub fn render_tray_icon(
     paint: &IconPaint,
     text: &str,
@@ -3798,16 +3840,10 @@ pub fn render_tray_icon(
         Ok(length) => length,
         Err(_) => return Err(invalid_parameter()),
     };
-    let font = Font::create_with_quality(
-        &paint.font.face,
-        paint.font.height,
-        icon_font_weight(paint.font.weight),
-        false,
-        icon_font_quality(paint.antialiasing),
-    )?;
     let color = DibSection::create(width, height)?;
     let mask = MonoBitmap::new(width, height)?;
     let color_dc = MemoryDc::new()?;
+    let font = fitted_icon_font(&color_dc, paint, &text_units, width, height)?;
     let mask_dc = MemoryDc::new()?;
     let rect = Rect::new(0, 0, width, height);
     draw_icon_pass(
@@ -4608,6 +4644,24 @@ mod tests {
             DT_VCENTER | DT_CENTER | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX
         );
         assert_eq!(TRAY_ICON_TEXT_FLAGS, 0x0000_0925);
+    }
+
+    #[test]
+    fn measured_tray_text_fits_three_digits_without_changing_user_font() {
+        use crate::g2_icon::{IconKey, IconSettings};
+        let dc = MemoryDc::new().unwrap();
+        for (dpi, edge) in [(96, 16), (120, 20), (144, 24), (192, 32)] {
+            let settings = IconSettings::for_dpi(dpi);
+            let paint = IconKey::from_settings(&settings, Some(100)).paint_spec();
+            for label in ["?", "0", "42", "99", "100"] {
+                let text: Vec<_> = label.encode_utf16().collect();
+                let font = fitted_icon_font(&dc, &paint, &text, edge, edge).unwrap();
+                let (width, height) = icon_text_bounds(&dc, &font, &text).unwrap();
+                assert!(width > 0 && height > 0 && width <= edge && height <= edge,
+                    "{label} at {dpi} dpi measured {width} x {height}");
+                assert_eq!(paint.font, settings.font);
+            }
+        }
     }
 
     #[test]

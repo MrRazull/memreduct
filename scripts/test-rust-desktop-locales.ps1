@@ -319,10 +319,41 @@ function Get-ExpectedTrayPopupEntries($Labels, [string]$Language) {
         New-TrayMenuEntry 167 $Labels['013'] $true
         $separator
         foreach ($value in @(10, 20, 28, 29, 30, 31, 32, 40, 50, 60, 70, 80)) {
-            New-TrayMenuEntry (3000 + $value) "$value min." $false $false
+            $unit = if ($Language -ceq 'Русский') { 'мин.' } else { 'min.' }
+            New-TrayMenuEntry (3000 + $value) "$value $unit" $false $false
         }
     )
     $russian = $Language -ceq 'Русский'
+    $thresholdLabels = @{
+        'English' = @('Clean when above', 'Clean at or above')
+        'العربية' = @('نظف عندما يكون أكبر من', 'تنظيف عند بلوغ النسبة')
+        'Български' = @('Почистване над', 'Почистване от')
+        'Català' = @('Netejar per sobre de', 'Neteja a partir de')
+        '中文（繁體）' = @('清理 當超過(%)', '用量達到門檻時清理')
+        'Čeština' = @('Vyčistit, pokud je větší než', 'Vyčistit při dosažení')
+        'Nederlands' = @('Schoon boven de', 'Opschonen vanaf')
+        'Français' = @('Nettoyer lorsque supérieur à', 'Nettoyer à partir de')
+        'Deutsch' = @('Bereinigen, wenn übervoll', 'Bereinigen ab')
+        'עברית' = @('נקה כשהזיכרון מעל', 'ניקוי החל מ־')
+        'Bahasa Indonesia' = @('Bersihkan ketika lewati...', 'Bersihkan mulai dari')
+        'Italiano' = @('Pulisci quando è superiore al', 'Pulisci a partire da')
+        'Polski' = @('Czyść Kiedy przekroczy', 'Czyść po osiągnięciu')
+        'Português do Brasil' = @('Limpar acima de', 'Limpar a partir de')
+        'Português' = @('Limpar quando superior a', 'Limpar a partir de')
+        'Română' = @('Curata cand este peste', 'Curățare de la')
+        'Русский' = @('Очистка при заполнении', 'Очистка при загрузке от')
+        'Српски (ћирилица)' = @('Очисти када пребаци', 'Очисти када достигне')
+        'Srpski (latinica)' = @('Očisti kada prebaci', 'Očisti kada dostigne')
+        'Slovenčina' = @('Vyčistiť ak je väčšie ako', 'Vyčistiť pri dosiahnutí')
+        'Español' = @('Limpiar por encima de', 'Limpiar a partir de')
+        'Svenska' = @('Rensa vid mer än', 'Rensa från och med')
+        'Türkçe' = @('Yukarıdayken temizle', 'Bu orana ulaşınca temizle')
+        'Українська' = @('Очищення при заповненні', 'Очищення за навантаження від')
+    }
+    $thresholdTitle = $Labels['015']
+    if ($thresholdLabels.ContainsKey($Language) -and $thresholdTitle -ceq $thresholdLabels[$Language][0]) {
+        $thresholdTitle = $thresholdLabels[$Language][1]
+    }
     $plan = if ($russian) { 'План очистки…' } else { 'Cleanup plan…' }
     $areas = if ($russian) { 'Области в профиле' } elseif ($Language -ceq 'English') { 'Saved memory areas' } else { $Labels['014'] }
     $watch = if ($russian) { 'Наблюдать за правилами без автоочистки' } else { 'Observe rules without auto cleanup' }
@@ -333,7 +364,7 @@ function Get-ExpectedTrayPopupEntries($Labels, [string]$Language) {
         New-TrayMenuEntry 165 $plan
         $separator
         New-TrayMenuEntry -Label $areas -Children $regions
-        New-TrayMenuEntry -Label $Labels['015'] -Children $threshold
+        New-TrayMenuEntry -Label $thresholdTitle -Children $threshold
         New-TrayMenuEntry -Label $Labels['016'] -Children $interval
         New-TrayMenuEntry 206 $watch
         New-TrayMenuEntry 207 $pause
@@ -350,8 +381,62 @@ function Get-ExpectedTrayPopupEntries($Labels, [string]$Language) {
 function Get-LocaleResult([string]$Language, $Expected, [string]$ExpectedSaved, [int]$ExpectedStyle, [string]$Phase) {
     $russian = $Language -ceq 'Русский'
     $physical = if ($russian) { 'Оперативная память' } else { $Expected['018'] }
-    $pagefile = if ($russian) { 'Файл подкачки на диске' } elseif ($Language -ceq 'English') { 'Pagefile on disk' } else { $Expected['019'] }
-    $cache = if ($russian) { 'Системный кэш' } elseif ($Language -ceq 'English') { 'System cache' } else { $Expected['020'] }
+    # Only the original catalog strings have a preview override. Preserve custom labels.
+    $pagefile = $Expected["019"]
+    $translations = @{
+        "English" = @("Pagefile", "Pagefile on disk")
+        "Русский" = @("Файл подкачки", "Файл подкачки на диске")
+        "العربية" = @("الذاكرة الظاهرية", "ملف ترحيل الصفحات")
+        "Български" = @("Виртуална памет", "Файл за виртуална памет")
+        "Català" = @("Memoria virtual", "Fitxer de paginació")
+        "中文（简体）" = @("虚拟内存", "分页文件")
+        "中文（繁體）" = @("虛擬記憶體", "分頁檔")
+        "Čeština" = @("Virtuální paměť", "Stránkovací soubor")
+        "Nederlands" = @("Virtueel gehugen", "Wisselbestand")
+        "Français" = @("Mémoire virtuelle", "Fichier d’échange")
+        "Deutsch" = @("Ausgelagerte Dateien", "Auslagerungsdatei")
+        "עברית" = @("זיכרון וירטואלי", "קובץ החלפה")
+        "日本語" = @("仮想メモリ", "ページ ファイル")
+        "Қазақша" = @("Виртуалды жады", "Беттеу файлы")
+        "한국어" = @("가상 메모리", "페이징 파일")
+        "Română" = @("Memorie virtuala", "Fișier de paginare")
+        "Српски (ћирилица)" = @("Виртуална меморија", "Датотека страничења")
+        "Srpski (latinica)" = @("Virtualna memorija", "Datoteka straničenja")
+        "Slovenčina" = @("Virtuálna pamäť", "Stránkovací súbor")
+        "Español" = @("Memoria virtual (paginada)", "Archivo de paginación")
+        "Tiếng Việt" = @("Pagefile", "Pagefile on disk")
+    }
+    if ($translations.ContainsKey($Language) -and $pagefile -ceq $translations[$Language][0]) {
+        $pagefile = $translations[$Language][1]
+    }
+    $cache = $Expected["020"]
+    $translations = @{
+        "English" = @("System working set", "System cache")
+        "Български" = @("Работен пакет на системата", "Системен кеш")
+        "Català" = @("Conjunt de treball del sistema", "Memòria cau del sistema")
+        "中文（简体）" = @("系统工作集", "系统缓存")
+        "中文（繁體）" = @("系統工作集", "系統快取")
+        "Čeština" = @("Systémová pracovní sada", "Systémová mezipaměť")
+        "Nederlands" = @("Systeem werkset", "Systeemcache")
+        "Deutsch" = @("Systemreserviert", "Systemcache")
+        "Magyar" = @("A Rendszer által használt", "Rendszergyorsítótár")
+        "Bahasa Indonesia" = @("System Working Set", "Cache sistem")
+        "日本語" = @("システム ワーキング セット", "システム キャッシュ")
+        "한국어" = @("시스템 작업 집합", "시스템 캐시")
+        "فارسی" = @("تنظیمات درحال کارکرد سیستم", "حافظهٔ نهان سیستم")
+        "Polski" = @("Praca systemu", "Pamięć podręczna systemu")
+        "Português do Brasil" = @("Conjunto de trabalho do sistema", "Cache do sistema")
+        "Română" = @("System working set", "Cache de sistem")
+        "Српски (ћирилица)" = @("Системски радни сет", "Системска кеш меморија")
+        "Srpski (latinica)" = @("Sistemski radni set", "Sistemska keš memorija")
+        "Slovenčina" = @("Pracovná súprava systému", "Systémová vyrovnávacia pamäť")
+        "Svenska" = @("Systemarbetsminne", "Systemcache")
+        "Türkçe" = @("Sistem çalışma kümesi", "Sistem önbelleği")
+        "Tiếng Việt" = @("System working set", "System cache")
+    }
+    if ($translations.ContainsKey($Language) -and $cache -ceq $translations[$Language][0]) {
+        $cache = $translations[$Language][1]
+    }
     $actual = [ordered]@{
         elevate = [MemReductDesktopLocaleTest]::Caption($elevate, $process.Id)
         apply = [MemReductDesktopLocaleTest]::Caption($apply, $process.Id)

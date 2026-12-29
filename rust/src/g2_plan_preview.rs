@@ -26,7 +26,10 @@ pub(crate) fn region_available(region: Region, version: Option<WindowsVersion>) 
 /// the remaining operations, warnings or confirmation question.
 pub(crate) fn region_name(labels: &Labels, region: Region) -> &str {
     let name = labels.text(region_label_id(region)).trim();
-    if name.is_empty() || name.chars().any(char::is_control) {
+    // Unicode line/paragraph separators and explicit bidi overrides are not
+    // char::is_control(). They can split a numbered row or reverse the status
+    // or warning that follows it. Keep ordinary RTL text and direction marks.
+    if name.is_empty() || name.chars().any(|c| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}')) {
         region.name()
     } else {
         name
@@ -273,6 +276,19 @@ mod tests {
         assert!(text.contains("Automatic cleanup excluded"));
         assert!(!text.contains("substituted") && !text.contains("1. "));
         assert!(!text.contains(PreviewText::CleanupPause.get(&labels)));
+    }
+
+    #[test]
+    fn region_labels_keep_native_rtl_text_but_cannot_split_or_reverse_a_warning() {
+        let plan = CleanupRequest::new(0x03, CleanupSource::Manual).plan();
+        let catalog = LocaleCatalog::parse("[العربية]\n091=الذاكرة\n092=Name\u{202e}error\n");
+        let text = format_plan(&catalog.select(Some("ar")), &plan, version(10, 0));
+        assert!(text.contains("1. الذاكرة\n2. System file cache"));
+        for separator in ['\u{2028}', '\u{2029}'] {
+            let catalog = LocaleCatalog::parse(&format!("[Română]\n091=One{separator}Two\n"));
+            let labels = catalog.select(Some("ro"));
+            assert_eq!(region_name(&labels, Region::WorkingSet), Region::WorkingSet.name());
+        }
     }
 
     #[test]

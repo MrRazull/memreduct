@@ -91,16 +91,16 @@ impl Cli {
 
 /// A rejected command line.
 ///
-/// Every variant corresponds to C's `-1` from `mr_parse_cli`, i.e. to exit
-/// code 2 ("invalid command line"). The variant names the cause; `Display` is
+/// Every variant maps to exit code 2 ("invalid command line"), including
+/// Rust-specific validation. The variant names the cause. `Display` is
 /// meant for diagnostics, while the public usage text belongs to the caller
 /// (the C message is deliberately generic).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CliError {
-    /// The token is not a switch: an empty string, `-`, `--`, `/`, `//` or a
+    /// The token is not a switch: an empty string, `-`, `--`, `/` or a
     /// plain word that starts with neither `-` nor `/`.
     NotASwitch,
-    /// A switch whose name the C parser does not know.
+    /// A switch whose name the Rust parser does not recognize.
     UnknownSwitch,
     /// The argument is not valid Unicode (for example an unpaired UTF-16
     /// surrogate). C compares raw wide strings; safe Rust refuses to lose
@@ -277,7 +277,9 @@ where
     })
 }
 
-/// Mirror of C's `mr_is_switch`: return the name after the prefix.
+/// Return the name after a documented switch prefix. C also strips the
+/// undocumented mixed prefix `/-`. Rust keeps the dash in the name and
+/// rejects the token before dispatch.
 ///
 /// Accepted prefixes are `-`, `--` and `/`; the prefix must be followed by at
 /// least one character (`-`, `--`, `/` alone are not switches). The `--`
@@ -722,6 +724,16 @@ mod tests {
             parse_args(["--CLEAN:FULL"]),
             Ok(request(Command::Clean, false, false, true))
         );
+    }
+
+    #[test]
+    fn mixed_slash_dash_prefix_never_dispatches_a_command() {
+        // src/core.c::mr_is_switch consumes a second dash even after a slash.
+        // Keep this stricter Rust behavior outside the shared C fixtures.
+        for token in ["/-clean", "/-status", "/-clean:full", "/-CLEAN"] {
+            assert_eq!(parse_args([token]), Err(CliError::UnknownSwitch), "{token}");
+            assert_eq!(parse_args(["--json", token]), Err(CliError::UnknownSwitch), "{token}");
+        }
     }
 
     #[test]

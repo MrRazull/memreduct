@@ -45,7 +45,7 @@
 //! update-checker period (hours) and is not part of `AutoPolicy`.
 
 use crate::config::{
-    parse_config_section, read_profile_text, resolve_profile_path, ProfileEnvironment,
+    parse_config_section, read_profile_text, resolve_profile_path, ConfigSection, ProfileEnvironment,
     ProfileError, ProfileResolution,
 };
 use crate::g2_locale::G2Settings;
@@ -106,19 +106,44 @@ impl SettingsRead {
 /// G1 (`config::resolve_profile_path` / `config::read_profile_text` /
 /// `config::parse_config_section`); no G1 public API changes.
 pub fn load_settings(env: &ProfileEnvironment) -> SettingsRead {
-    let resolution = resolve_profile_path(env);
-    match read_profile_text(&resolution) {
-        Ok(text) => {
-            let section = parse_config_section(&text);
-            let settings = G2Settings::from_pairs(section.entries);
-            SettingsRead {
-                settings,
-                resolution,
+    ProfileSnapshot::read(env).into_settings()
+}
+
+/// Desktop settings and scheduler history must come from the same version
+/// of the file, even if a concurrent writer replaces it during startup.
+#[cfg(any(test, feature = "gui"))]
+pub(crate) fn load_startup(env: &ProfileEnvironment) -> (SettingsRead, crate::g2_store::StartupHistory) {
+    ProfileSnapshot::read(env).into_startup()
+}
+
+struct ProfileSnapshot {
+    resolution: ProfileResolution,
+    section: Result<ConfigSection, ProfileError>,
+}
+
+impl ProfileSnapshot {
+    fn read(env: &ProfileEnvironment) -> Self {
+        let resolution = resolve_profile_path(env);
+        let section = read_profile_text(&resolution).map(|text| parse_config_section(&text));
+        Self { resolution, section }
+    }
+
+    #[cfg(any(test, feature = "gui"))]
+    fn into_startup(self) -> (SettingsRead, crate::g2_store::StartupHistory) {
+        let history = crate::g2_store::scheduling_history(self.section.as_ref());
+        (self.into_settings(), history)
+    }
+
+    fn into_settings(self) -> SettingsRead {
+        match self.section {
+            Ok(section) => SettingsRead {
+                settings: G2Settings::from_pairs(section.entries),
+                resolution: self.resolution,
                 read_error: None,
                 section_present: section.section_present,
-            }
+            },
+            Err(error) => SettingsRead::unreadable(self.resolution, error),
         }
-        Err(error) => SettingsRead::unreadable(resolution, error),
     }
 }
 
@@ -244,6 +269,33 @@ TrayActionDc = 2
 TrayActionMc = 0
 CheckUpdatesPeriod = 48
 "
+    }
+
+    #[test]
+    fn startup_never_combines_settings_and_history_across_profile_replacements() {
+        use crate::g2_store::HistoryProblem;
+
+        let dir = TempDir::new("startup-snapshot");
+        let path = dir.path().join(PROFILE_FILE_NAME);
+        let env = explicit_env(&path);
+        let original = "[memreduct]\nReductMask2=1\nAutoreductIntervalEnable=1\n\
+                        StatisticLastReduct=42\nRustPreviewAutoHistory=1:60000:0:2\n";
+        write_file(&path, &utf16le_with_bom(original));
+        let snapshot = ProfileSnapshot::read(&env);
+        write_file(&path, b"[memreduct]\nReductMask2=2\nRustPreviewAutoHistory=broken\n");
+
+        let (settings, history) = snapshot.into_startup();
+        assert_eq!(settings.settings.reduct_mask, 1);
+        assert!(settings.settings.autoreduct_interval_enable);
+        let (seed, saved) = history.unwrap();
+        assert_eq!(seed, Some(42));
+        assert_eq!(saved.unwrap().consecutive_failures, 2);
+
+        let (current, history) = load_startup(&env);
+        assert_eq!(current, load_settings(&env));
+        assert_eq!(current.settings.reduct_mask, 2);
+        assert!(!current.settings.autoreduct_interval_enable);
+        assert_eq!(history, Err(HistoryProblem::InvalidAutoHistory));
     }
 
     #[test]

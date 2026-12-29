@@ -13,6 +13,11 @@ use std::rc::Rc;
 
 pub(crate) use native::style_navigation;
 
+/// Ask the owning settings window to re-read the diagnostic draft on the UI
+/// thread. No borrowed pointers or checkbox values cross the message queue.
+pub(crate) const DIAGNOSTIC_DRAFT_CHANGED: u32 = win::WM_APP + 5;
+const DIAGNOSTIC_CHECK_ID: usize = 2336;
+
 pub fn page_titles(labels: &Labels) -> [&str; 5] {
     [
         labels.text(ids::IDS_SETTINGS_GENERAL),
@@ -76,10 +81,32 @@ struct Description {
 }
 
 impl Description {
+    // Both the automatic rule and tray alerts fire at equality. Keep visible
+    // captions, UIA names and validation in sync without touching custom labels.
+    fn label_text(self, labels: &Labels) -> &str {
+        let text = labels.text(self.label);
+        match (self.field, labels.language(), text) {
+            (Field::AutoThresholdEnabled, _, _) => labels.threshold_label(self.label),
+            (Field::WarningLevel, ENGLISH, "\"Warning level\" started at: (%)") => "Warning at or above: (%)",
+            (Field::DangerLevel, ENGLISH, "\"Danger level\" started at: (%)") => "Critical at or above: (%)",
+            (Field::WarningLevel, "Русский", "Порог \"опасного уровня\": (%)") => "Предупреждение от: (%)",
+            (Field::DangerLevel, "Русский", "Порог \"критического уровня\": (%)") => "Критический уровень от: (%)",
+            (Field::WarningColor, ENGLISH, "\"Warning level\" color") => "Warning color",
+            (Field::DangerColor, ENGLISH, "\"Danger level\" color") => "Critical color",
+            (Field::WarningColor, "Русский", "Цвет \"опасного уровня\"") => "Цвет предупреждения",
+            (Field::DangerColor, "Русский", "Цвет \"критического уровня\"") => "Цвет критического уровня",
+            (Field::LeftClick, _, "Single click:") => "Left click",
+            (Field::MiddleClick, _, "Middle click:") => "Middle click",
+            (Field::LeftClick, "Русский", "Клик одиночной кнопкой:") => "Щелчок левой кнопкой",
+            (Field::MiddleClick, "Русский", "Клик средней кнопкой:") => "Щелчок средней кнопкой",
+            _ => text,
+        }
+    }
+
     // Keep format hints in UIA names. Visually the colour format is shared
     // by the four fields and an empty font field shows an example.
     fn text(self, labels: &Labels) -> String {
-        let text = labels.text(self.label);
+        let text = self.label_text(labels);
         match self.field {
             Field::DiagnosticLogging => PreviewText::DiagnosticLogging.get(labels).to_owned(),
             Field::DiagnosticPath => PreviewText::DiagnosticPath.get(labels).to_owned(),
@@ -93,7 +120,7 @@ impl Description {
     }
 
     fn caption(self, labels: &Labels) -> String {
-        let text = labels.text(self.label);
+        let text = self.label_text(labels);
         match (self.field, labels.language(), text) {
             (Field::AutoThresholdEnabled | Field::AutoIntervalEnabled
                 | Field::WarningLevel | Field::DangerLevel, _, _) => {
@@ -102,9 +129,26 @@ impl Description {
             // Correct only the shipped wording. Respect a customized catalog.
             (Field::HotkeyEnabled, "Русский", "Очистка памяти:") => "Очистка по горячей клавише".to_owned(),
             (Field::HotkeyEnabled, ENGLISH, "Clean memory:") => "Clean memory with a hotkey".to_owned(),
+            (Field::Confirm, _, "Confirm memory cleaning start") => "Ask before manual cleanup".to_owned(),
+            (Field::Confirm, "Русский", "Требовать подтверждение запуска очистки") =>
+                "Запрашивать подтверждение перед ручной очисткой".to_owned(),
+            (Field::ChangeBackground, ENGLISH, "Change background color (instead text and border)") =>
+                "Change the background color instead of the text and border".to_owned(),
+            (Field::ChangeBackground, "Română",
+                "Schimba culoarea background-ului (inclusiv text-ul si marginile)") =>
+                "Schimbă culoarea fundalului în locul textului și al conturului".to_owned(),
+            (Field::NotificationSound, _, "Enable notifications sound") =>
+                "Play notification sounds".to_owned(),
             (Field::AllowFreeze, "Русский",
                 "Разрешить очищать \"Standby lists\" и \"Modified page list\" при автоочистке") =>
                 "Разрешить автоочистку списка ожидания и изменённых страниц".to_owned(),
+            (Field::AllowFreeze, _,
+                "Allow \"Standby lists\" and \"Modified page list\" cleanup on autoreduct") =>
+                "Allow automatic cleanup of standby and modified pages".to_owned(),
+            (Field::LogResults, _, "Log cleaning results into a debug log") =>
+                "Save results to the cleanup log".to_owned(),
+            (Field::LogResults, "Русский", "Записывать в лог каждую очистку памяти") =>
+                "Записывать результаты в журнал очистки".to_owned(),
             (Field::Font | Field::DiagnosticLogging | Field::DiagnosticPath, _, _) => self.text(labels),
             _ => text.to_owned(),
         }
@@ -242,6 +286,13 @@ fn group_title(page: usize, title: u16, labels: &Labels) -> String {
             let heading = if id == ids::IDS_TITLE_3 { PreviewText::MemoryAreas } else { PreviewText::CleanupRules };
             heading.get(labels).to_owned()
         }
+        (2 | 3, ids::IDS_TITLE_7) => match (page, labels.language(), labels.text(title)) {
+            (2, "Русский", "Цветовая индикация") => "Цвета значка".to_owned(),
+            (2, ENGLISH, "Color indication") => "Tray icon colors".to_owned(),
+            (3, "Русский", "Цветовая индикация") => "Когда значок меняет цвет".to_owned(),
+            (3, ENGLISH, "Color indication") => "When the tray icon changes color".to_owned(),
+            (_, _, text) => text.to_owned(),
+        },
         (3, ids::IDS_TITLE_9) if labels.language() == "Русский" && labels.text(title) == "Всплывающие подсказки" =>
             "Уведомления".to_owned(),
         (3, ids::IDS_TITLE_9) if labels.language() == ENGLISH => "Notifications".to_owned(),
@@ -268,8 +319,136 @@ struct Page {
 struct PagePaint {
     panels: [Rect; 3],
     swatches: [Option<(Hwnd, Rect)>; 4],
+    appearance: Option<AppearanceControls>,
+    diagnostic_check: Option<Hwnd>,
     hint: Option<Hwnd>,
     radius: i32,
+}
+
+#[derive(Clone, Copy)]
+struct AppearanceControls {
+    change_background: Hwnd,
+    transparent: Hwnd,
+    border: Hwnd,
+    rounded: Hwnd,
+    levels: [Hwnd; 2],
+    russian: bool,
+    full_hint: bool,
+    right: i32,
+    dpi: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ColorSample {
+    text: u32,
+    background: u32,
+    contrast: f64,
+}
+
+const MIN_ICON_CONTRAST: f64 = 4.5;
+
+impl ColorSample {
+    fn ratio_text(self, russian: bool) -> String {
+        let warning = if self.contrast < MIN_ICON_CONTRAST { "! " } else { "" };
+        // A 4.49:1 pair still fails. Never round a low ratio up to the target.
+        let text = if (MIN_ICON_CONTRAST - 0.05..MIN_ICON_CONTRAST).contains(&self.contrast) {
+            format!("! <{MIN_ICON_CONTRAST:.1}:1")
+        } else {
+            format!("{warning}{:.1}:1", self.contrast)
+        };
+        if russian { text.replace('.', ",") } else { text }
+    }
+}
+
+// Show example percentages that really select these colors. A danger
+// threshold at or below warning takes precedence in the tray. Don't invent
+// an example for an unreachable state or for a half-edited threshold.
+fn example_levels(levels: [Option<u8>; 2]) -> [Option<u8>; 3] {
+    let [Some(warning), Some(danger)] = levels else { return [None; 3] };
+    if warning > 100 || danger > 100 { return [None; 3]; }
+    let normal = warning.min(danger).checked_sub(1).map(|p| p.min(50));
+    [normal, (warning < danger).then_some(warning), Some(danger)]
+}
+
+// EDIT messages use UTF-16 offsets, independent of the UI direction. Keep
+// the last separator out of the filename, including on UNC and mixed paths.
+fn diagnostic_path_offsets(path: &str) -> (usize, usize) {
+    let start = path.rsplit_once(['\\', '/']).map_or(0, |(directory, _)| directory.encode_utf16().count() + 1);
+    (start, path.encode_utf16().count())
+}
+
+fn filename_clipped(position: isize, client: Rect) -> bool {
+    // EM_GETFIRSTVISIBLELINE can report zero even with the filename
+    // clipped on the left. EM_POSFROMCHAR returns a signed x in LOWORD.
+    let x = i32::from(position as i16);
+    x < client.left || x >= client.right
+}
+
+// Each state owns one color. The other is shared by all three states and
+// must stay fixed so a repair can never lower another state's contrast.
+fn improve_colors(colors: [u32; 4], change_background: bool, transparent: bool) -> [u32; 4] {
+    let mut result = colors;
+    let shared = colors[usize::from(!change_background)];
+    let normal = usize::from(change_background);
+    let pairs = color_samples(colors.map(Some), change_background, transparent);
+    for (index, pair) in [normal, 2, 3].into_iter().zip(pairs) {
+        if pair.is_some_and(|s| s.contrast < MIN_ICON_CONTRAST) {
+            result[index] = nearest_readable_tint(colors[index], shared);
+        }
+    }
+    result
+}
+
+// Find the smallest mix toward black or white that passes at full sRGB
+// precision. At least one of the two extremes always exceeds 4.5:1.
+fn nearest_readable_tint(color: u32, shared: u32) -> u32 {
+    let [r, g, b, _] = color.to_le_bytes();
+    for step in 1..=255u32 {
+        for end in [0, 255] {
+            let mix = |v: u8| ((u32::from(v) * (255 - step) + end * step + 127) / 255) as u8;
+            let tint = u32::from_le_bytes([mix(r), mix(g), mix(b), 0]);
+            if crate::g2_icon::contrast_ratio(tint, shared) >= MIN_ICON_CONTRAST {
+                return tint;
+            }
+        }
+    }
+    color
+}
+
+// Each pair uses the same policy as the real tray icon. Never invent a
+// backdrop for a transparent icon or overwrite an explicitly chosen colour.
+fn color_samples(
+    colors: [Option<u32>; 4], change_background: bool, transparent: bool,
+) -> [Option<ColorSample>; 3] {
+    let [Some(text), Some(background), warning, danger] = colors else { return [None; 3] };
+    std::array::from_fn(|i| {
+        let alert = match i { 0 => None, 1 => Some(warning?), _ => Some(danger?) };
+        let (text, background, clear) =
+            crate::g2_icon::tray_colors(text, background, alert, change_background, transparent);
+        (!clear).then(|| ColorSample {
+            text, background, contrast: crate::g2_icon::contrast_ratio(text, background),
+        })
+    })
+}
+
+fn contrast_hint(samples: &[Option<ColorSample>; 3], russian: bool, full: bool) -> &'static str {
+    if !full { return "#RRGGBB"; }
+    if samples.iter().flatten().any(|sample| sample.contrast < MIN_ICON_CONTRAST) {
+        if russian { "#RRGGBB · Низкий контраст" } else { "#RRGGBB · Low contrast" }
+    } else if samples.iter().all(Option::is_some) {
+        if russian { "#RRGGBB · Контраст ≥ 4,5:1" } else { "#RRGGBB · Contrast ≥ 4.5:1" }
+    } else {
+        "#RRGGBB"
+    }
+}
+
+impl PagePaint {
+    fn diagnostic_click(self, command: usize, source: isize) -> bool {
+        // BN_CLICKED is zero in the high word. Reject menu and synthetic
+        // edit notifications that happen to carry the same command ID.
+        command == DIAGNOSTIC_CHECK_ID && source != 0
+            && self.diagnostic_check.is_some_and(|check| check.as_raw() as isize == source)
+    }
 }
 
 struct Grid {
@@ -286,6 +465,13 @@ struct Grid {
 }
 
 impl Grid {
+    fn color_field_width(space: i32, dpi: u32) -> i32 {
+        // Leave room for "100" and a non-color warning even in the
+        // narrowest one-row tab layout.
+        let px = |n| win::scale_for_dpi(n, dpi);
+        (space - px(122)).clamp(px(100), px(124))
+    }
+
     fn for_page(index: usize, width: i32, height: i32, dpi: u32) -> Self {
         let px = |n| win::scale_for_dpi(n, dpi);
         let groups = GROUPS[index].len() as i32;
@@ -378,15 +564,37 @@ impl SettingsControls {
         Ok(controls)
     }
 
-    /// Display the host's destination without touching the file. The editor
-    /// never reads the path back as input to a settings transaction.
     pub(crate) fn diagnostics_checked(&self) -> bool {
         native::checked(self.field(Field::DiagnosticLogging))
     }
 
+    /// Modify only the appearance draft, never the active icon or profile.
+    /// Validate every color before the first edit. Unknown taskbar colors
+    /// have no measurable contrast and are never guessed.
+    pub(crate) fn improve_contrast(&self) -> Result<bool, String> {
+        let change_background = native::checked(self.field(Field::ChangeBackground));
+        let transparent = native::checked(self.field(Field::Transparency));
+        let fields = [Field::TextColor, Field::BackgroundColor, Field::WarningColor, Field::DangerColor];
+        let mut colors = [0; 4];
+        for (color, field) in colors.iter_mut().zip(fields) {
+            *color = self.color(field, 0)?;
+        }
+        let improved = improve_colors(colors, change_background, transparent);
+        for ((field, old), new) in fields.into_iter().zip(colors).zip(improved) {
+            if new != old {
+                win::set_window_text(self.field(field), &rgb_text(new)).map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(improved != colors)
+    }
+
+    /// Display the host's destination without touching the file. The editor
+    /// never reads the path back as input to a settings transaction.
     pub fn set_diagnostic_path(&self, path: &std::path::Path) -> Result<(), String> {
-        win::set_window_text(self.field(Field::DiagnosticPath), &path.to_string_lossy())
-            .map_err(|error| error.to_string())
+        let edit = self.field(Field::DiagnosticPath);
+        win::set_window_text(edit, &path.to_string_lossy()).map_err(|error| error.to_string())?;
+        native::reveal_path_name(edit);
+        Ok(())
     }
 
     pub fn set_languages<'a>(
@@ -427,7 +635,12 @@ impl SettingsControls {
                             .map_err(|error| error.to_string())?;
                     }
                     if let (Some(unit), Some(id)) = (control.unit, description.unit_source()) {
-                        let suffix = split_unit(labels.text(id), description.field == Field::AutoInterval).1;
+                        let title = if description.field == Field::AutoThreshold {
+                            labels.threshold_label(id)
+                        } else {
+                            labels.text(id)
+                        };
+                        let suffix = split_unit(title, description.field == Field::AutoInterval).1;
                         win::set_window_text(unit, suffix).map_err(|error| error.to_string())?;
                         win::set_control_visible(unit, !suffix.is_empty());
                     }
@@ -477,6 +690,9 @@ impl SettingsControls {
             for (page_index, page) in self.pages.iter().enumerate() {
                 win::set_control_visible(page.hwnd, page_index == index);
             }
+            // The initial path is supplied before the first layout, when
+            // the edit has no display area in which to scroll.
+            if index == 4 { native::reveal_path_name(self.field(Field::DiagnosticPath)); }
         }
     }
 
@@ -536,6 +752,18 @@ impl SettingsControls {
             move_control(page.hwnd, page_x, y, page_width, height)?;
             let grid = Grid::for_page(page_index, page_width, height, dpi);
             let mut paint = PagePaint { hint: page.hint, radius: px(6), ..PagePaint::default() };
+            if page_index == 2 {
+                paint.appearance = Some(AppearanceControls {
+                    change_background: self.field(Field::ChangeBackground),
+                    transparent: self.field(Field::Transparency),
+                    border: self.field(Field::Border),
+                    rounded: self.field(Field::RoundCorners),
+                    levels: [self.field(Field::WarningLevel), self.field(Field::DangerLevel)],
+                    russian: self.labels.language() == "Русский",
+                    full_hint: grid.heading != 0 && grid.right - grid.field >= px(214),
+                    right: grid.right, dpi,
+                });
+            }
             let mut top = grid.top;
             for (group, &(first, _)) in GROUPS[page_index].iter().enumerate() {
                 let end = GROUPS[page_index].get(group + 1).map_or(page.rows.len(), |&(next, _)| next);
@@ -562,6 +790,9 @@ impl SettingsControls {
                     for (column, control) in row.iter().enumerate() {
                         let description = control.description;
                         if matches!(description.kind, Kind::Check) {
+                            if description.field == Field::DiagnosticLogging {
+                                paint.diagnostic_check = Some(control.hwnd);
+                            }
                             let (left, right) = if column != 0 {
                                 (grid.split, grid.right)
                             } else if paired_checks {
@@ -587,7 +818,7 @@ impl SettingsControls {
                         let max_width = match description.field {
                             Field::AutoThreshold | Field::AutoInterval | Field::WarningLevel | Field::DangerLevel => px(92),
                             Field::Hotkey => px(188),
-                            _ if description.swatch_index().is_some() => px(124),
+                            _ if description.swatch_index().is_some() => Grid::color_field_width(space, dpi),
                             _ => space,
                         };
                         let input_width = space.min(max_width);
@@ -603,6 +834,9 @@ impl SettingsControls {
                             input_height
                         };
                         move_control(control.hwnd, input_x, input_y, input_width, control_height)?;
+                        if matches!(description.kind, Kind::ReadOnlyPath) {
+                            native::reveal_path_name(control.hwnd);
+                        }
                         if let Some(unit) = control.unit {
                             let left = grid.field + input_width + px(8);
                             move_control(unit, left, top, grid.right - left, grid.row)?;
@@ -808,11 +1042,16 @@ impl SettingsControls {
             .ok()
             .filter(|number| (min..=max).contains(number))
             .ok_or_else(|| {
+                let caption = if field == Field::AutoThreshold {
+                    check(Field::AutoThresholdEnabled, label).label_text(&self.labels)
+                } else {
+                    value(field, label).label_text(&self.labels)
+                };
                 if self.labels.language() == "Русский" {
-                    let (name, unit) = split_unit(self.labels.text(label), label == ids::IDS_AUTOREDUCTINTERVALENABLE_CHK);
+                    let (name, unit) = split_unit(caption, label == ids::IDS_AUTOREDUCTINTERVALENABLE_CHK);
                     format!("{name} — введите целое число от {min} до {max} {unit}")
                 } else {
-                    format!("{} Enter a whole number from {min} to {max}.", self.labels.text(label))
+                    format!("{caption} Enter a whole number from {min} to {max}.")
                 }
             })
     }
@@ -822,7 +1061,7 @@ impl SettingsControls {
             .expect("all editable colors have a control");
         let text = native::text(control.hwnd)?;
         let parsed = parse_rgb(text.trim()).ok_or_else(|| {
-            let label = self.labels.text(control.description.label);
+            let label = control.description.label_text(&self.labels);
             if self.labels.language() == "Русский" {
                 format!("{label} — введите цвет в формате #RRGGBB.")
             } else {
@@ -931,7 +1170,8 @@ pub fn changes(before: &G2Settings, after: &G2Settings) -> Vec<(&'static str, St
 
 #[allow(unsafe_code)]
 mod native {
-    use super::{Hwnd, Kind, PagePaint, Rect, parse_rgb, win};
+    use super::{AppearanceControls, ColorSample, Hwnd, Kind, PagePaint, Rect,
+        color_samples, contrast_hint, example_levels, parse_rgb, win};
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::ffi::c_void;
@@ -985,6 +1225,7 @@ mod native {
     const TEXT: u32 = rgb(0x182536);
     const SECONDARY: u32 = rgb(0x4B5E73);
     const ACCENT: u32 = rgb(0x0067B9);
+    const SWATCH_EDGE: u32 = rgb(0x798797);
 
     #[repr(C)]
     #[derive(Default)]
@@ -1526,6 +1767,7 @@ mod native {
 
     pub fn set_page_paint(hwnd: Hwnd, paint: PagePaint) {
         SURFACES.with(|surfaces| surfaces.borrow_mut().insert(hwnd, paint));
+        refresh_color_hint(paint);
         win::repaint_controls(hwnd);
     }
 
@@ -1553,15 +1795,68 @@ mod native {
         0
     }
 
+    fn swatch_colors(paint: PagePaint) -> [Option<u32>; 4] {
+        paint.swatches.map(|entry| parse_rgb(text(entry?.0).ok()?.trim()))
+    }
+
+    fn refresh_color_hint(paint: PagePaint) {
+        let (Some(controls), Some(hint)) = (paint.appearance, paint.hint) else { return; };
+        let samples = color_samples(swatch_colors(paint), checked(controls.change_background), checked(controls.transparent));
+        let caption = contrast_hint(&samples, controls.russian, controls.full_hint);
+        if text(hint).ok().as_deref() != Some(caption) {
+            let _ = win::set_window_text(hint, caption);
+        }
+    }
+
+    fn draw_sample(
+        dc: win::Hdc, edit: Hwnd, rect: Rect, controls: AppearanceControls, sample: ColorSample,
+        level: Option<u8>, high_contrast: bool,
+    ) {
+        let px = |n| win::scale_for_dpi(n, controls.dpi);
+        let left = rect.right + px(5);
+        let mut chip = Rect::new(left, rect.top, left + px(32), rect.bottom);
+        let show_chip = !high_contrast && controls.right - chip.right >= px(50);
+        let label_start = if show_chip { chip.right + px(2) } else { left };
+        if controls.right - label_start < px(46) || rect.bottom - rect.top < px(17) { return; }
+        let mut label = Rect::new(label_start, rect.top, controls.right, rect.bottom);
+        let ratio: Vec<u16> = sample.ratio_text(controls.russian).encode_utf16().collect();
+        let ink = if high_contrast { win::system_color(8) }
+            else if sample.contrast < super::MIN_ICON_CONTRAST { rgb(0x965300) }
+            else { SECONDARY };
+        let digits = level.map_or_else(|| "—".to_owned(), |value| value.to_string());
+        let digits: Vec<u16> = digits.encode_utf16().collect();
+        if show_chip {
+            let edge = if checked(controls.border) { sample.text } else { sample.background };
+            let radius = if checked(controls.rounded) { px(5) } else { 0 };
+            win::round_panel(dc, &chip, radius, sample.background, edge);
+        }
+        // SAFETY: this page owns the edit and borrows its current font. The
+        // paint_client SaveDC/RestoreDC pair restores all selected objects.
+        // DrawTextW uses the supplied lengths and does not modify the buffers.
+        unsafe {
+            let font = SendMessageW(edit.as_raw(), 0x0031, 0, 0); // WM_GETFONT
+            if font != 0 { SelectObject(dc, font as win::Hfont); }
+            SetBkMode(dc, 1); // TRANSPARENT
+            const CENTER: u32 = 0x0001 | 0x0004 | 0x0020 | 0x0800;
+            if show_chip {
+                SetTextColor(dc, sample.text);
+                DrawTextW(dc, digits.as_ptr(), digits.len() as i32, &mut chip, CENTER);
+            }
+            SetTextColor(dc, ink);
+            DrawTextW(dc, ratio.as_ptr(), ratio.len() as i32, &mut label, CENTER);
+        }
+    }
+
     fn draw_page(hwnd: Hwnd, dc: win::Hdc) {
         let Ok(client) = win::get_client_rect(hwnd) else { return; };
         let paint = page_paint(hwnd);
-        let (canvas, card, edge, swatch_edge) = if win::high_contrast_enabled() {
+        let high_contrast = win::high_contrast_enabled();
+        let (canvas, card, edge, swatch_edge) = if high_contrast {
             let background = win::system_color(5);
             let text = win::system_color(8);
             (background, background, text, text)
         } else {
-            (CANVAS, CARD, EDGE, rgb(0x9CAABC))
+            (CANVAS, CARD, EDGE, SWATCH_EDGE)
         };
         win::fill_color(dc, &client, canvas);
         for panel in &paint.panels {
@@ -1569,9 +1864,18 @@ mod native {
         }
         // A swatch has no separate HWND or focus stop. It follows the live
         // edit, including paste, UIA and undo. Invalid input has no colour.
-        for (edit, rect) in paint.swatches.into_iter().flatten() {
-            if let Some(color) = text(edit).ok().and_then(|value| parse_rgb(value.trim())) {
+        let Some(controls) = paint.appearance else { return; };
+        let colors = swatch_colors(paint);
+        for (entry, color) in paint.swatches.into_iter().zip(colors) {
+            if let (Some((_, rect)), Some(color)) = (entry, color) {
                 win::round_panel(dc, &rect, paint.radius / 2, color, swatch_edge);
+            }
+        }
+        let samples = color_samples(colors, checked(controls.change_background), checked(controls.transparent));
+        let levels = example_levels(controls.levels.map(|edit| text(edit).ok()?.trim().parse().ok()));
+        for ((entry, sample), level) in paint.swatches.into_iter().skip(1).zip(samples).zip(levels) {
+            if let (Some((edit, rect)), Some(sample)) = (entry, sample) {
+                draw_sample(dc, edit, rect, controls, sample, level, high_contrast);
             }
         }
     }
@@ -1654,7 +1958,7 @@ mod native {
     }
 
     extern "system" fn page_proc(
-        window: win::HwndRaw, message: u32, wparam: usize, lparam: isize, id: usize, _data: usize,
+        window: win::HwndRaw, message: u32, wparam: usize, lparam: isize, id: usize, parent: usize,
     ) -> isize {
         let hwnd = Hwnd::from_raw(window);
         match message {
@@ -1667,13 +1971,23 @@ mod native {
                 let secondary = page_paint(hwnd).hint == Some(Hwnd::from_raw(lparam as win::HwndRaw));
                 return win::static_colors(wparam as win::Hdc, if secondary { SECONDARY } else { TEXT }, CARD);
             }
-            WM_COMMAND if wparam >> 16 == EN_CHANGE => {
-                for (edit, rect) in page_paint(hwnd).swatches.into_iter().flatten() {
-                    if edit.as_raw() == lparam as win::HwndRaw {
-                        // SAFETY: the current page owns this rectangle and
-                        // USER32 copies it before returning.
-                        unsafe { InvalidateRect(window, &rect, 0) };
-                    }
+            WM_COMMAND if parent != 0 && page_paint(hwnd).diagnostic_click(wparam, lparam) => {
+                let owner = Hwnd::from_raw(parent as win::HwndRaw);
+                let _ = win::post_message(owner, super::DIAGNOSTIC_DRAFT_CHANGED, 0, 0);
+            }
+            WM_COMMAND => {
+                let paint = page_paint(hwnd);
+                let source = Hwnd::from_raw(lparam as win::HwndRaw);
+                let changed_color = wparam >> 16 == EN_CHANGE
+                    && paint.swatches.iter().flatten().any(|(edit, _)| *edit == source);
+                let changed_mode = wparam >> 16 == 0 && paint.appearance.is_some_and(|controls| {
+                    [controls.transparent, controls.change_background, controls.border, controls.rounded].contains(&source)
+                });
+                if changed_color || changed_mode {
+                    // The text and normal background affect several samples.
+                    refresh_color_hint(paint);
+                    // SAFETY: USER32 copies the current page rectangle.
+                    unsafe { InvalidateRect(window, &paint.panels[1], 0) };
                 }
             }
             WM_NCDESTROY => {
@@ -1737,8 +2051,9 @@ mod native {
 
     pub fn create_page(parent: Hwnd) -> Result<Hwnd, String> {
         let page = create(parent, 0, "STATIC", "", WS_CLIPCHILDREN, WS_EX_CONTROLPARENT)?;
-        // SAFETY: the page and its subclass run on this UI thread.
-        if unsafe { SetWindowSubclass(page.as_raw(), page_proc, 1, 0) } == 0 {
+        // SAFETY: the page and its subclass run on this UI thread. RefData
+        // stores the owning HWND by value for the lifetime of the child.
+        if unsafe { SetWindowSubclass(page.as_raw(), page_proc, 1, parent.as_raw() as usize) } == 0 {
             return Err(format!("SetWindowSubclass (settings page): {}", io::Error::last_os_error()));
         }
         Ok(page)
@@ -1768,6 +2083,30 @@ mod native {
         let both = (margin << 16) | margin;
         // SAFETY: EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, packed pixels.
         unsafe { SendMessageW(hwnd.as_raw(), 0x00d3, 3, both as isize) };
+    }
+
+    pub fn reveal_path_name(edit: Hwnd) {
+        // The control is created at 0 × 0. Scrolling it then leaves just the
+        // extension at the left edge even after the first real layout.
+        if !win::is_window_visible(edit) || win::focused_window() == edit { return; }
+        let Ok(client) = win::get_client_rect(edit) else { return; };
+        if client.right <= client.left || client.bottom <= client.top { return; }
+        let selection = send_scalar(edit, 0x00b0, 0); // EM_GETSEL
+        if selection < 0 || selection & 0xFFFF != selection >> 16 { return; }
+        let Ok(path) = text(edit) else { return; };
+        let (file, end) = super::diagnostic_path_offsets(&path);
+        let reveal = |at: usize| {
+            // SAFETY: EM_SETSEL takes scalar UTF-16 positions in our live
+            // read-only EDIT. No text, keyboard focus or clipboard changes.
+            unsafe { SendMessageW(edit.as_raw(), 0x00b1, at, at as isize) };
+            send_scalar(edit, 0x00b7, 0); // EM_SCROLLCARET
+        };
+        // Reset the viewport after each resize. Prefer the whole suffix, but
+        // preserve the filename's beginning if it cannot fit on one line.
+        reveal(0);
+        reveal(end);
+        let position = send_scalar(edit, 0x00d6, file); // EM_POSFROMCHAR
+        if super::filename_clipped(position, client) { reveal(file); }
     }
 
     pub fn check_margin(hwnd: Hwnd, margin: i32) {
@@ -1917,7 +2256,7 @@ mod tests {
             (2313, Field::AutoThreshold), (2315, Field::AutoInterval), (2317, Field::Hotkey),
             (2318, Field::Transparency), (2327, Field::Font), (2328, Field::WarningLevel),
             (2334, Field::AllowFreeze), (2335, Field::LogResults),
-            (2336, Field::DiagnosticLogging), (2337, Field::DiagnosticPath),
+            (DIAGNOSTIC_CHECK_ID, Field::DiagnosticLogging), (2337, Field::DiagnosticPath),
         ] {
             assert!(fields[id - 2300].field == field, "field changed for ID {id}");
         }
@@ -1931,6 +2270,18 @@ mod tests {
             assert!(groups.windows(2).all(|pair| pair[0].0 < pair[1].0));
             assert!(groups.iter().all(|&(first, _)| first < PAGES[index].len()));
         }
+    }
+
+    #[test]
+    fn only_a_click_from_the_registered_diagnostic_checkbox_notifies_the_owner() {
+        let id = DIAGNOSTIC_CHECK_ID;
+        let page = PagePaint { diagnostic_check: Some(Hwnd::from_raw(17usize as win::HwndRaw)), ..Default::default() };
+        assert!(page.diagnostic_click(id, 17));
+        assert!(!page.diagnostic_click(id | (0x0300 << 16), 17));
+        assert!(!page.diagnostic_click(id + 1, 17));
+        assert!(!page.diagnostic_click(id, 0));
+        assert!(!page.diagnostic_click(id, 18));
+        assert!(!PagePaint::default().diagnostic_click(id, 17));
     }
 
     #[test]
@@ -1950,8 +2301,14 @@ mod tests {
                     if index == 1 && width < 564 {
                         assert!(g.right - g.split >= px(252), "priority-zero region needs a wider column");
                     }
-                    if index == 2 && g.heading == 0 {
-                        assert!(g.right - g.field - px(158) >= px(67));
+                    if index == 2 {
+                        let field = Grid::color_field_width(g.right - g.field, dpi);
+                        let sample_end = g.field + field + px(10) + px(20) + px(5) + px(32);
+                        assert!(field >= px(100));
+                        assert!(g.right - sample_end >= px(50));
+                        if g.heading == 0 {
+                            assert!(g.right - g.field - px(158) >= px(67));
+                        }
                     }
                     if height >= 300 {
                         assert!(g.heading >= px(22));
@@ -1972,8 +2329,37 @@ mod tests {
             assert_eq!(split_unit(caption, false), (caption, ""));
         }
         let threshold = PAGES[1][4][0];
-        assert_eq!(threshold.caption(&Labels::english()), "Clean when above");
-        assert_eq!(threshold.text(&Labels::english()), "Clean when above: (%)");
+        assert_eq!(threshold.caption(&Labels::english()), "Clean at or above");
+        assert_eq!(threshold.text(&Labels::english()), "Clean at or above: (%)");
+        let catalog = crate::g2_locale::LocaleCatalog::parse(
+            "[Русский]\n051=Очистка при заполнении: (%)\n[Română]\n051=Custom rule: (%)\n"
+        );
+        let ru = catalog.select(Some("ru"));
+        assert_eq!(threshold.caption(&ru), "Очистка при загрузке от");
+        assert_eq!(threshold.text(&ru), "Очистка при загрузке от: (%)");
+        assert_eq!(threshold.caption(&catalog.select(Some("ro"))), "Custom rule");
+    }
+
+    #[test]
+    fn shipped_threshold_edits_and_menus_agree_at_equality() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin/memreduct.lng");
+        let catalog = crate::g2_locale::LocaleCatalog::load(&path).unwrap();
+        let threshold = PAGES[1][4][0];
+        let mut adjusted = 0;
+        for name in catalog.language_names().chain(std::iter::once(ENGLISH)) {
+            let labels = catalog.select(Some(name));
+            let original = labels.text(ids::IDS_AUTOREDUCTENABLE_CHK);
+            let translated = threshold.text(&labels);
+            if translated == original { continue; }
+            assert_eq!(threshold.caption(&labels), labels.threshold_label(ids::IDS_TRAY_POPUP_2), "{name}");
+            assert_eq!(split_unit(&translated, false).1, if name == "العربية" { "٪" } else { "%" });
+            adjusted += 1;
+        }
+        assert_eq!(adjusted, 25);
+        let custom = crate::g2_locale::LocaleCatalog::parse("[العربية]\n015=My menu\n051=My label: (%)\n");
+        let labels = custom.select(Some("العربية"));
+        assert_eq!(labels.threshold_label(ids::IDS_TRAY_POPUP_2), "My menu");
+        assert_eq!(threshold.caption(&labels), "My label");
     }
 
     #[test]
@@ -1985,6 +2371,41 @@ mod tests {
         assert_eq!(group_title(3, ids::IDS_TITLE_9, &labels), "Оповещения");
         assert_eq!(PAGES[1][6][0].caption(&labels), "Моя клавиша");
         assert_eq!(PAGES[4][0][0].caption(&labels), "Мои параметры автоочистки");
+        let english = Labels::english();
+        assert_eq!(PAGES[4][0][0].caption(&english), "Allow automatic cleanup of standby and modified pages");
+        assert_eq!(PAGES[4][1][0].caption(&english), "Save results to the cleanup log");
+        assert_eq!(PAGES[3][2][0].caption(&english), PAGES[3][2][0].text(&english));
+        assert_eq!(PAGES[3][2][0].caption(&english), "Left click");
+    }
+
+    #[test]
+    fn tray_labels_and_color_names_match_visible_controls_and_keep_custom_catalogs() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin/memreduct.lng");
+        let catalog = crate::g2_locale::LocaleCatalog::load(&path).unwrap();
+        let english = Labels::english();
+        let russian = catalog.select(Some("ru"));
+        for (labels, title, levels, colors) in [
+            (&english, "When the tray icon changes color", ["Warning at or above", "Critical at or above"],
+                ["Warning color", "Critical color"]),
+            (&russian, "Когда значок меняет цвет", ["Предупреждение от", "Критический уровень от"],
+                ["Цвет предупреждения", "Цвет критического уровня"]),
+        ] {
+            assert_eq!(group_title(3, ids::IDS_TITLE_7, labels), title);
+            for i in 0..2 {
+                let level = PAGES[3][i][0];
+                let color = PAGES[2][5 + i][0];
+                assert_eq!(level.caption(labels), levels[i]);
+                assert_eq!(level.text(labels), format!("{}: (%)", levels[i]));
+                assert_eq!(color.caption(labels), colors[i]);
+                assert_eq!(color.text(labels), format!("{} (#RRGGBB)", colors[i]));
+            }
+        }
+        let custom = crate::g2_locale::LocaleCatalog::parse(
+            "[Русский]\n035=Моя индикация\n062=Сигнал\n065=Особый порог: (%)\n"
+        ).select(Some("ru"));
+        assert_eq!(group_title(3, ids::IDS_TITLE_7, &custom), "Моя индикация");
+        assert_eq!(PAGES[2][5][0].caption(&custom), "Сигнал");
+        assert_eq!(PAGES[3][1][0].caption(&custom), "Особый порог");
     }
 
     #[test]
@@ -2006,6 +2427,25 @@ mod tests {
             assert_eq!(group_title(4, 0, &labels), "Logs");
             assert_eq!(checkbox.caption(&labels), "Record detailed diagnostics (up to 1 MiB)");
             assert_eq!(path.text(&labels), "Diagnostic log path");
+        }
+    }
+
+    #[test]
+    fn diagnostic_path_reveal_uses_filename_and_end_in_native_utf16_offsets() {
+        let client = Rect::new(0, 0, 540, 30);
+        let packed = |x: i16| (7 << 16) | (isize::from(x) & 0xFFFF);
+        assert!(filename_clipped(packed(-212), client));
+        assert!(!filename_clipped(packed(0), client));
+        assert!(!filename_clipped(packed(320), client));
+        assert!(filename_clipped(packed(540), client));
+        let file = "memreduct.diagnostics.v2.jsonl";
+        for directory in ["", "C:\\", "\\\\server\\share\\", "C:\\📁\\Журналы\\", "C:/مستندات/سجل/"] {
+            let path = format!("{directory}{file}");
+            let (start, end) = diagnostic_path_offsets(&path);
+            let units: Vec<_> = path.encode_utf16().collect();
+            assert_eq!(String::from_utf16(&units[..start]).unwrap(), directory);
+            assert_eq!(String::from_utf16(&units[start..end]).unwrap(), file);
+            assert_eq!(end, units.len());
         }
     }
 
@@ -2034,6 +2474,84 @@ mod tests {
         assert_eq!(edited_mask(0x100, mask::DEFAULT).unwrap(), 0x100);
         assert_eq!(edited_mask(0x100, mask::WORKING_SET).unwrap(), 0x101);
         assert!(edited_mask(mask::DEFAULT, 0).is_err());
+    }
+
+    #[test]
+    fn tray_samples_match_effective_icon_colors_and_report_unknown_backdrops() {
+        use crate::g2_icon::{IconKey, IconSettings};
+        for change in [false, true] {
+            for transparent in [false, true] {
+                let settings = IconSettings {
+                    tray_use_transparency: transparent, tray_change_bg: change, ..Default::default()
+                };
+                let colors = [settings.text_color, settings.bg_color, settings.warning_color, settings.danger_color];
+                let samples = color_samples(colors.map(Some), change, transparent);
+                for (value, sample) in [30, 70, 90].into_iter().zip(samples) {
+                    let paint = IconKey::from_settings(&settings, Some(value)).paint_spec();
+                    assert_eq!(sample.is_none(), paint.transparent);
+                    if let Some(sample) = sample {
+                        assert_eq!((sample.text, sample.background), (paint.text_color, paint.bg_color));
+                    }
+                }
+                if change && !transparent {
+                    assert!(samples[0].unwrap().contrast >= 4.5);
+                    assert!(samples[1].unwrap().contrast < 3.0);
+                    assert_eq!(contrast_hint(&samples, true, true), "#RRGGBB · Низкий контраст");
+                    assert_eq!(contrast_hint(&samples, false, true), "#RRGGBB · Low contrast");
+                    assert_eq!(contrast_hint(&samples, false, false), "#RRGGBB");
+                }
+            }
+        }
+        let draft = color_samples([Some(0), Some(0xFFFFFF), None, Some(0xFFFFFF)], true, false);
+        assert!(draft[1].is_none());
+        assert_eq!(draft[2].unwrap().contrast, 21.0);
+        assert_eq!(contrast_hint(&draft, false, true), "#RRGGBB");
+        assert_eq!(contrast_hint(&[draft[0]; 3], false, true), "#RRGGBB · Contrast ≥ 4.5:1");
+        assert_eq!(contrast_hint(&[None; 3], true, true), "#RRGGBB");
+    }
+
+    #[test]
+    fn tray_examples_respect_real_boundaries_even_when_one_state_is_unreachable() {
+        assert_eq!(example_levels([Some(70), Some(90)]), [Some(50), Some(70), Some(90)]);
+        assert_eq!(example_levels([Some(1), Some(100)]), [Some(0), Some(1), Some(100)]);
+        assert_eq!(example_levels([Some(90), Some(90)]), [Some(50), None, Some(90)]);
+        assert_eq!(example_levels([Some(90), Some(20)]), [Some(19), None, Some(20)]);
+        assert_eq!(example_levels([Some(0), Some(0)]), [None, None, Some(0)]);
+        assert_eq!(example_levels([Some(101), Some(100)]), [None; 3]);
+        assert_eq!(example_levels([None, Some(100)]), [None; 3]);
+        let pair = ColorSample { text: 0, background: 0, contrast: 4.499 };
+        assert_eq!(pair.ratio_text(true), "! <4,5:1");
+        assert_eq!(ColorSample { contrast: 4.5, ..pair }.ratio_text(false), "4.5:1");
+    }
+
+    #[test]
+    fn contrast_repair_is_idempotent_and_preserves_every_unaffected_color() {
+        use crate::g2_icon::{TRAY_COLOR_TEXT, TRAY_COLOR_BG, TRAY_COLOR_WARNING, TRAY_COLOR_DANGER};
+        let defaults = [TRAY_COLOR_TEXT, TRAY_COLOR_BG, TRAY_COLOR_WARNING, TRAY_COLOR_DANGER];
+        let improved = improve_colors(defaults, true, false);
+        assert_eq!(&improved[..2], &defaults[..2]);
+        assert_ne!(improved[2], defaults[2]);
+        assert_ne!(improved[3], defaults[3]);
+        for change in [false, true] {
+            for transparent in [false, true] {
+                for colors in [
+                    defaults, [0; 4], [0x00FF_FFFF; 4], [0x0076_7676; 4], [0x0077_7777; 4],
+                    [0, 0x00FF_FFFF, 0, 0x00FF_FFFF], [0x0024_1CEC, 0x00FF_8080, 0, 0x0078_7063],
+                ] {
+                    let adjusted = improve_colors(colors, change, transparent);
+                    assert_eq!(improve_colors(adjusted, change, transparent), adjusted);
+                    let shared = if change { 0 } else { 1 };
+                    assert_eq!(adjusted[shared], colors[shared]);
+                    let samples = |c: [u32; 4]| color_samples(c.map(Some), change, transparent);
+                    for (i, sample) in [1 - shared, 2, 3].into_iter().zip(samples(colors)) {
+                        assert_eq!(adjusted[i] != colors[i], sample.is_some_and(|p| p.contrast < MIN_ICON_CONTRAST));
+                    }
+                    for pair in samples(adjusted).into_iter().flatten() {
+                        assert!(pair.contrast >= MIN_ICON_CONTRAST);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

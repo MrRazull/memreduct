@@ -42,6 +42,34 @@ pub const TRAY_COLOR_BG: ColorRef = 0x0040_8000;
 pub const TRAY_COLOR_WARNING: ColorRef = 0x0040_80FF;
 pub const TRAY_COLOR_DANGER: ColorRef = 0x0024_1CEC;
 
+/// Resolve the two visible inks for both the actual icon and the settings
+/// samples. An alert applied to the background forces an opaque icon.
+pub(crate) fn tray_colors(
+    text: ColorRef, background: ColorRef, alert: Option<ColorRef>, change_background: bool,
+    transparent: bool,
+) -> (ColorRef, ColorRef, bool) {
+    match alert {
+        Some(color) if change_background => (text, color, false),
+        Some(color) => (color, background, transparent),
+        None => (text, background, transparent),
+    }
+}
+
+/// WCAG contrast of two opaque sRGB COLORREFs. The high (reserved) byte is
+/// deliberately ignored. A transparent taskbar has no known background.
+#[cfg(any(feature = "gui", test))]
+pub(crate) fn contrast_ratio(a: ColorRef, b: ColorRef) -> f64 {
+    fn luminance(color: ColorRef) -> f64 {
+        let channel = |shift| {
+            let c = f64::from((color >> shift) & 0xFFu32) / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * channel(0) + 0.7152 * channel(8) + 0.0722 * channel(16)
+    }
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
 /// Delay before the next attempt after the `failed_attempts`-th consecutive
 /// failure (1-based): 1 -> 1 s, 2 -> 2 s, 3 -> 5 s, 4+ -> 30 s.
 #[must_use]
@@ -239,20 +267,10 @@ impl IconKey {
     /// (`src/main.c:852-866`).
     #[must_use]
     pub fn paint_spec(&self) -> IconPaint {
-        let alert = self.danger || self.warning;
-        let (text_color, bg_color, transparent) = if alert {
-            let alert_color = if self.danger { self.danger_color } else { self.warning_color };
-            if self.tray_change_bg {
-                // Background is replaced by the alert colour and the icon
-                // becomes opaque; the text colour is left configured.
-                (self.text_color, alert_color, false)
-            } else {
-                // Text takes the alert colour; background/transparency stay.
-                (alert_color, self.bg_color, self.tray_use_transparency)
-            }
-        } else {
-            (self.text_color, self.bg_color, self.tray_use_transparency)
-        };
+        let alert = if self.danger { Some(self.danger_color) } else { self.warning.then_some(self.warning_color) };
+        let (text_color, bg_color, transparent) = tray_colors(
+            self.text_color, self.bg_color, alert, self.tray_change_bg, self.tray_use_transparency,
+        );
         IconPaint {
             text_color,
             bg_color,
@@ -444,6 +462,12 @@ impl Tooltip {
         } else {
             pct(&monitor.pagefile)
         };
+        // The measured cache denominator is its peak, not installed RAM.
+        // Keep that qualification even when the shell requires short labels.
+        let cache = monitor.system_cache.value().and_then(|m| m.usage_percent).map_or_else(
+            || missing.to_owned(),
+            |p| if ru { format!("{p}% от пика") } else { format!("{p}% of peak") },
+        );
         let headroom = monitor.commit.value().map_or_else(
             || missing.to_owned(), |m| memory_amount(m.available_bytes, ru),
         );
@@ -451,7 +475,7 @@ impl Tooltip {
         let values = [
             (pct(&monitor.physical), monitor.physical.stale_age_ms(now)),
             (pagefile, monitor.pagefile.stale_age_ms(now)),
-            (pct(&monitor.system_cache), monitor.system_cache.stale_age_ms(now)),
+            (cache, monitor.system_cache.stale_age_ms(now)),
             (headroom, monitor.commit.stale_age_ms(now)),
         ];
         let render = |names: [&str; 4]| {
@@ -1493,6 +1517,17 @@ mod tests {
     }
 
     #[test]
+    fn contrast_uses_srgb_in_windows_byte_order_without_replacing_custom_colors() {
+        assert_eq!(contrast_ratio(0, 0xFF00_0000), 1.0);
+        assert_eq!(contrast_ratio(0, 0x00FF_FFFF), 21.0);
+        assert!((contrast_ratio(0x0000_00FF, 0) - 5.252).abs() < 0.001);
+        assert!((contrast_ratio(0x00FF_0000, 0) - 2.444).abs() < 0.001);
+        let configured = IconSettings { text_color: 123, bg_color: 123, ..Default::default() };
+        let icon = IconKey::from_settings(&configured, Some(1)).paint_spec();
+        assert_eq!((icon.text_color, icon.bg_color), (123, 123));
+    }
+
+    #[test]
     fn icon_paint_applies_c_warning_override() {
         let settings = IconSettings { tray_use_transparency: true, ..Default::default() };
 
@@ -1599,6 +1634,7 @@ mod tests {
         presenter.observe_cycle(&reading, cycle, 0);
         let first = presenter.tooltip().text();
         assert!(first.contains("Commit headroom: 2.00 GiB"), "{first}");
+        assert!(first.contains("% of peak"), "{first}");
         assert_eq!(presenter.key().percent, Some(42));
         let failed = Reading::ApiError { api: "physical", code: 5 };
         let light = crate::g2_timer::TimerCycle {
@@ -1686,6 +1722,7 @@ mod tests {
             presenter.refresh_age(u64::MAX);
             let short = presenter.tooltip().text();
             assert_eq!(short.matches("устар. 99+д").count(), 4, "{short}");
+            assert!(short.contains("% от пика"), "{short}");
             assert!(short.contains("Запас: 0 Б"), "{short}");
             assert!(presenter.tooltip().len() <= TOOLTIP_MAX_UNITS);
         }
