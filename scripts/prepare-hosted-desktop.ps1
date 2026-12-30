@@ -58,8 +58,14 @@ $probe = Join-Path $env:RUNNER_TEMP 'native-tray-probe.exe'
 & $probe
 $unavailable = $LASTEXITCODE -eq 1
 if ($LASTEXITCODE -notin 0,1) { throw 'SDK tray probe failed' }
-if ($unavailable -and $env:RUNNER_ARCH -ceq 'ARM64' -and $env:GITHUB_REPOSITORY -ceq 'MrRazull/memreduct' -and
-    $env:GITHUB_EVENT_NAME -ceq 'push' -and $env:GITHUB_REF -ceq 'refs/heads/codex/rust-windows-preview') {
+# The two trusted branches use the same fresh Windows 11 image. Its
+# first-run web host can block Shell_NotifyIcon even if Explorer responds.
+# This setup step never grants access to the live cleanup or MSI tests.
+if ($unavailable -and $env:RUNNER_OS -ceq 'Windows' -and
+    [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ieq 'arm64' -and
+    $env:RUNNER_ARCH -ceq 'ARM64' -and $env:GITHUB_REPOSITORY -ceq 'MrRazull/memreduct' -and
+    $env:GITHUB_EVENT_NAME -cin 'push','workflow_dispatch' -and
+    $env:GITHUB_REF -cin 'refs/heads/codex/rust-windows-preview','refs/heads/master') {
     $hosts = @(Get-Process -Name WWAHost -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session)
     Write-Host "ARM desktop setup check: hosts=$($hosts.Count) proxy=$([HostedShell]::FindWindowW('Shell_OOBEProxy',$null))"
     foreach ($candidate in $hosts) {
