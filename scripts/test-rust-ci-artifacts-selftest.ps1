@@ -88,8 +88,8 @@ function Assert-MrInvalidReceipt([hashtable]$Receipt, [hashtable]$Changes, [swit
 $null = New-Item -ItemType Directory -Path $root
 try {
     $null = New-Item -ItemType Directory -Path "$root/symbols","$root/pairs"
-    $base = "memreduct-rs-preview-$version-x64"
-    $zip = "$base-20261226T123456000Z"
+    $base = "MemReduct-$version-x64"
+    $zip = "$base-portable"
     foreach ($name in "$zip.zip",'pe-report.json','symbols/memreduct_rs.pdb','symbols/memreduct_rs_gui.pdb') {
         Set-MrFixture $name
     }
@@ -141,6 +141,8 @@ try {
         markerKeyInitiallyAbsent=$true; markerKeyAbsent=$true; markersVerified=$false
         profilePreserved=$false; occupiedRejected=$false; fixtureRemoved=$false; shortcutVerified=$false
         foreignShortcutPreserved=$false; occupiedReasonVerified=$false; menuReasonVerified=$false
+        upgraded=$false; downgradeRejected=$false; downgradeReasonVerified=$false
+        reinstallPreserved=$false; userFilesPreserved=$false; previousProductRemoved=$false
     }
     foreach ($bad in @(
         @{exit_i='1625'}, @{exit_i=1625.0}, @{exit_x=0}, @{exit_x=$null}, @{exit_profile_i=0},
@@ -156,10 +158,14 @@ try {
     $receipt.stage = 'finished'
     $receipt.exit_x = $receipt.exit_i = 0
     $receipt.exit_profile_i = $receipt.exit_profile_x = 0
-    $receipt.exit_menu_i = $receipt.exit_occupied_i = 1603
+    $receipt.exit_previous_i = $receipt.exit_upgrade_i = $receipt.exit_upgrade_x = 0
+    $receipt.exit_reinstall_i = $receipt.exit_reinstall_x = 0
+    $receipt.exit_menu_i = $receipt.exit_occupied_i = $receipt.exit_downgrade_i = 1603
     $receipt.profileSha256 = 'a' * 64
     foreach ($key in 'markersVerified','profilePreserved','occupiedRejected','fixtureRemoved',
-        'shortcutVerified','foreignShortcutPreserved','occupiedReasonVerified','menuReasonVerified') {
+        'shortcutVerified','foreignShortcutPreserved','occupiedReasonVerified','menuReasonVerified',
+        'upgraded','downgradeRejected','downgradeReasonVerified',
+        'reinstallPreserved','userFilesPreserved','previousProductRemoved') {
         $receipt[$key] = $true
     }
     $receipt.statuses = @(
@@ -180,7 +186,10 @@ try {
         @{profileSha256=$null}, @{profileSha256='not a digest'},
         @{markerKeyAbsent=$false}, @{fixtureRemoved=$false}, @{shortcutRemoved=$false},
         @{exit_menu_i='1603'}, @{exit_profile_x=$false}, @{statuses=@($receipt.statuses[0],$receipt.statuses[0])},
-        @{guiLaunch=$forced}
+        @{upgraded=$false}, @{exit_upgrade_i=$null}, @{exit_upgrade_x=1}, @{exit_previous_i='0'},
+        @{downgradeRejected=$false}, @{exit_downgrade_i=0}, @{downgradeReasonVerified=$false},
+        @{reinstallPreserved=$false}, @{exit_reinstall_i=5}, @{exit_reinstall_x=$false},
+        @{userFilesPreserved=$false}, @{previousProductRemoved=$false}, @{guiLaunch=$forced}
     )) { Assert-MrInvalidReceipt $receipt $bad -Owner }
     Set-MrFixture 'msi-owner.json' ($receipt | ConvertTo-Json -Depth 6)
     Set-MrFixture 'desktop-uia-basic.json' '{"passed":true}'
@@ -214,8 +223,8 @@ try {
     $receipt.guiLaunch.elevated = $false
     Set-MrFixture 'msi-basic.json' ($receipt | ConvertTo-Json -Depth 6)
     Remove-Item -LiteralPath "$root/msi-owner.json","$root/$zip.zip","$root/$zip-source.zip","$root/$base-unsigned.msi","$root/$base-msi-source.zip"
-    $base = "memreduct-rs-preview-$version-arm64"
-    $zip = "$base-20261226T123456000Z"
+    $base = "MemReduct-$version-arm64"
+    $zip = "$base-portable"
     foreach ($name in "$zip.zip","$zip-source.zip","$base-unsigned.msi","$base-msi-source.zip") { Set-MrFixture $name }
     Assert-MrSummary 'MSI standard user | PASS'
     Assert-MrSummary 'MSI hosted owner | NOT_RUN'

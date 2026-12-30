@@ -123,22 +123,32 @@ namespace MemReduct.Preview
 
         public byte[] ReadCabinet()
         {
-            Check(MsiDatabaseOpenView(db, "SELECT `Data` FROM `_Streams` WHERE `Name` = 'payload.cab'", out uint view), "Cabinet stream");
+            return ReadBlob("SELECT `Data` FROM `_Streams` WHERE `Name` = 'payload.cab'", 8 * 1024 * 1024);
+        }
+
+        public byte[] ReadIcon()
+        {
+            return ReadBlob("SELECT `Data` FROM `Icon` WHERE `Name` = 'MemReduct.ico'", 1024 * 1024);
+        }
+
+        byte[] ReadBlob(string sql, int limit)
+        {
+            Check(MsiDatabaseOpenView(db, sql, out uint view), "Open stream");
             uint record = 0;
             try
             {
-                Check(MsiViewExecute(view, 0), "Read cabinet");
-                Check(MsiViewFetch(view, out record), "Find cabinet");
+                Check(MsiViewExecute(view, 0), "Read stream");
+                Check(MsiViewFetch(view, out record), "Find stream");
                 var block = new byte[32768];
                 using (var data = new MemoryStream())
                 {
                     for (;;)
                     {
                         uint length = (uint)block.Length;
-                        Check(MsiRecordReadStream(record, 1, block, ref length), "Read cabinet data");
+                        Check(MsiRecordReadStream(record, 1, block, ref length), "Read stream data");
                         if (length == 0) return data.ToArray();
                         data.Write(block, 0, (int)length);
-                        if (data.Length > 8 * 1024 * 1024) throw new InvalidDataException("Oversized cabinet");
+                        if (data.Length > limit) throw new InvalidDataException("Oversized stream");
                     }
                 }
             }

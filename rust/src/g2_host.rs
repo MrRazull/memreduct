@@ -1,4 +1,4 @@
-//! Native Win32 preview with an isolated profile, a single adaptive timer and
+//! Native Win32 GUI with an isolated profile, a single adaptive timer and
 //! one cleanup worker created on demand. The desktop uses the same Windows
 //! backend and Global lock as the CLI. Explicit smoke modes run FakeBackend
 //! through the same message loop and may write only to an opted-in TEMP copy.
@@ -72,7 +72,7 @@ const WM_APP_BENCH_PING: u32 = WM_APP + 153;
 const TRAY_ICON_ID: u32 = 1;
 const WINDOW_CLASS_NAME: &str = "MemReduct.RsGui.G2Host";
 const DESKTOP_WINDOW_CLASS: &str = "MemReduct.RsGui.Preview";
-const DESKTOP_WINDOW_TITLE: &str = "Mem Reduct (Rust Preview)";
+const DESKTOP_WINDOW_TITLE: &str = concat!("Mem Reduct ", env!("CARGO_PKG_VERSION"));
 const WINDOW_TITLE: &str = "Mem Reduct Rust GUI (G2.0)";
 const SETTINGS_WINDOW_TITLE: &str = "Mem Reduct - Settings (G2 scaffold)";
 const SETTINGS_TITLES: [&str; 5] = ["General", "Memory", "Appearance", "Tray", "Advanced"];
@@ -391,8 +391,8 @@ where
     })
 }
 
-fn help_text() -> &'static str {
-    "Mem Reduct (Rust Preview)\n\
+fn help_text() -> String {
+    format!("{DESKTOP_WINDOW_TITLE}\n\
      \n\
      USAGE:\n\
        memreduct-rs-gui.exe [--start-minimized] [--portable] [--import-profile PATH | --import-ansi-profile PATH] [--enable-preview-auto]\n\
@@ -402,9 +402,9 @@ fn help_text() -> &'static str {
        memreduct-rs-gui.exe --clean[:full] --dry-run [--json] [--portable]\n\
        memreduct-rs-gui.exe --help | --version\n\
      \n\
-     Desktop settings belong to a separate preview profile. --portable uses a\n\
+     Desktop settings use a separate Rust profile. --portable uses a\n\
      profile next to the executable. --import-profile copies an existing INI\n\
-     into a new preview profile. Use --import-ansi-profile for an unmarked C INI\n\
+     into a new Rust profile. Use --import-ansi-profile for an unmarked C INI\n\
      that uses the system locale's ANSI code page. It copies the text as UTF-16LE.\n\
      Automatic cleanup requires --enable-preview-auto,\n\
      an elevated token, and at least one enabled trigger in Settings.\n\
@@ -413,7 +413,7 @@ fn help_text() -> &'static str {
      Smoke modes run a FakeBackend job and exit automatically. --smoke-ms takes\n\
      1000..=3000 (default 2500; automatic smoke needs at least 2000).\n\
      Only --smoke-write-profile may write StatisticLastReduct, after a fully\n\
-     successful FakeBackend run and only to the explicit profile under TEMP.\n"
+     successful FakeBackend run and only to the explicit profile under TEMP.\n")
 }
 
 /// Entry point used by `src/main_gui.rs`; returns the process exit code.
@@ -433,9 +433,8 @@ where
     };
     match action {
         CliAction::Help => i32::from(win::ConsoleStream::stdout().write_all(help_text().as_bytes()).is_err()),
-        CliAction::Version => i32::from(writeln!(
-            win::ConsoleStream::stdout(), "memreduct-rs-gui {}", crate::VERSION
-        ).is_err()),
+        CliAction::Version => i32::from(win::ConsoleStream::stdout()
+            .write_all(crate::output::version_text().as_bytes()).is_err()),
         CliAction::Desktop(options) => run_desktop(options),
         CliAction::Error(error) => {
             let _ = writeln!(win::ConsoleStream::stderr(), "memreduct-rs-gui: {error}\nTry --help.");
@@ -2744,6 +2743,14 @@ fn run_task_manager_action(hwnd: Hwnd) {
     });
 }
 
+fn about_text() -> String {
+    format!(
+        "{DESKTOP_WINDOW_TITLE}\nMem Reduct Rust contributors\n{}\n\n\
+         Original Mem Reduct © 2011–2026 Henry++\n{}",
+        env!("CARGO_PKG_REPOSITORY"), env!("CARGO_PKG_LICENSE")
+    )
+}
+
 fn run_about_command(hwnd: Hwnd) {
     let title = with_host(|host| {
         if host.exiting || host.main_hwnd() != Some(hwnd) {
@@ -2757,8 +2764,7 @@ fn run_about_command(hwnd: Hwnd) {
         Some(desktop.labels.text(ids::IDS_ABOUT).to_owned())
     }).flatten();
     if let Some(title) = title {
-        let text = format!("{DESKTOP_WINDOW_TITLE}\n{}\nGPL-3.0", crate::VERSION);
-        g2_win_gui::show_information(hwnd, &title, &text);
+        g2_win_gui::show_information(hwnd, &title, &about_text());
         with_host(|host| {
             if let Some(desktop) = host.desktop.as_mut() {
                 desktop.modal_action_open = false;
@@ -3353,7 +3359,7 @@ impl Host {
             }
             match g2_win_gui::create_static_text(
                 hwnd,
-                "Read-only preview (smoke only; no real cleanup). Commit charge: waiting for the first heavy memory snapshot...",
+                "Read-only smoke test (no real cleanup). Commit charge: waiting for the first heavy memory snapshot...",
                 16,
                 326,
                 680,
@@ -3976,7 +3982,7 @@ impl Host {
             return Ok(old);
         }
         let (modifiers, key) = decode_hotkey(value).ok_or("Invalid cleanup hotkey.")?;
-        let window = self.window.as_ref().ok_or("The preview window is unavailable.")?;
+        let window = self.window.as_ref().ok_or("The Mem Reduct window is unavailable.")?;
         let id = if old.is_some_and(|(id, _)| id == CLEAN_HOTKEY_IDS[0]) {
             CLEAN_HOTKEY_IDS[1]
         } else {
@@ -4569,7 +4575,7 @@ impl Host {
     fn create_desktop_settings(&mut self) -> Result<(), String> {
         let desktop = self.desktop.as_ref().ok_or("Desktop settings are unavailable.")?;
         let class = self._class.as_ref().ok_or("The window class is unavailable.")?;
-        let owner = self.main_hwnd().ok_or("The preview window is unavailable.")?;
+        let owner = self.main_hwnd().ok_or("The Mem Reduct window is unavailable.")?;
         let title = desktop_settings_title(&desktop.labels);
         let window = g2_win_gui::create_settings_window(class, owner, &title)
             .map_err(|error| error.to_string())?;
@@ -4769,7 +4775,7 @@ impl Host {
     }
 
     fn apply_settings_transaction(&mut self, settings: G2Settings) -> Result<String, String> {
-        let desktop = self.desktop.as_ref().ok_or("The preview profile is unavailable.")?;
+        let desktop = self.desktop.as_ref().ok_or("The Rust profile is unavailable.")?;
         let enable_diagnostics = settings.diagnostic_logging && !desktop.settings.diagnostic_logging;
         let previous_hotkey = desktop.hotkey;
         let desired = settings.hotkey_clean_enable.then_some(settings.hotkey_clean_value);
@@ -4793,7 +4799,7 @@ impl Host {
             None
         };
         let hwnd = self.main_hwnd();
-        let desktop = self.desktop.as_mut().ok_or("The preview profile is unavailable.")?;
+        let desktop = self.desktop.as_mut().ok_or("The Rust profile is unavailable.")?;
         desktop.settings = settings;
         desktop.hotkey = hotkey;
         if hotkey.is_some() || !desktop.settings.hotkey_clean_enable {
@@ -5984,7 +5990,7 @@ impl Host {
             Some(Reading::ApiError { code, .. }) => format!("ApiError(0x{code:08X})"),
             None => "pending".to_owned(),
         };
-        let text = format!("Read-only preview (smoke only; no real cleanup). Commit charge: {commit}");
+        let text = format!("Read-only smoke test (no real cleanup). Commit charge: {commit}");
         if self.last_commit_text.as_deref() != Some(&text) {
             match g2_win_gui::set_window_text(label, &text) {
                 Ok(()) => self.last_commit_text = Some(text),
@@ -6462,7 +6468,7 @@ fn desktop_error(error: impl std::fmt::Display) -> i32 {
 }
 
 fn profile_parent(path: &Path) -> Result<&Path, String> {
-    let parent = path.parent().ok_or("The preview profile has no parent directory.")?;
+    let parent = path.parent().ok_or("The Rust profile has no parent directory.")?;
     fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     Ok(parent)
 }
@@ -6497,17 +6503,17 @@ fn run_desktop(options: DesktopOptions) -> i32 {
         match g2_desktop::SingleInstanceGuard::acquire(options.elevated_handoff) {
             Ok(Some(guard)) => Some(guard),
             Ok(None) if options.import_profile.is_some() => {
-                return desktop_error("Exit the running preview before importing a profile.");
+                return desktop_error("Exit Mem Reduct before importing a profile.");
             }
             Ok(None) if options.elevated_handoff => {
-                return desktop_error("The previous preview instance did not exit.");
+                return desktop_error("The previous instance of Mem Reduct did not exit.");
             }
             Ok(None) => match g2_desktop::signal_existing_instance(DESKTOP_WINDOW_CLASS, DESKTOP_WINDOW_TITLE) {
                 Ok(true) => return 0,
-                Ok(false) => return desktop_error("The running preview window is unavailable."),
-                Err(error) => return desktop_error(format!("Cannot activate the preview: {error}")),
+                Ok(false) => return desktop_error("The running Mem Reduct window is unavailable."),
+                Err(error) => return desktop_error(format!("Cannot activate Mem Reduct: {error}")),
             },
-            Err(error) => return desktop_error(format!("Cannot open the preview instance mutex: {error}")),
+            Err(error) => return desktop_error(format!("Cannot open the Mem Reduct instance mutex: {error}")),
         }
     };
     let log = Logger::silent(origin);
@@ -6567,7 +6573,7 @@ fn run_desktop(options: DesktopOptions) -> i32 {
         Err(error) => return desktop_error(error),
     };
     let Some(main_window) = host.main_hwnd() else {
-        return desktop_error("The preview window is unavailable.");
+        return desktop_error("The Mem Reduct window is unavailable.");
     };
     let (_instance, received) = if let Some(ticket) = &options.handoff_ticket {
         // Prove the timer can be armed before allowing the old UI to exit.
@@ -6582,8 +6588,8 @@ fn run_desktop(options: DesktopOptions) -> i32 {
             Ok(Some(guard)) if receipt.committed() => (Some(guard), received),
             // A later ordinary exit must never turn a failed handoff into a cleanup.
             Ok(Some(_)) => return 1,
-            Ok(None) => return desktop_error("The previous preview instance did not exit."),
-            Err(error) => return desktop_error(format!("Cannot open the preview instance mutex: {error}")),
+            Ok(None) => return desktop_error("The previous instance of Mem Reduct did not exit."),
+            Err(error) => return desktop_error(format!("Cannot open the Mem Reduct instance mutex: {error}")),
         }
     } else { (initial_guard, None) };
     replace_host(Some(host));
@@ -6611,7 +6617,7 @@ fn run_desktop(options: DesktopOptions) -> i32 {
     let failed = with_host(|host| host.timer_arm_failures != 0).unwrap_or(true);
     drop_host_with_cleanup(&log, "message loop returned");
     match loop_result {
-        Ok(0) if failed => desktop_error("The preview timer stopped."),
+        Ok(0) if failed => desktop_error("The Mem Reduct timer stopped."),
         Ok(code) => code,
         Err(error) => desktop_error(format!("Windows message loop: {error}")),
     }
@@ -7548,6 +7554,18 @@ mod tests {
         cycle.snapshot = SnapshotKind::Light;
         smoke.observe_cycle(cycle);
         assert!(smoke.should_exit(2_700, false));
+    }
+
+    #[test]
+    fn desktop_identity_matches_cli_and_package() {
+        let version = crate::output::version_text();
+        assert_eq!(DESKTOP_WINDOW_TITLE, version.trim_end());
+        assert_eq!(help_text().lines().next(), Some(DESKTOP_WINDOW_TITLE));
+        let about = about_text();
+        assert_eq!(about.lines().next(), Some(DESKTOP_WINDOW_TITLE));
+        assert!(about.contains(env!("CARGO_PKG_REPOSITORY")));
+        assert!(about.contains("Henry++"));
+        assert!(about.contains(env!("CARGO_PKG_LICENSE")));
     }
 
     #[test]

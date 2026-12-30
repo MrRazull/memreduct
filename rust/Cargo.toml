@@ -1,8 +1,9 @@
 [package]
 name = "memreduct-rs"
-version = "3.5.3-preview.1"
+version = "3.6.0"
 edition = "2024"
-description = "Mem Reduct Rust preview for Windows"
+description = "Mem Reduct for Windows, written in Rust"
+repository = "https://github.com/MrRazull/memreduct"
 license = "GPL-3.0-only"
 publish = false
 build = "build.rs"
@@ -26,7 +27,7 @@ required-features = ["gui"]
 [features]
 # Empty by default: the base CLI build and tests do not need any GUI code.
 default = []
-# Enables the native desktop preview and its smoke modes.
+# Enables the native desktop application and its smoke modes.
 gui = []
 # Enables benchmark-only instrumentation (Local ready event + self-log). It is
 # used only by scripts/build-rust.ps1 -Bench with features "gui,bench"; the

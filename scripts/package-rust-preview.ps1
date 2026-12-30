@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-    Stages and verifies an unsigned Mem Reduct Rust preview for x64 or ARM64.
+    Stages and verifies an unsigned Mem Reduct portable release for x64 or ARM64.
 
 .DESCRIPTION
     Requires matching build-rust.ps1 Release outputs and records their hashes
@@ -38,7 +38,7 @@ $tempRoot = Get-MrCanonicalPath ([IO.Path]::GetTempPath())
 $cliName = 'memreduct-rs.exe'
 $guiName = 'memreduct-rs-gui.exe'
 $legacyPayload = @('app/memreduct-rs.exe', 'app/memreduct-rs-gui.exe',
-    'app/memreduct.lng', 'app/LICENSE', 'README-PREVIEW.txt')
+    'app/memreduct.lng', 'app/LICENSE', 'README.txt')
 $payloadFiles = $legacyPayload + 'app/portable.dat'
 $previewMarker = 'MemReduct.RustPreview.Profile.v1'
 $hashedFiles = $payloadFiles + 'manifest.json'
@@ -231,8 +231,8 @@ function Verify-PreviewRoot([string]$Root) {
     }
     $manifest = Get-Content -LiteralPath (Join-Path $Root 'manifest.json') -Raw | ConvertFrom-Json -NoEnumerate
     Assert-PreviewManifestShape $manifest
-    if ($manifest.kind -cne 'memreduct-rs-preview-package' -or
-        $manifest.channel -cne 'preview-unsigned' -or $manifest.signed -ne $false -or
+    if ($manifest.kind -cne 'memreduct-rs-package' -or
+        $manifest.channel -cne 'release-unsigned' -or $manifest.signed -ne $false -or
         $manifest.autoUpdate -ne $false -or $manifest.manualInstallOnly -ne $true -or
         $manifest.productionReady -ne $false) {
         throw 'manifest.json has unexpected schema/kind/channel/readiness fields'
@@ -446,10 +446,11 @@ if (Test-Path -LiteralPath (Join-Path $repoRoot '.git')) {
     finally { [Environment]::SetEnvironmentVariable('GIT_CONFIG_COUNT', $savedGitConfigCount, 'Process') }
 }
 
-$stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')
-$stageName = "memreduct-rs-preview-$Version-$Architecture-$stamp"
+$stageName = "MemReduct-$Version-$Architecture-portable"
 $stage = Join-Path $outFull $stageName
-if (Test-Path -LiteralPath $stage) { throw "Staging path already exists: $stage" }
+foreach ($target in $stage,"$stage.zip","$stage-source.zip") {
+    if (Test-Path -LiteralPath $target) { throw "Release output already exists: $target" }
+}
 $app = Join-Path $stage 'app'
 New-Item -ItemType Directory -Path $app | Out-Null
 Copy-Item -LiteralPath $cli -Destination (Join-Path $app $cliName)
@@ -473,41 +474,49 @@ if (-not $NoZip) {
 }
 $sourceNote = if ($sourceInfo) { "Corresponding GPL-3.0 source: $($sourceInfo.name)" } else { "Source inventory: manifest.json" }
 @"
-Mem Reduct Rust pilot — PREVIEW package ($Architecture)
-Version: $Version
-Source commit: $gitHead (dirty=$gitDirty)
+Mem Reduct Rust $Version ($Architecture) \u00b7 Portable
+https://github.com/MrRazull/memreduct/releases/tag/v$Version
+
+\u0420\u0430\u0441\u043f\u0430\u043a\u0443\u0439\u0442\u0435 \u0430\u0440\u0445\u0438\u0432 \u0446\u0435\u043b\u0438\u043a\u043e\u043c \u0432 \u043e\u0442\u0434\u0435\u043b\u044c\u043d\u0443\u044e \u043f\u0430\u043f\u043a\u0443 \u0441 \u043f\u0440\u0430\u0432\u043e\u043c \u0437\u0430\u043f\u0438\u0441\u0438.
+\u041e\u0442\u043a\u0440\u043e\u0439\u0442\u0435 app\memreduct-rs-gui.exe. \u0423\u0441\u0442\u0430\u043d\u043e\u0432\u043a\u0430 \u043d\u0435 \u0442\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044f.
+\u0420\u0443\u0441\u0441\u043a\u0438\u0439 \u044f\u0437\u044b\u043a \u043c\u043e\u0436\u043d\u043e \u0432\u044b\u0431\u0440\u0430\u0442\u044c \u0447\u0435\u0440\u0435\u0437 F2 \u2192 General \u2192 Select language \u2192 \u0420\u0443\u0441\u0441\u043a\u0438\u0439 \u2192 Apply.
+\u0417\u0430\u043a\u0440\u044b\u0442\u0438\u0435 \u043e\u043a\u043d\u0430 \u0441\u0432\u043e\u0440\u0430\u0447\u0438\u0432\u0430\u0435\u0442 \u043f\u0440\u043e\u0433\u0440\u0430\u043c\u043c\u0443 \u0432 \u0442\u0440\u0435\u0439. \u0414\u043b\u044f \u043f\u043e\u043b\u043d\u043e\u0433\u043e \u0432\u044b\u0445\u043e\u0434\u0430 \u0432\u044b\u0431\u0435\u0440\u0438\u0442\u0435
+\u00ab\u0412\u044b\u0439\u0442\u0438\u00bb \u0432 \u043c\u0435\u043d\u044e \u0437\u043d\u0430\u0447\u043a\u0430 \u0440\u044f\u0434\u043e\u043c \u0441 \u0447\u0430\u0441\u0430\u043c\u0438.
+
+\u041f\u043e \u043d\u0430\u0436\u0430\u0442\u0438\u044e \u00ab\u041e\u0447\u0438\u0441\u0442\u0438\u0442\u044c \u043f\u0430\u043c\u044f\u0442\u044c\u00bb \u043d\u0430\u0447\u0438\u043d\u0430\u0435\u0442\u0441\u044f \u043e\u0447\u0438\u0441\u0442\u043a\u0430. Windows \u043c\u043e\u0436\u0435\u0442 \u0437\u0430\u043f\u0440\u043e\u0441\u0438\u0442\u044c
+\u043f\u0440\u0430\u0432\u0430 \u0430\u0434\u043c\u0438\u043d\u0438\u0441\u0442\u0440\u0430\u0442\u043e\u0440\u0430. \u041d\u0435\u043a\u043e\u0442\u043e\u0440\u044b\u0435 \u043e\u043f\u0435\u0440\u0430\u0446\u0438\u0438 \u0432\u0440\u0435\u043c\u0435\u043d\u043d\u043e \u0437\u0430\u043c\u0435\u0434\u043b\u044f\u044e\u0442 \u043a\u043e\u043c\u043f\u044c\u044e\u0442\u0435\u0440.
+\u0414\u043b\u044f \u043f\u0440\u043e\u0441\u043c\u043e\u0442\u0440\u0430 \u0431\u0435\u0437 \u0432\u044b\u043f\u043e\u043b\u043d\u0435\u043d\u0438\u044f \u0449\u0451\u043b\u043a\u043d\u0438\u0442\u0435 \u043f\u0440\u0430\u0432\u043e\u0439 \u043a\u043d\u043e\u043f\u043a\u043e\u0439 \u043f\u043e \u043a\u043d\u043e\u043f\u043a\u0435 \u043e\u0447\u0438\u0441\u0442\u043a\u0438.
+\u0423\u0442\u0438\u043b\u0438\u0442\u0430 \u043d\u0435 \u043f\u043e\u0434\u043f\u0438\u0441\u0430\u043d\u0430. \u041d\u0435 \u043e\u0442\u043a\u043b\u044e\u0447\u0430\u0439\u0442\u0435 \u0437\u0430\u0449\u0438\u0442\u0443 Windows.
+
+Extract the whole ZIP to its own writable folder, then open
+app\memreduct-rs-gui.exe. Close hides the window. Choose Exit in the tray
+menu to quit. F2 opens Settings. Right-click the cleanup button to inspect
+the plan. Clicking the main button starts cleanup and may prompt for
+administrator access. Re-reading evicted pages can slow applications down.
+These binaries are unsigned. Keep Windows security protections enabled.
+
+\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 / Update
+\u0417\u0430\u0432\u0435\u0440\u0448\u0438\u0442\u0435 \u0440\u0430\u0431\u043e\u0442\u0443 \u0441\u0442\u0430\u0440\u043e\u0439 \u043a\u043e\u043f\u0438\u0438. \u0421\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u0435 \u0440\u0435\u0437\u0435\u0440\u0432\u043d\u0443\u044e \u043a\u043e\u043f\u0438\u044e \u043f\u0430\u043f\u043a\u0438.
+\u0420\u0430\u0441\u043f\u0430\u043a\u0443\u0439\u0442\u0435 \u043d\u043e\u0432\u0443\u044e \u0432\u0435\u0440\u0441\u0438\u044e \u043e\u0442\u0434\u0435\u043b\u044c\u043d\u043e \u0438 \u043f\u0435\u0440\u0435\u043d\u0435\u0441\u0438\u0442\u0435 \u0432 \u043d\u0435\u0451 \u0442\u043e\u043b\u044c\u043a\u043e \u0444\u0430\u0439\u043b \u043d\u0430\u0441\u0442\u0440\u043e\u0435\u043a
+app\memreduct-rs-preview.ini. \u041e\u0441\u0442\u0430\u0432\u044c\u0442\u0435 \u043d\u043e\u0432\u044b\u0439 app\portable.dat \u043d\u0430 \u043c\u0435\u0441\u0442\u0435.
+Exit the previous copy. Back up the folder, extract this version separately
+and copy only app\memreduct-rs-preview.ini if you want to keep settings.
+The original app\portable.dat selects the local profile for both binaries.
+Automatic cleanup requires an elevated GUI with --enable-preview-auto and
+an enabled trigger in Settings. There is no automatic updater.
+
+Read-only CLI examples
+app\memreduct-rs.exe --version
+app\memreduct-rs.exe --status --json
+app\memreduct-rs.exe --clean --dry-run --json
+
+GPL-3.0-only \u00b7 app\LICENSE
+Commit $gitHead (dirty=$gitDirty)
 $sourceNote
-
-Extract the unsigned archive and open app\memreduct-rs-gui.exe to start
-the preview. Closing its main window hides it in the notification area.
-Open it again to show the existing window, or use Exit in the tray menu
-to quit. Pass --start-minimized to start in the notification area.
-
-The included app\portable.dat selects app\memreduct-rs-preview.ini in
-both binaries. The GUI also uses an existing local preview INI. With
-neither file present, the GUI uses
-%APPDATA%\Henry++\Mem Reduct Rust Preview\memreduct-rs-preview.ini.
-To copy a profile into a new preview, pass --import-profile "C:\path\memreduct.ini".
-For an unmarked C profile saved in the system locale's ANSI code page, use
---import-ansi-profile "C:\path\memreduct.ini" to decode it explicitly. Both
-commands read the source and create a separate preview INI.
-
-Run app\memreduct-rs.exe --clean --dry-run --json to inspect the candidate
-cleanup plan from that profile. Use --clean:full --dry-run to list all
-regions in cleanup order. A successful dry run prints the plan and exits
-without system cleanup or profile writes.
-
-Automatic cleanup in the preview requires an elevated GUI launch with
---enable-preview-auto and an enabled trigger in Settings. Use --smoke to run
-the self-exiting FakeBackend check without system cleanup. An elevated
-app\memreduct-rs-gui.exe --clean performs system cleanup. Use it only on an
-isolated test system with the C application's automatic cleanup disabled.
-Keep portable.dat with the companion CLI to select the same preview profile.
-
-SHA256SUMS.txt covers the payload and manifest. Extract the source archive
-to get scripts/package-rust-preview.ps1. Run it with -VerifyOnly,
--PackagePath <app-zip>, and -SourcePath <source-zip> to verify both archives.
-"@ | Set-Content -LiteralPath (Join-Path $stage 'README-PREVIEW.txt') -Encoding utf8NoBOM
+SHA256SUMS.txt covers the payload and manifest. To verify both ZIPs, use
+scripts/package-rust-preview.ps1 from the corresponding source archive with
+-VerifyOnly -PackagePath <portable-zip> -SourcePath <source-zip>.
+"@ | Set-Content -LiteralPath (Join-Path $stage 'README.txt') -Encoding utf8NoBOM
 
 $files = foreach ($relative in $payloadFiles) {
     $path = Join-Path $stage $relative
@@ -515,8 +524,8 @@ $files = foreach ($relative in $payloadFiles) {
 }
 $manifest = [ordered]@{
     schema = 2
-    kind = 'memreduct-rs-preview-package'
-    channel = 'preview-unsigned'
+    kind = 'memreduct-rs-package'
+    channel = 'release-unsigned'
     version = $Version
     architecture = $Architecture
     generatedUtc = [DateTime]::UtcNow.ToString('o')

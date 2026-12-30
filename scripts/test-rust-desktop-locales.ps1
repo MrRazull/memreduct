@@ -474,7 +474,7 @@ function Get-LocaleResult([string]$Language, $Expected, [string]$ExpectedSaved, 
             settings = $Expected['004']
             mainRtlStyle = $ExpectedStyle
             settingsRtlStyle = $ExpectedStyle
-            settingsWindowCaption = "Mem Reduct (Rust Preview) • $($Expected['004'])"
+            settingsWindowCaption = "Mem Reduct $testedVersion • $($Expected['004'])"
             saved = $ExpectedSaved
             memoryGroups = @($physical, $pagefile, $cache,
                 $(if ($russian) { 'Выделено системой' } else { 'System commit' }))
@@ -503,6 +503,7 @@ if (-not (Test-MrChildPath -Path $reportFile -Root $tempRoot) -or
 if (Test-Path -LiteralPath $reportFile) { throw "-ReportPath already exists: $reportFile" }
 
 $exeFull = Get-MrCanonicalPath $Exe
+$testedVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($exeFull).ProductVersion
 $localeFile = Get-MrCanonicalPath (Join-Path $PSScriptRoot '../bin/memreduct.lng')
 $exeSha = (Get-FileHash -LiteralPath $exeFull -Algorithm SHA256).Hash
 $localeSha = (Get-FileHash -LiteralPath $localeFile -Algorithm SHA256).Hash

@@ -47,11 +47,19 @@ $images = foreach ($entry in @(@('cli', $CliExe), @('gui', $GuiExe))) {
         throw "Unexpected PE machine, subsystem, resources or mitigation flags: $exe"
     }
     $versionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
-    if ($versionInfo.FileVersion -cne $version -or $versionInfo.ProductVersion -cne $version) {
-        throw "Version resource does not match Cargo.toml: $exe"
+    $fixedFile = @($versionInfo.FileMajorPart, $versionInfo.FileMinorPart,
+        $versionInfo.FileBuildPart, $versionInfo.FilePrivatePart) -join '.'
+    $fixedProduct = @($versionInfo.ProductMajorPart, $versionInfo.ProductMinorPart,
+        $versionInfo.ProductBuildPart, $versionInfo.ProductPrivatePart) -join '.'
+    if ($versionInfo.FileVersion -cne $version -or $versionInfo.ProductVersion -cne $version -or
+        $fixedFile -cne "$version.0" -or $fixedProduct -cne "$version.0" -or
+        $versionInfo.IsPreRelease -or $versionInfo.IsPatched) {
+        throw "Release version resource does not match Cargo.toml: $exe"
     }
     $internalName = if ($component -eq 'gui') { 'memreduct-rs-gui' } else { 'memreduct-rs' }
-    if ($versionInfo.InternalName -cne $internalName -or $versionInfo.OriginalFilename -cne "$internalName.exe") {
+    if ($versionInfo.ProductName -cne 'Mem Reduct' -or
+        $versionInfo.CompanyName -cne 'Mem Reduct Rust contributors' -or
+        $versionInfo.InternalName -cne $internalName -or $versionInfo.OriginalFilename -cne "$internalName.exe") {
         throw "Version resource identity does not match $internalName.exe: $exe"
     }
     $cfgFlags = [regex]::Match((Invoke-PeDump $exe '/loadconfig'), '(?im)^\s*([0-9a-f]{8})\s+Guard Flags\s*$')
@@ -69,6 +77,12 @@ $images = foreach ($entry in @(@('cli', $CliExe), @('gui', $GuiExe))) {
         & $mt /nologo "-inputresource:$exe;#1" "-out:$manifestPath" | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Cannot extract RT_MANIFEST from $exe" }
         $xml = [xml](Get-Content -LiteralPath $manifestPath -Raw)
+        # Select the application itself, never a dependency such as Common Controls.
+        $identity = $xml.SelectSingleNode("/*[local-name()='assembly']/*[local-name()='assemblyIdentity']")
+        if ($null -eq $identity -or $identity.GetAttribute('name') -cne $internalName -or
+            $identity.GetAttribute('version') -cne "$version.0") {
+            throw "Manifest identity does not match $internalName and Cargo.toml: $exe"
+        }
         $execution = $xml.SelectSingleNode("//*[local-name()='requestedExecutionLevel']")
         $dpi = $xml.SelectSingleNode("//*[local-name()='dpiAwareness']")
         if ($null -eq $execution -or $execution.GetAttribute('level') -cne 'asInvoker' -or
@@ -101,6 +115,9 @@ $images = foreach ($entry in @(@('cli', $CliExe), @('gui', $GuiExe))) {
         pe = $pe
         cfgFlags = $cfgFlags.Groups[1].Value
         version = $version
+        fixedFileVersion = $fixedFile
+        fixedProductVersion = $fixedProduct
+        manifestVersion = $identity.GetAttribute('version')
         internalName = $versionInfo.InternalName
         originalFilename = $versionInfo.OriginalFilename
         executionLevel = $execution.GetAttribute('level')

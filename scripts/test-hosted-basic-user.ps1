@@ -9,15 +9,14 @@ param([switch]$Worker)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-# A single child commit can finish the interrupted standard-user suite on
-# the exact unsigned packages from this parent. Never rebuild either EXE.
-$base = 'c5e393526fbc2bbfbd2db3f3b2a7c1bb64916aba'
-$packageRun = '52180518873'
+# Only a single push from this parent can test the current native build.
+# Neither the controller nor its worker rebuilds the application.
+$base = '9108abd0b8c5a09d974db8cbf72a5b322e78f8d1'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:MR_HOST_TYPE -cne 'github-hosted' -or
     $env:MR_STANDARD_USER_TEST -cne 'once' -or $env:GITHUB_REPOSITORY -cne 'MrRazull/memreduct' -or
     $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_RUN_ATTEMPT -cne '1' -or
     $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$' -or $env:GITHUB_SHA -ceq $base -or
-    $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]+$' -or $env:GITHUB_RUN_ID -ceq $packageRun -or
+    $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]+$' -or
     $env:MR_PUSH_BASE -cne $base -or $env:RUNNER_OS -cne 'Windows' -or
     $env:RUNNER_ARCH -cnotin 'X64','ARM64' -or $env:RUNNER_ARCH -ine $env:MR_ARCH -or
     $env:RUNNER_ARCH -ine [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -or
@@ -25,22 +24,11 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:MR_HOST_TYPE -cne '
     $env:GITHUB_REF -cne 'refs/heads/codex/rust-windows-preview') {
     throw 'Only supported on GitHub-hosted Windows runners'
 }
-$expected = @{
-    x64 = @{
-        app='75944b37abdf5761c83e5c6621069d1812ce9440298809df79bf835d379fab33'
-        source='2a089c3098c3b3ff59c92fe85f222c9d16c73bc403afa5a9698685e68ce05885'
-        pe='2c2be938d61d503baa8656d26643fca34fa5f33992f277712dd87a41e6230663'
-    }
-    arm64 = @{
-        app='83be42f98e7275ec60b782deb492fc99d02c9163918876a6a6c1bbb6b2466973'
-        source='88de1999d1c0eae7b6cb524f15710b873bea1a1e17cda2fc480a795da35e066e'
-        pe='54b27f23a45b5d90d7fbbd891c560096fe0b156d9c64c994766371487d7b93ed'
-    }
-}[$env:MR_ARCH]
-if ($env:MR_SOURCE_SHA -ine $expected.source -or
-    ($Worker -and $env:MR_APP_SHA -ine $expected.app) -or
-    (!$Worker -and ($env:MR_PACKAGE_SHA -ine $expected.app -or $env:MR_PE_SHA -ine $expected.pe))) {
-    throw 'Only the original application, source and PE evidence are authorized'
+# Pins come from independent native, approval and reference step outputs.
+# Pass only verified hashes and staged names to the one-use worker.
+$required = if ($Worker) { $env:MR_APP_SHA,$env:MR_MSI_SHA } else { $env:MR_PACKAGE_SHA,$env:MR_PE_SHA }
+foreach ($digest in @($env:MR_SOURCE_SHA,$env:MR_CLI_SHA,$env:MR_GUI_SHA,$env:MR_REFERENCE_SHA) + $required) {
+    if ($digest -notmatch '\A[a-f0-9]{64}\z') { throw 'Missing or invalid hosted build pin' }
 }
 . (Join-Path $PSScriptRoot 'memreduct-paths.ps1')
 $root = Get-MrCanonicalPath $env:RUNNER_TEMP
@@ -80,7 +68,7 @@ foreach ($file in $locales,$uia,$result,"$result.tmp") {
 if ($Worker) {
     $report = [ordered]@{
         schema='memreduct-hosted-standard/1'; stage='token'; passed=$false
-        packageCommit=$base; packageRun=$packageRun; testCommit=$env:GITHUB_SHA; testRun=$env:GITHUB_RUN_ID
+        packageCommit=$env:GITHUB_SHA; packageRun=$env:GITHUB_RUN_ID; testCommit=$env:GITHUB_SHA; testRun=$env:GITHUB_RUN_ID
         os=[string][Runtime.InteropServices.RuntimeInformation]::OSArchitecture
         elevated=$null; administrator=$null; system=$null; expectedIdentity=$false
         suites=@()
@@ -105,11 +93,11 @@ if ($Worker) {
         $workerApp = Join-Path $package $env:MR_APP_ZIP
         if ((Get-MrCanonicalPath $workerApp) -ine $workerApp -or
             (Split-Path -Parent $workerApp) -ine $package -or $workerApp -cnotmatch '\.zip$' -or
-            (Get-FileHash -LiteralPath $workerApp).Hash -ine $expected.app -or
-            (Get-FileHash -LiteralPath ($workerApp -creplace '\.zip$','-source.zip')).Hash -ine $expected.source) {
+            (Get-FileHash -LiteralPath $workerApp).Hash -ine $env:MR_APP_SHA -or
+            (Get-FileHash -LiteralPath ($workerApp -creplace '\.zip$','-source.zip')).Hash -ine $env:MR_SOURCE_SHA) {
             throw 'Unexpected standard-user application or sources'
         }
-        $localeArgs = @{ Exe=$gui; ReportPath=$locales; PackagePath=$workerApp; Commit=$base }
+        $localeArgs = @{ Exe=$gui; ReportPath=$locales; PackagePath=$workerApp; Commit=$env:GITHUB_SHA }
         & (Join-Path $PSScriptRoot 'test-rust-desktop-locales.ps1') @localeArgs
         $report.stage = 'uia'
         & (Join-Path $PSScriptRoot 'test-rust-uia-isolated.ps1') -Exe $gui -ReportPath $uia
@@ -185,16 +173,13 @@ if ($LASTEXITCODE -or $head -cne $env:GITHUB_SHA -or $push.after -cne $head -or 
 . "$PSScriptRoot/rust-preview-artifacts.ps1"
 $checkout = Split-Path -Parent $PSScriptRoot
 $sourceSet = @(Get-MrRustSources $checkout)
-if ((Get-MrSourceHash $sourceSet) -cne 'e54a0fe69dad9e0c77afbb23ab51e26a7fffbd6123940fac0e9c84eaa4434995') {
-    throw 'The preview source inventory must still match the original package'
-}
 $zip = @(Get-ChildItem -LiteralPath $package -File -Filter '*.zip' | Where-Object Name -NotLike '*-source.zip')
 if ($zip.Count -ne 1) {throw 'Expected one native preview archive'}
 $app = $zip[0]
 $source = Get-Item -LiteralPath ($app.FullName -creplace '\.zip$','-source.zip')
 $arch = $env:RUNNER_ARCH.ToLowerInvariant()
 $checkPins = @{
-    Architecture=$arch; Commit=$base; BuildDirectory=Join-Path $root 'memreduct-rs-build'
+    Architecture=$arch; Commit=$head; BuildDirectory=Join-Path $root 'memreduct-rs-build'
     PackageDirectory=$package; PackageSha256=$env:MR_PACKAGE_SHA; SourceSha256=$env:MR_SOURCE_SHA
     PeSha256=$env:MR_PE_SHA
 }
@@ -207,7 +192,9 @@ $pins = @{
     SourceSha256=$env:MR_SOURCE_SHA
 }
 $built = & "$PSScriptRoot/package-rust-msi.ps1" @pins -OutputDirectory "$root/native-msi" -PassThru
-if (!$built.msiSha256 -or $built.gitDirty -or $built.gitHead -cne $base) {throw 'Unexpected MSI source'}
+if ($built.msiSha256 -notmatch '\A[a-f0-9]{64}\z' -or $built.gitDirty -or $built.gitHead -cne $head -or
+    $built.sourceInventorySha256 -cne (Get-MrSourceHash $sourceSet) -or $built.packageSha256 -ine $verified.PackageSha256 -or
+    $built.sourceSha256 -ine $verified.SourceSha256) { throw 'MSI source or package differs from the native checkout' }
 $msi = Get-Item -LiteralPath $built.msiPath
 # Smoke needs the same Windows identity as the taskbar. The standard desktop,
 # UIA, CLI and per-user MSI probes use the separate account below.
@@ -320,7 +307,7 @@ $check = Get-Content -Raw -LiteralPath $receipt | ConvertFrom-Json
 Write-Host ($check | Select-Object os,elevated,administrator,system,expectedIdentity,stage,suites,passed |
     ConvertTo-Json -Depth 4 -Compress)
 if ($exitCode -or !$check.passed -or !$check.expectedIdentity -or $check.stage -cne 'finished' -or $check.elevated -ne $false -or
-    $check.packageCommit -cne $base -or $check.packageRun -cne $packageRun -or
+    $check.packageCommit -cne $head -or $check.packageRun -cne $env:GITHUB_RUN_ID -or
     $check.testCommit -cne $head -or $check.testRun -cne $env:GITHUB_RUN_ID -or
     $check.system -ne $false -or $check.administrator -ne $false -or $check.suites.Count -ne 2 -or
     $check.guiSha256 -ine (Get-FileHash -LiteralPath $gui).Hash -or
@@ -341,7 +328,8 @@ if ($install.policyRejected) {
         $install.stage -cne 'policyRejected' -or !$install.standardUser -or $install.exit_i -ne 1625 -or
         $install.passed -or $install.installed -or $install.removed -or $install.statuses.Count -or $null -ne $install.guiLaunch -or
         !$install.registrationAbsent -or !$install.directoryAbsent -or !$install.shortcutRemoved -or
-        $install.msiSha256 -ine $built.msiSha256 -or $install.gitHead -cne $base) {
+        $install.msiSha256 -ine $built.msiSha256 -or $install.gitHead -cne $head -or
+        $install.packageSha256 -ine $pins.PackageSha256 -or $install.sourceSha256 -ine $pins.SourceSha256) {
         throw 'Unexpected MSI policy rejection'
     }
     Write-Host 'Server 2022 refused unmanaged installation (1625). Testing the original disposable owner separately.'
@@ -360,7 +348,11 @@ if (!$install.passed -or !$install.installed -or !$install.removed -or $install.
     @($install.statuses | Where-Object { $_.exitCode -ne 0 -or $_.elevated -ne $install.elevated }).Count -or
     $install.exit_menu_i -ne 1603 -or
     $install.exit_profile_i -ne 0 -or $install.exit_profile_x -ne 0 -or $install.exit_occupied_i -ne 1603 -or
-    $install.profileSha256 -notmatch '^[a-f0-9]{64}$' -or $install.gitHead -cne $base -or
+    !$install.upgraded -or !$install.previousProductRemoved -or !$install.downgradeRejected -or
+    !$install.downgradeReasonVerified -or !$install.userFilesPreserved -or !$install.reinstallPreserved -or
+    $install.exit_previous_i -ne 0 -or $install.exit_upgrade_i -ne 0 -or $install.exit_downgrade_i -ne 1603 -or
+    $install.exit_upgrade_x -ne 0 -or $install.exit_reinstall_i -ne 0 -or $install.exit_reinstall_x -ne 0 -or
+    $install.profileSha256 -notmatch '^[a-f0-9]{64}$' -or $install.gitHead -cne $head -or
     $install.architecture -ine $arch -or $install.statuses.Count -ne 2 -or $install.msiSha256 -ine $built.msiSha256 -or
     $install.packageSha256 -ine $pins.PackageSha256 -or $install.sourceSha256 -ine $pins.SourceSha256) {
     throw 'Missing MSI installation, status or removal evidence'
@@ -374,9 +366,10 @@ if (!$opened.passed -or $opened.pid -le 0 -or !$opened.imageVerified -or !$opene
     throw 'Incomplete installed GUI launch, settings, exit or preservation check'
 }
 Write-Host "PASS installed GUI, main window, F2, five settings tabs and normal exit (elevated=$($opened.elevated))"
+Write-Host "PASS MSI upgrade from synthetic $($install.previousVersion) to $($built.version), downgrade blocked, user files survived removal and reinstall"
 $msiSource = & "$PSScriptRoot/export-rust-msi-source.ps1" @pins -MsiPath $msi.FullName -MsiSha256 $built.msiSha256 -OutputDirectory $package -PassThru
 if (!$msiSource.reproduced -or $msiSource.rebuiltSha256 -ine $built.msiSha256 -or
-    $msiSource.gitHead -cne $base -or $msiSource.architecture -ine $arch -or
+    $msiSource.gitHead -cne $head -or $msiSource.architecture -ine $arch -or
     $msiSource.packageSha256 -ine $pins.PackageSha256 -or $msiSource.sourceSha256 -ine $pins.SourceSha256 -or
     $msiSource.msiSha256 -ine $built.msiSha256 -or $msiSource.sourcePath -notlike '*-msi-source.zip' -or
     $msiSource.sha256 -ine (Get-FileHash -LiteralPath $msiSource.sourcePath).Hash) {

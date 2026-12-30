@@ -515,6 +515,7 @@ function Assert-PreviewPreflight {
     } finally { if ($null -ne $mutex) { $mutex.Dispose() } }
 }
 $exePath = Get-MrCanonicalPath $Exe
+$testedVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($exePath).ProductVersion
 if (($Plan -or $Diagnostics) -and (!(Test-MrChildPath $exePath $temp) -or
     (Split-Path -Leaf $exePath) -ine 'memreduct-rs-gui.exe')) { throw 'Expected a TEMP preview for this isolated test' }
 $testExe = Join-Path $root 'memreduct-rs-gui.exe'
@@ -883,14 +884,14 @@ function Test-PlanDialog([string]$Language, [string]$Prefix, [string]$Mask, [str
         ![PreviewInput]::OnDesktop($button, $process.Id, $ExpectedDesktop)) {
         throw 'Expected an ordinary preview process on the private test desktop'
     }
-    Assert-Equal ([PreviewInput]::Text($main, $process.Id)) 'Mem Reduct (Rust Preview)' 'Main caption'
+    Assert-Equal ([PreviewInput]::Text($main, $process.Id)) "Mem Reduct $testedVersion" 'Main caption'
     [MemReductDesktopTest]::Post($main, 0x111, 208, $process.Id)
     $dialog = Wait-For "$Prefix plan dialog" {
         $owned = [MemReductDesktopTest]::FindOwnedDialog($process.Id, $main)
         if ([MemReductDesktopTest]::IsWindowVisible($owned)) { $owned }
     }
     Assert-Equal ([PreviewInput]::OnDesktop($dialog, $process.Id, $ExpectedDesktop)) $true 'Plan desktop'
-    Assert-Equal ([PreviewInput]::Text($dialog, $process.Id)) 'Mem Reduct (Rust Preview)' 'Plan caption'
+    Assert-Equal ([PreviewInput]::Text($dialog, $process.Id)) "Mem Reduct $testedVersion" 'Plan caption'
     Assert-Equal ([MemReductDesktopTest]::GetDlgItem($dialog, 100)) ([IntPtr]::Zero) 'No native cleanup action'
     $focus = Wait-For "$Prefix plan focus" {
         $focused = [PreviewInput]::Focus($dialog, $process.Id)

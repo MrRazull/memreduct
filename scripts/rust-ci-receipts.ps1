@@ -80,7 +80,9 @@ function Get-MrMsiOutcome($receipt, [string]$Architecture, [bool]$Owner) {
     }
     # These exercises run only after the first successful install and removal.
     foreach ($flag in 'profilePreserved','occupiedRejected','fixtureRemoved','shortcutVerified',
-        'foreignShortcutPreserved','markersVerified','occupiedReasonVerified','menuReasonVerified') {
+        'foreignShortcutPreserved','markersVerified','occupiedReasonVerified','menuReasonVerified',
+        'upgraded','downgradeRejected','downgradeReasonVerified',
+        'reinstallPreserved','userFilesPreserved','previousProductRemoved') {
         if ($receipt[$flag] -isnot [bool] -or $receipt[$flag] -eq $receipt.policyRejected) { return 'FAIL' }
     }
     if ($receipt.policyRejected) {
@@ -99,10 +101,11 @@ function Get-MrMsiOutcome($receipt, [string]$Architecture, [bool]$Owner) {
         $receipt.guiLaunch['imageSha256'] -isnot [string] -or $receipt.guiLaunch.imageSha256 -notmatch '\A[0-9a-f]{64}\z') {
         return 'FAIL'
     }
-    foreach ($key in 'exit_i','exit_x','exit_profile_i','exit_profile_x') {
+    foreach ($key in 'exit_i','exit_x','exit_profile_i','exit_profile_x','exit_previous_i','exit_upgrade_i',
+        'exit_upgrade_x','exit_reinstall_i','exit_reinstall_x') {
         if (!(Test-MrReceiptInteger $receipt[$key] 0)) { return 'FAIL' }
     }
-    foreach ($key in 'exit_occupied_i','exit_menu_i') {
+    foreach ($key in 'exit_occupied_i','exit_menu_i','exit_downgrade_i') {
         if (!(Test-MrReceiptInteger $receipt[$key] 1603)) { return 'FAIL' }
     }
     $binaries = [Collections.Generic.HashSet[string]]::new([string[]]@('memreduct-rs.exe','memreduct-rs-gui.exe'))

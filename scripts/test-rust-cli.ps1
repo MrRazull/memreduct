@@ -649,7 +649,7 @@ else {
         [IO.File]::WriteAllText($pilotIni, "[memreduct]`r`nReductMask2=0x181`r`n", [Text.Encoding]::Unicode)
         [IO.File]::WriteAllText($previewIni, "[memreduct]`r`nReductMask2=0x182`r`n", [Text.Encoding]::Unicode)
         $iniBefore = (Get-FileHash -LiteralPath $pilotIni, $previewIni).Hash -join ','
-        $isDesktopExe = $helpResult.Stdout -match 'Mem Reduct \(Rust Preview\)'
+        $isDesktopExe = $helpResult.Stdout.Contains('memreduct-rs-gui.exe')
         $configuredMask = if ($isDesktopExe) { 0x182 } else { 0x181 }
         $firstRegion = if ($isDesktopExe) { 'systemFileCache' } else { 'workingSet' }
         $result = Invoke-MrCaptured -FilePath $planExe -Arguments @('/PoRtAbLe', '-clean', '--dry-run', '--json') -TimeoutMilliseconds $TimeoutMs

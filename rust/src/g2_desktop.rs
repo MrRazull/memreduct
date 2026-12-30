@@ -394,7 +394,7 @@ pub fn allow_elevated_messages(window: Hwnd, taskbar_created: u32) -> io::Result
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Invalid preview window or TaskbarCreated message",
+            "Invalid Mem Reduct window or TaskbarCreated message",
         ));
     }
     let mut first_error = None;
@@ -944,7 +944,7 @@ pub fn set_autostart_from_user_action(enabled: bool, portable: bool) -> io::Resu
     if enabled && command.len() > MAX_RUN_COMMAND_CHARS + 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Preview command exceeds the HKCU Run length limit",
+            "Mem Reduct command exceeds the HKCU Run length limit",
         ));
     }
     let Some(key) = RunKey::open(KEY_QUERY_VALUE | KEY_SET_VALUE, enabled)? else {
@@ -955,7 +955,7 @@ pub fn set_autostart_from_user_action(enabled: bool, portable: bool) -> io::Resu
         (_, AutostartState::OwnershipConflict) => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "The preview Run value contains a different command",
+                "The Mem Reduct Run value contains a different command",
             ));
         }
         (true, AutostartState::Disabled) => {

@@ -1,4 +1,4 @@
-//! Build script for the Rust preview executables.
+//! Build script for the Mem Reduct executables.
 //!
 //! Compiles the adapted resource script under `resources/` with the Windows
 //! SDK resource compiler (`rc.exe`) and passes the resulting `.res` file to
@@ -12,10 +12,14 @@
 //! `PATH` (as prepared by `scripts/rust-env.ps1`).
 
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 fn main() {
+    println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=resources/resource.rc");
     println!("cargo:rerun-if-changed=resources/resource.h");
@@ -24,6 +28,18 @@ fn main() {
     println!("cargo:rerun-if-changed=resources/res/100.ico");
     println!("cargo:rerun-if-changed=resources/res/manifest.xml");
     println!("cargo:rerun-if-env-changed=RC");
+
+    // Windows Installer compares three fields (8, 8 and 16 bits). PE and
+    // assembly versions append a zero revision. Reject versions that would
+    // sort differently or collapse into the same installer identity.
+    let mut fields = VERSION.split('.');
+    assert!(
+        fields.next().is_some_and(|s| s.parse::<u8>().is_ok())
+            && fields.next().is_some_and(|s| s.parse::<u8>().is_ok())
+            && fields.next().is_some_and(|s| s.parse::<u16>().is_ok())
+            && fields.next().is_none(),
+        "expected an MSI-compatible MAJOR.MINOR.PATCH (max 255.255.65535), got {VERSION}"
+    );
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
@@ -49,33 +65,43 @@ fn main() {
 
     let pointer_width = env::var("CARGO_CFG_TARGET_POINTER_WIDTH").unwrap_or_default();
     let win_define = if pointer_width == "64" { "_WIN64" } else { "_WIN32" };
-    let cli = out_dir.join("memreduct-rs.res");
-    compile_resources(&rc, &resources_dir, &cli, win_define, false);
-    println!("cargo:rustc-link-arg-bin=memreduct-rs={}", cli.display());
+    compile_resources(&rc, &resources_dir, &out_dir, win_define, "memreduct-rs");
     if env::var_os("CARGO_FEATURE_GUI").is_some() {
-        let gui = out_dir.join("memreduct-rs-gui.res");
-        compile_resources(&rc, &resources_dir, &gui, win_define, true);
-        println!("cargo:rustc-link-arg-bin=memreduct-rs-gui={}", gui.display());
+        compile_resources(&rc, &resources_dir, &out_dir, win_define, "memreduct-rs-gui");
     }
 }
 
 fn compile_resources(
     rc: &std::path::Path,
     resources_dir: &std::path::Path,
-    resource_file: &std::path::Path,
+    out_dir: &std::path::Path,
     win_define: &str,
-    gui: bool,
+    binary: &str,
 ) {
+    // Keep generated inputs separate for each binary and out of the source tree.
+    let generated = out_dir.join(binary);
+    fs::create_dir_all(&generated).expect("create resource output directory");
+    let header = format!(
+        "#define APP_NAME_SHORT L\"{binary}\"\n\
+         #define APP_VERSION L\"{VERSION}\"\n\
+         #define APP_VERSION_RES {},0\n",
+        VERSION.replace('.', ",")
+    );
+    fs::write(generated.join("cargo-version.h"), header).expect("write Cargo version header");
+    let manifest = include_str!("resources/res/manifest.xml")
+        .replace("@BINARY@", binary)
+        .replace("@VERSION@", VERSION);
+    fs::write(generated.join("cargo.manifest"), manifest).expect("write application manifest");
+
+    let resource_file = out_dir.join(format!("{binary}.res"));
     let mut command = Command::new(rc);
     command.current_dir(resources_dir);
     command.arg("/nologo");
-    command.arg("/fo").arg(resource_file);
+    command.arg("/fo").arg(&resource_file);
     command.arg("/d").arg("_UNICODE");
     command.arg("/d").arg("UNICODE");
     command.arg("/d").arg(win_define);
-    if gui {
-        command.arg("/d").arg("MEMREDUCT_GUI");
-    }
+    command.arg("/i").arg(&generated);
     command.arg("/i").arg(resources_dir);
     command.arg(resources_dir.join("resource.rc"));
 
@@ -114,6 +140,7 @@ fn compile_resources(
             resource_file.display()
         );
     }
+    println!("cargo:rustc-link-arg-bin={binary}={}", resource_file.display());
 }
 
 /// Return the resource compiler to invoke: `RC` if it names an existing file,

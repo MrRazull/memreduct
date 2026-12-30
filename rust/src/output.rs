@@ -43,8 +43,7 @@
 //!
 //! # Deliberate pilot differences from C (recorded in reports/g1-output.md)
 //!
-//! * the program version is the Cargo package version
-//!   (`3.5.3-preview.1`), not the C `APP_VERSION` (`3.5.3`);
+//! * the program version comes from Cargo.toml;
 //! * help and usage name the pilot binary `memreduct-rs.exe`, not
 //!   `memreduct.exe`;
 //! * `StrFormatByteSizeEx` (locale-dependent, called by C for the released
@@ -142,8 +141,8 @@ pub const EXIT_ELEVATION_REQUIRED: u8 = ExitCode::ElevationRequired.code();
 pub const PROGRAM_NAME: &str = "Mem Reduct";
 /// File name of the separate G1 pilot binary (Cargo `[[bin]] name`).
 pub const BIN_NAME: &str = "memreduct-rs.exe";
-/// Package version from Cargo (C uses `APP_VERSION` = `3.5.3`).
-pub const PROGRAM_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Package version from Cargo.
+pub const PROGRAM_VERSION: &str = crate::VERSION;
 
 /// Help text for the pilot (`--help`), modelled on `g_cli_help` in
 /// `src/main.c`.
@@ -288,7 +287,7 @@ pub fn clean_lock_problem_output(problem: CleanupLockProblem, style: OutputStyle
 pub fn clean_profile_unavailable_output(style: OutputStyle) -> Rendered {
     clean_refusal_output(
         "cleanup_profile_unavailable",
-        "Cleanup skipped: the preview profile could not be resolved or read.",
+        "Cleanup skipped: the Rust profile could not be resolved or read.",
         style,
     )
 }
@@ -848,7 +847,7 @@ pub fn cleanup_plan_profile_unavailable_output(json: bool) -> Rendered {
     let (stream, text) = if json {
         (Stream::Stdout, "{\"command\":\"clean-plan\",\"dryRun\":true,\"error\":\"cleanup_profile_unavailable\"}\r\n")
     } else {
-        (Stream::Stderr, "Error: could not read the preview profile for the candidate cleanup plan.\r\n")
+        (Stream::Stderr, "Error: could not read the Rust profile for the candidate cleanup plan.\r\n")
     };
     rendered(stream, text.to_owned(), ExitCode::Failure)
 }
@@ -1893,9 +1892,9 @@ mod tests {
     #[test]
     fn help_version_and_usage_texts_are_exact() {
         assert_eq!(PROGRAM_VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(version_text(), "Mem Reduct 3.5.3-preview.1\r\n");
+        assert_eq!(version_text(), format!("Mem Reduct {PROGRAM_VERSION}\r\n"));
 
-        let expected_help = "Mem Reduct 3.5.3-preview.1\r\nUsage: memreduct-rs.exe [command] [options]\r\n\r\nCommands:\r\n  -clean, --clean             Clean the regions configured for cleanup.\r\n  -clean:full, --clean:full   Clean all supported regions.\r\n  -status, --status           Show physical memory usage.\r\n  -help, --help, /?           Show this help.\r\n  -version, --version         Show the version.\r\n\r\nOptions:\r\n  --json                      Write one JSON object (status and clean).\r\n  -q, --quiet                 Suppress success output (clean only).\r\n\r\nExit codes:\r\n  0  success\r\n  1  cleanup failed or internal error\r\n  2  invalid command line\r\n  3  administrator privileges are required\r\n\r\nCommand-line cleanup never prompts for elevation and never starts the GUI.\r\n";
+        let expected_help = format!("Mem Reduct {PROGRAM_VERSION}\r\nUsage: memreduct-rs.exe [command] [options]\r\n\r\nCommands:\r\n  -clean, --clean             Clean the regions configured for cleanup.\r\n  -clean:full, --clean:full   Clean all supported regions.\r\n  -status, --status           Show physical memory usage.\r\n  -help, --help, /?           Show this help.\r\n  -version, --version         Show the version.\r\n\r\nOptions:\r\n  --json                      Write one JSON object (status and clean).\r\n  -q, --quiet                 Suppress success output (clean only).\r\n\r\nExit codes:\r\n  0  success\r\n  1  cleanup failed or internal error\r\n  2  invalid command line\r\n  3  administrator privileges are required\r\n\r\nCommand-line cleanup never prompts for elevation and never starts the GUI.\r\n");
         let expected_help = expected_help.replace(
             "\r\nExit codes:\r\n",
             concat!(
@@ -1918,7 +1917,7 @@ mod tests {
         // The same layout supports an explicit version and executable name.
         let c_help = help_text_for("3.5.3", "memreduct.exe");
         assert!(c_help.starts_with("Mem Reduct 3.5.3\r\nUsage: memreduct.exe [command] [options]\r\n"));
-        assert_eq!(c_help.replace("3.5.3", "3.5.3-preview.1").replace("memreduct.exe", "memreduct-rs.exe"), expected_help);
+        assert_eq!(c_help.replace("3.5.3", PROGRAM_VERSION).replace("memreduct.exe", "memreduct-rs.exe"), expected_help);
         assert_eq!(version_text_for("3.5.3"), "Mem Reduct 3.5.3\r\n");
         assert_eq!(usage_error_text_for("memreduct.exe"),
             "Error: invalid command line.\r\nRun memreduct.exe --help for usage.\r\n");

@@ -1,11 +1,11 @@
-// Mem Reduct — resource script for the Rust G1 CLI preview.
+// Mem Reduct — resource script for the Rust CLI and GUI.
 //
 // Adapted from src/resource.rc. This minimal copy embeds only:
 //   * IDI_MAIN (100) ICON from res\100.ico
-//   * resource 1 RT_MANIFEST from res\manifest.xml (asInvoker)
+//   * resource 1 RT_MANIFEST generated from res\manifest.xml (asInvoker)
 //   * resource 1 VERSIONINFO (the same field layout as the C build)
 // Accelerators, menus, dialogs and the string table of the C build are not
-// embedded in the CLI pilot. See reports/g1-resources.md.
+// embedded in the Rust executables.
 //
 // Copyright (c) 2011-2026 Henry++
 
@@ -25,7 +25,7 @@ IDI_MAIN		ICON		"res\\100.ico"
 //
 // Manifest resource
 //
-1			RT_MANIFEST		"res\\manifest.xml"
+1			RT_MANIFEST		"cargo.manifest"
 
 //
 // Version Information resources
@@ -36,15 +36,15 @@ PRODUCTVERSION	APP_VERSION_RES
 FILEOS			VOS__WINDOWS32
 FILETYPE		VFT_APP
 FILESUBTYPE		VFT2_UNKNOWN
-FILEFLAGSMASK	0x00000000
-FILEFLAGS		VS_FF_PATCHED | VS_FF_PRERELEASE
+FILEFLAGSMASK	VS_FFI_FILEFLAGSMASK
+FILEFLAGS		0x00000000
 {
 	BLOCK "StringFileInfo"
 	{
 		BLOCK "040904E4"
 		{
 			VALUE "Comments", APP_COMMENT
-			VALUE "CompanyName", APP_AUTHOR
+			VALUE "CompanyName", APP_COMPANY
 			VALUE "FileDescription", APP_NAME
 			VALUE "FileVersion", APP_VERSION
 			VALUE "InternalName", APP_NAME_SHORT

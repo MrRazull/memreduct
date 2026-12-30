@@ -6,7 +6,7 @@ param([switch]$Worker)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$base = '3e5e4c12706c7a35d015f6cdc598e1536a035772'
+$base = '9108abd0b8c5a09d974db8cbf72a5b322e78f8d1'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:MR_HOST_TYPE -cne 'github-hosted' -or
     $env:MR_PUSH_BASE -cne $base -or $env:RUNNER_ARCH -ine $env:MR_ARCH -or
     $env:MR_STANDARD_USER_TEST -cne 'once' -or $env:GITHUB_REPOSITORY -cne 'MrRazull/memreduct' -or

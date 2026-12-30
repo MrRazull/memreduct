@@ -1,3 +1,15 @@
+## v3.6.0 · Mem Reduct Rust · 30 December 2026
+
+First public Rust release of the [MrRazull fork](https://github.com/MrRazull/memreduct/releases/tag/v3.6.0).
+
+- Native Windows x64 and ARM64 desktop and command-line applications.
+- Per-user Windows Installer with a Start menu shortcut, repair, upgrades, downgrade prevention and profile preservation.
+- Portable ZIP with an isolated settings file, optional diagnostics, a tray icon, settings and a read-only cleanup plan.
+- Direct manual cleanup with progress and a result summary. Fewer allocations when updating the tray and loading languages.
+- Shared version across the app, file properties, MSI and release downloads. Binaries are unsigned.
+
+Earlier entries below describe the upstream C project.
+
 v3.5.2 (1 April 2025)
 
 \- added modified file cache clean

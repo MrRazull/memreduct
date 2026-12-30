@@ -1,4 +1,4 @@
-//! CLI dispatch shared by the standalone pilot and the desktop preview.
+//! CLI dispatch shared by the command-line and desktop applications.
 //!
 //! The binary is deliberately thin: `cli` parses the command line, the
 //! pure modules decide what to do, `win` is the only FFI layer and `output`
@@ -57,14 +57,12 @@ fn emit(rendered: &Rendered) -> ExitCode {
     output::emit(rendered, &mut stdout, &mut stderr)
 }
 
-/// The G1 pilot is CLI-only. An empty command line would start the C GUI,
-/// so the Rust pilot must say so explicitly instead of pretending to be a
-/// successful command.
+/// Point an interactive user to the desktop binary without running a command.
 fn gui_not_available_output() -> Rendered {
     Rendered {
         stream: Some(Stream::Stderr),
         text: format!(
-            "{} {}: the native GUI is not part of the G1 CLI pilot. Run {} --help for commands.\r\n",
+            "{} {}: open memreduct-rs-gui.exe for the desktop app. Run {} --help for commands.\r\n",
             output::PROGRAM_NAME,
             output::PROGRAM_VERSION,
             output::BIN_NAME

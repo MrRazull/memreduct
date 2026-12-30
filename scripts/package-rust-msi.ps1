@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-    Build or verify a per-user, unsigned Rust preview MSI. No installation.
+    Build or verify a per-user, unsigned Rust MSI. No installation.
 .DESCRIPTION
     Requires an application ZIP, its matching sibling -source.zip, and two
     independently supplied SHA-256 pins. -VerifyOnly also requires an MSI pin
@@ -86,6 +86,18 @@ function New-MrCabinet($Payload) {
     return Get-Item -LiteralPath (Join-Path $work 'payload.cab')
 }
 
+function Get-MrProductIcon {
+    # Bind the Installed apps icon to the same pinned source as the GUI.
+    $archive = [IO.Compression.ZipFile]::OpenRead($sourceZip)
+    try {
+        $icon = $archive.GetEntry('rust/resources/res/100.ico')
+        if (!$icon -or $icon.Length -lt 6 -or $icon.Length -gt 1MB) { throw 'Missing or invalid application icon' }
+        $path = Join-Path $work 'MemReduct.ico'
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($icon,$path)
+        return [IO.FileInfo]::new($path)
+    } finally { $archive.Dispose() }
+}
+
 function Write-MrDatabase([string]$Path) {
     $db = [MemReduct.Preview.Database]::new($Path,$true)
     try {
@@ -115,8 +127,18 @@ function Assert-MrDatabase([string]$Path) {
             if ($db.GetSummary($item.Key) -cne [string]$item.Value) { throw "Unexpected MSI summary item $($item.Key)" }
         }
         Assert-MrRows '_Tables' ($db.ReadRows('SELECT `Name` FROM `_Tables`')) $layout.tables.Keys
-        Assert-MrRows '_Streams' ($db.ReadRows('SELECT `Name` FROM `_Streams`')) @('payload.cab',([char]5+'SummaryInformation'))
+        Assert-MrRows '_Streams' ($db.ReadRows('SELECT `Name` FROM `_Streams`')) @('payload.cab','Icon.MemReduct.ico',([char]5+'SummaryInformation'))
         foreach ($name in $layout.tables.Keys) {
+            if ($name -ceq 'Icon') {
+                Assert-MrRows 'Icon' ($db.ReadRows('SELECT `Name` FROM `Icon`')) @('MemReduct.ico')
+                $iconData = [IO.MemoryStream]::new($db.ReadIcon())
+                try {
+                    if ((Get-FileHash -InputStream $iconData).Hash -ine (Get-MrSha256 $productIcon.FullName)) {
+                        throw 'MSI icon mismatch'
+                    }
+                } finally { $iconData.Dispose() }
+                continue
+            }
             Assert-MrRows $name ($db.ReadRows(('SELECT * FROM `{0}`' -f $name))) $layout.tables[$name].rows
         }
         $embedded = Join-Path $work 'embedded.cab'
@@ -154,26 +176,28 @@ try {
     $checks = @{ Architecture=$arch; Version=$version; PackagePath=$appZip; SourcePath=$sourceZip }
     if ((Get-Command $validator).Parameters.ContainsKey('AllowHistoricalSources')) { $checks.AllowHistoricalSources = $true }
     $manifest = & $validator -VerifyOnly -PassThru @checks
-    if ($manifest.schema -ne 2 -or $manifest.profileMode -cne 'isolated-portable' -or
+    if ($manifest.schema -ne 2 -or $manifest.kind -cne 'memreduct-rs-package' -or
+        $manifest.channel -cne 'release-unsigned' -or $manifest.profileMode -cne 'isolated-portable' -or
         $manifest.sourceArchive.name -cne (Split-Path -Leaf $sourceZip) -or
         $manifest.sourceArchive.sha256 -ine $SourceSha256 -or $manifest.gitHead -cnotmatch '^[a-f0-9]{40}$') {
-        throw 'Expected a matching schema-2 Rust preview, isolated profile and source provenance'
+        throw 'Expected a matching schema-2 Rust release, isolated profile and source provenance'
     }
     $null = New-Item -ItemType Directory -Path $work
     $layout = New-MrPreviewLayout $manifest $appHash ''
     $cab = New-MrCabinet $layout.payload
     $cabHash = Get-MrSha256 $cab.FullName
-    $layout = New-MrPreviewLayout $manifest $appHash $cabHash
+    $productIcon = Get-MrProductIcon
+    $layout = New-MrPreviewLayout $manifest $appHash $cabHash $productIcon
     $reference = Join-Path $work 'reference.msi'
     Write-MrDatabase $reference
     $digest = Get-MrSha256 $reference
-    if ($VerifyOnly -and $MsiSha256 -ine $digest) { throw 'MSI differs from reproducible unsigned preview' }
+    if ($VerifyOnly -and $MsiSha256 -ine $digest) { throw 'MSI differs from reproducible unsigned release' }
     if (!$VerifyOnly) { $msi = $reference }
     Assert-MrDatabase $msi
     if (!$VerifyOnly) {
         $null = New-Item -ItemType Directory -Path $output
         if ((Get-MrCanonicalPath $output) -cne $output) { throw 'OutputDirectory changed' }
-        $msi = Join-Path $output "memreduct-rs-preview-$version-$arch-unsigned.msi"
+        $msi = Join-Path $output "MemReduct-$version-$arch-unsigned.msi"
         [IO.File]::Copy($reference,$msi,$false)
         if ((Get-MrSha256 $msi) -cne $digest) { throw 'Published MSI differs from verified database' }
     }
@@ -187,7 +211,7 @@ try {
         files=@($manifest.files | Where-Object path -CLike 'app/*')
         signed=$false; productionReady=$false; autoUpdate=$false
     }
-    Write-Host "Verified unsigned $arch preview MSI $msi (SHA-256 $digest)"
+    Write-Host "Verified unsigned $arch MSI $msi (SHA-256 $digest)"
     if ($PassThru) { $receipt }
 } finally {
     foreach ($lock in $locks) { $lock.Dispose() }

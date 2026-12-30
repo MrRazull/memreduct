@@ -1,4 +1,4 @@
-name: Rust preview
+name: Rust Windows
 
 # Produces unsigned inspection artifacts on native Windows runners.
 on:
@@ -13,6 +13,7 @@ on:
       - 'LICENSE'
       - '.github/workflows/rust-preview.yml'
   push:
+    branches: ['**']
     paths:
       - 'rust/**'
       - 'tests/**'
@@ -43,7 +44,7 @@ jobs:
     env:
       # One initial attempt of one direct push. The approval script independently
       # checks the event, commit, native runner, existing token and artifact pins.
-      MR_REQUIRE_HOSTED: ${{ github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == '3e5e4c12706c7a35d015f6cdc598e1536a035772' && github.event.after == github.sha && github.event.forced == false }}
+      MR_REQUIRE_HOSTED: ${{ github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == '9108abd0b8c5a09d974db8cbf72a5b322e78f8d1' && github.event.after == github.sha && github.event.forced == false }}
       MR_ARCH: ${{ matrix.arch }}
       MR_PUSH_BASE: ${{ github.event.before }}
     steps:
@@ -259,7 +260,7 @@ jobs:
           ./scripts/build-hosted-reference.ps1 -Architecture $env:MR_ARCH
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "ReferenceSha256=$((Get-FileHash -LiteralPath (Join-Path $env:RUNNER_TEMP 'native-reference/reference.json')).Hash)" >> $env:GITHUB_OUTPUT
-      - name: Check desktop, C and Rust CLI, MSI installation and removal under a temporary standard user
+      - name: Check desktop, C and Rust CLI, MSI installation, upgrade and removal under a temporary standard user
         id: isolated
         if: steps.reference.outcome == 'success'
         shell: pwsh
@@ -276,6 +277,22 @@ jobs:
           MR_GUI_SHA: ${{ steps.approved.outputs.GuiSha256 }}
           MR_REFERENCE_SHA: ${{ steps.reference.outputs.ReferenceSha256 }}
         run: ./scripts/test-hosted-basic-user.ps1
+      - name: Check the install dialog and cancel before any system changes
+        id: setupDialog
+        if: steps.isolated.outcome == 'success'
+        shell: pwsh
+        timeout-minutes: 3
+        env:
+          MR_HOST_TYPE: ${{ runner.environment }}
+          MR_MSI_SHA: ${{ steps.isolated.outputs.MsiSha256 }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          . ./scripts/rust-preview-artifacts.ps1
+          $version = Get-MrRustVersion $env:GITHUB_WORKSPACE
+          $file = "MemReduct-$version-$env:MR_ARCH-unsigned.msi"
+          $msi = Join-Path $env:RUNNER_TEMP "memreduct-rs-preview-package/$file"
+          ./scripts/test-release-msi-ui.ps1 -Architecture $env:MR_ARCH -Version $version -Commit $env:GITHUB_SHA -MsiPath $msi -MsiSha256 $env:MR_MSI_SHA
       - name: Report executed checks and verify every required upload
         id: summary
         if: always() && steps.checkout.outcome == 'success'
@@ -300,7 +317,7 @@ jobs:
             reference = '${{ steps.reference.outcome }}'
             isolated = '${{ steps.isolated.outcome }}'
           }
-          "### Rust preview ${{ matrix.arch }} on ${{ matrix.runner }}" >> $env:GITHUB_STEP_SUMMARY
+          "### Mem Reduct Rust ${{ matrix.arch }} on ${{ matrix.runner }}" >> $env:GITHUB_STEP_SUMMARY
           "Commit ${{ github.sha }} · run ${{ github.run_id }} · attempt ${{ github.run_attempt }} · job ${{ github.job }}" >> $env:GITHUB_STEP_SUMMARY
           $package = Join-Path $env:RUNNER_TEMP 'memreduct-rs-preview-package'
           $hosted = $env:MR_REQUIRE_HOSTED -eq 'true'
@@ -404,7 +421,8 @@ jobs:
           if ($env:MR_REQUIRE_HOSTED -eq 'true') {
             $uploads += @{ name='cleanup'; state='${{ steps.liveUpload.outcome }}'; id=$env:MR_LIVE_ID; digest=$env:MR_LIVE_DIGEST }
           }
-          $valid = '${{ steps.summary.outcome }}' -eq 'success' -and '${{ steps.delivery.outcome }}' -eq 'success'
+          $expectedDialog = if ($env:MR_REQUIRE_HOSTED -eq 'true') { 'success' } else { 'skipped' }
+          $valid = '${{ steps.setupDialog.outcome }}' -eq $expectedDialog -and '${{ steps.summary.outcome }}' -eq 'success' -and '${{ steps.delivery.outcome }}' -eq 'success'
           foreach ($artifact in $uploads) {
             if ($artifact.state -ne 'success' -or $artifact.id -notmatch '^[1-9][0-9]*$' -or
                 $artifact.digest -notmatch '^(sha256:)?[0-9a-f]{64}$') {

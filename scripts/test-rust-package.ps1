@@ -177,7 +177,7 @@ try {
     }
     else {
         Invoke-Package -Arguments ($buildArgs + @('-OutputDirectory', $work))
-        $stage = @(Get-ChildItem -LiteralPath $work -Directory | Where-Object Name -like 'memreduct-rs-preview-*' | Sort-Object LastWriteTime | Select-Object -Last 1)[0].FullName
+        $stage = @(Get-ChildItem -LiteralPath $work -Directory | Where-Object Name -like 'MemReduct-*-portable' | Sort-Object LastWriteTime | Select-Object -Last 1)[0].FullName
         if ([string]::IsNullOrEmpty($stage)) { throw 'staging directory not found' }
     }
 
@@ -246,7 +246,7 @@ try {
         $candidate = Join-Path $work $case
         Copy-Item -LiteralPath $stage -Destination $candidate -Recurse
         switch ($case) {
-            'bad-readme' { Add-Content -LiteralPath (Join-Path $candidate 'README-PREVIEW.txt') -Value 'TAMPERED' }
+            'bad-readme' { Add-Content -LiteralPath (Join-Path $candidate 'README.txt') -Value 'TAMPERED' }
             'bad-manifest' { Add-Content -LiteralPath (Join-Path $candidate 'manifest.json') -Value ' ' }
             'bad-extra' { Set-Content -LiteralPath (Join-Path $candidate 'extra.txt') -Value 'extra' }
         }

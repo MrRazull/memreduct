@@ -2502,10 +2502,10 @@ pub fn set_foreground_window(hwnd: Hwnd) -> Result<(), Win32Error> {
     Ok(())
 }
 
-/// Opens the fixed upstream project URL in the default browser.
+/// Opens the Cargo package repository in the default browser.
 pub fn open_project_website(hwnd: Hwnd) -> Result<(), String> {
     const SW_SHOWNORMAL: i32 = 1;
-    let url = wide_with_nul("https://github.com/henrypp/memreduct");
+    let url = wide_with_nul(env!("CARGO_PKG_REPOSITORY"));
     // SAFETY: url is NUL-terminated and lives through the call; null optional
     // parameters select the default verb with no arguments or working directory.
     let result = unsafe {

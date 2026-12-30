@@ -74,9 +74,9 @@ function Get-MrDesktopResult($Locales, $Uia) {
 }
 
 try {
-    $base = "memreduct-rs-preview-$(Get-MrRustVersion (Split-Path -Parent $PSScriptRoot))-$Architecture"
+    $base = "MemReduct-$(Get-MrRustVersion (Split-Path -Parent $PSScriptRoot))-$Architecture"
     if ($checks.native -eq 'PASS') {
-        $app = Get-MrRequiredArtifact 'Application ZIP' "$base-*.zip"
+        $app = Get-MrRequiredArtifact 'Application ZIP' "$base-portable.zip"
         if ($app) { $null = Get-MrRequiredArtifact 'Matching source ZIP' "$($app.BaseName)-source.zip" }
         foreach ($name in 'pe-report.json','symbols/memreduct_rs.pdb','symbols/memreduct_rs_gui.pdb') {
             $null = Get-MrRequiredArtifact $name

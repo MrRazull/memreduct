@@ -39,10 +39,10 @@ function Test-MrPinnedText($Actual, [string]$Expected) {
 }
 
 $version = Get-MrRustVersion (Split-Path -Parent $PSScriptRoot)
-$base = "memreduct-rs-preview-$version-$Architecture"
+$base = "MemReduct-$version-$Architecture"
 $zips = @(Get-ChildItem -LiteralPath $PackageDirectory -File -Filter '*.zip')
 $apps = @($zips | Where-Object Name -NotLike '*-source.zip')
-if ($apps.Count -ne 1 -or $apps[0].Name -cnotlike "$base-*.zip" -or $zips.Count -ne (2 + [int]$Hosted.IsPresent)) {
+if ($apps.Count -ne 1 -or $apps[0].Name -cne "$base-portable.zip" -or $zips.Count -ne (2 + [int]$Hosted.IsPresent)) {
     throw 'Unexpected application or source ZIP set'
 }
 $app = $apps[0]
@@ -102,13 +102,12 @@ if (!$Hosted) {
     $recipe = Get-MrArtifactDigest "$base-msi-source.zip"
     $pins.MsiSha256 = $msi
     $pins.RecipeSha256 = $recipe
-    # Recheck uses a different test commit from the original application.
-    # Bind the OS build and independent reference to that same test session.
+    # Bind the OS build and independent reference to this release commit.
     $reference = Read-MrCiReceipt 'reference.json'
     $desktop = Read-MrCiReceipt 'desktop-basic.json'
     if (!(Test-MrPinnedText $reference.arch $Architecture) -or $reference.os -isnot [string] -or
         $reference.os -cnotmatch '\A10\.0\.([1-9][0-9]*)\.0\z' -or
-        $reference.commit -isnot [string] -or $reference.commit -cnotmatch '\A[0-9a-f]{40}\z' -or
+        !(Test-MrPinnedText $reference.commit $Commit) -or
         !(Test-MrPinnedText $desktop.testCommit $reference.commit) -or !(Test-MrPinnedText $desktop.packageCommit $Commit) -or
         !(Test-MrPinnedText $desktop.schema 'memreduct-hosted-standard/1') -or !(Test-MrPinnedText $desktop.stage 'finished') -or
         !(Test-MrPinnedText $desktop.os $Architecture) -or !(Test-MrPinnedText $desktop.cliSha256 $pins.cliSha256) -or
@@ -119,7 +118,7 @@ if (!$Hosted) {
     $osBuild = ([version]$reference.os).Build
     # Only the pure GUID calculation is needed here, never the installer.
     . "$PSScriptRoot/../packaging/rust-msi/Layout.ps1"
-    $product = Get-MrPreviewGuid "product-with-markers/$($manifest.architecture)/$($pins.PackageSha256)"
+    $product = Get-MrPreviewGuid "product/$($manifest.architecture)/$($manifest.version)/$($pins.PackageSha256)"
     $hasOwner = Test-Path -LiteralPath (Join-Path $PackageDirectory 'msi-owner.json')
     foreach ($name in $receipts) {
         $owner = $name -ceq 'msi-owner.json'

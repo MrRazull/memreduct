@@ -3,7 +3,7 @@
 .SYNOPSIS
     Export the exact application sources plus MSI authoring scripts.
 .DESCRIPTION
-    Verifies the pinned preview and MSI first. Uses the corresponding source
+    Verifies the pinned application ZIP and MSI first. Uses the corresponding source
     ZIP for application bytes, never the current working tree. Adds only the
     selected MSI build and test sources from this recipe. Checks executable
     scripts against the trusted checkout before rebuilding in a fresh pwsh.
@@ -67,15 +67,15 @@ foreach ($path in 'packaging/rust-msi/Database.cs','packaging/rust-msi/Layout.ps
 }
 
 $arch = $msi.architecture
-$baseName = "memreduct-rs-preview-$($msi.version)-$arch"
+$baseName = "MemReduct-$($msi.version)-$arch"
 $leaf = Split-Path -Leaf $app
-if ($leaf -cnotmatch '^[a-zA-Z0-9.-]+\.zip$') { throw 'Unexpected preview ZIP name' }
+if ($leaf -cnotmatch '^[a-zA-Z0-9.-]+\.zip$') { throw 'Unexpected application ZIP name' }
 $notes = @"
-Mem Reduct Rust Preview $($msi.version) for $arch
+Mem Reduct Rust $($msi.version) for $arch
 GPL-3.0-only. See LICENSE.
 
-This modified preview contains the Rust port and a separate per-user MSI.
-The per-user MSI recipe was added on 2026-12-26.
+This modified release contains the Rust port and a separate per-user MSI.
+The stable MSI recipe was updated on 2026-12-30.
 The application source comes from the matching source archive.
 Application commit $($msi.gitHead), dirty=$($msi.gitDirty).
 The MSI builder, layout and Windows Installer API wrapper are included here.
@@ -99,7 +99,7 @@ Run in a native developer shell with cargo, rustc, cl, link and rc.
 ./scripts/package-rust-preview.ps1 -Architecture $arch
 
 For a new build, use the new ZIP pair and its actual hashes in the MSI command.
-The MSI tool builds and verifies a local preview. It never installs or signs it.
+The MSI tool builds and verifies a local package. It never installs or signs it.
 "@
 $files.Add('README-MSI.txt',[Text.Encoding]::UTF8.GetBytes($notes.Replace("`r`n","`n")))
 [string[]]$names = $files.Keys

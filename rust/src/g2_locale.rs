@@ -818,7 +818,7 @@ impl PreviewText {
                 "Проверьте права в Windows и блокировку очистки.",
             ),
             CleanupUnavailable => (
-                "Cleanup is unavailable in this session. Check the preview profile and restart.",
+                "Cleanup is unavailable in this session. Check the profile and restart Mem Reduct.",
                 "Очистка недоступна. Проверьте профиль и перезапустите Mem Reduct.",
             ),
             CleanupMenuFailed => ("Cannot open the cleanup menu", "Не удалось открыть меню очистки"),
@@ -837,7 +837,7 @@ impl PreviewText {
                 "Достигнут предел 1 МиБ. Перенесите журнал диагностики",
             ),
             ElevationCancelled => ("The elevation request was cancelled.", "Запуск от имени администратора отменён."),
-            ElevationFailed => ("Cannot start an elevated preview", "Не удалось запустить Mem Reduct от имени администратора"),
+            ElevationFailed => ("Cannot start Mem Reduct as administrator", "Не удалось запустить Mem Reduct от имени администратора"),
             ManualStartFailed => ("Cannot start cleanup", "Не удалось запустить очистку."),
             AutoStartFailed => ("Cannot start automatic cleanup", "Не удалось запустить автоочистку."),
             ThreadStartFailed => ("The worker thread could not be created.", "Не удалось создать рабочий поток."),

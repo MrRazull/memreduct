@@ -54,7 +54,7 @@ $timeline = Read-MrCiObject (Join-Path $Directory 'timeline.json')
 $desktop = Read-MrCiObject (Join-Path $Directory 'desktop-diagnostics.json')
 Assert-MrLiveFields $timeline 'timeline' @{
     schema='memreduct-hosted-timeline/1'; stage='complete'; passed=$true; arch=$Architecture
-    commit=$Commit; parent='3e5e4c12706c7a35d015f6cdc598e1536a035772'; os=$verified.os
+    commit=$Commit; parent='9108abd0b8c5a09d974db8cbf72a5b322e78f8d1'; os=$verified.os
     runId=$RunId; attempt='1'; runner='github-hosted'; toolchain=[string]
     packageSha256=$PackageSha256; sourceSha256=$SourceSha256; peSha256=$PeSha256
     cleanupSha256=$verified.cleanupSha256; cliSha256=$verified.cli; guiSha256=$verified.gui

@@ -1,50 +1,55 @@
-<h1 align="center">Mem Reduct</h1>
+# Mem Reduct Rust
 
-<p align="center">
-	<a href="https://github.com/henrypp/memreduct/releases"><img src="https://img.shields.io/github/v/release/henrypp/memreduct?style=flat-square&include_prereleases&label=version" /></a>
-	<a href="https://github.com/henrypp/memreduct/releases"><img src="https://img.shields.io/github/downloads/henrypp/memreduct/total.svg?style=flat-square" /></a>
-	<a href="https://github.com/henrypp/memreduct/issues"><img src="https://img.shields.io/github/issues-raw/henrypp/memreduct.svg?style=flat-square&label=issues" /></a>
-	<a href="https://github.com/henrypp/memreduct/graphs/contributors"><img src="https://img.shields.io/github/contributors/henrypp/memreduct?style=flat-square" /></a>
-	<a href="https://github.com/henrypp/memreduct/blob/master/LICENSE"><img src="https://img.shields.io/github/license/henrypp/memreduct?style=flat-square" /></a>
-</p>
+[**Скачать для Windows**](https://github.com/MrRazull/memreduct/releases/latest) · [English](#english) · [История версий](CHANGELOG.md) · [Сборка](RELEASING.md)
 
--------
+Лёгкая утилита для наблюдения за оперативной памятью и ручной очистки в Windows. Показывает доступную память, использование файла подкачки, системный кэш и запас до лимита выделенной памяти. Программа работает в трее. Интернет для её работы не требуется.
 
-<p align="center">
-	<img src="/images/memreduct.png?cachefix" />
-</p>
+Это самостоятельная версия на Rust на основе [Mem Reduct от Henry++](https://github.com/henrypp/memreduct). Релизы этого репозитория выпускает команда форка.
 
-### Description:
-Lightweight real-time memory management application to monitor
-and clean system memory on your computer.
+## Установка
 
-The program used undocumented internal system features (Native API) to clear system cache (system working set, working set, standby page lists, modified page lists) with variable result ~10-50%. Application it is compatible with <s>Windows XP SP3</s> Windows 7 SP1 and higher operating systems.
+На [странице выпуска](https://github.com/MrRazull/memreduct/releases/latest) выберите формат и процессор. Тип системы указан в **Параметры → Система → О системе**. Для большинства компьютеров Intel и AMD подходит x64. Для Windows на Snapdragon выбирайте ARM64.
 
-You can download either the installer or portable version. For correct working you are require administrator rights.
+| Формат | Как запустить | Как обновить |
+|---|---|---|
+| Установщик · `setup.msi` | Откройте MSI, нажмите **Install**, затем найдите **Mem Reduct Rust** в «Пуске». | Завершите программу через трей и откройте новый MSI той же архитектуры. Выберите **Update**. Настройки сохранятся. |
+| Portable · `portable.zip` | Распакуйте архив целиком в папку с правом записи и откройте `app\memreduct-rs-gui.exe`. | Завершите программу. Сохраните резервную копию. Распакуйте новую версию в другую папку. Для переноса настроек скопируйте только `app\memreduct-rs-preview.ini`. |
 
+**Цифровой подписи пока нет.** Windows может показать предупреждение. Используйте файлы из этого репозитория. Сверьте SHA-256 с `SHA256SUMS.txt` в том же выпуске. Контрольная сумма позволяет проверить целостность скачанного файла. Издателя она не удостоверяет. Не отключайте защиту Windows.
+
+- Интерфейс по-русски включается через **F2 → General → Select language → Русский → Apply**.
+- Закрытие окна сворачивает программу в трей. Для полного выхода выберите **Выйти** в меню значка.
+- Кнопка **Очистить память** сразу запускает очистку. Для просмотра списка операций щёлкните по ней правой кнопкой. Windows может запросить права администратора. Некоторые операции потребуют дополнительного подтверждения.
+- Очистка может вызвать повторное чтение данных с диска и замедлить другие программы. Если памяти достаточно, дополнительная очистка обычно не нужна.
+- Журнал диагностики включается в настройках. Автоочистка требует запуска GUI с правами администратора, с ключом `--enable-preview-auto` и с включённым правилом. Обновления программы устанавливаются вручную.
+
+## Профили и удаление
+
+MSI устанавливает программу для текущего пользователя в `%LOCALAPPDATA%\Mem Reduct Rust x64` или `%LOCALAPPDATA%\Mem Reduct Rust ARM64`. Удалите её через **Параметры → Приложения → Установленные приложения**. Пользовательские настройки и журналы сохраняются. У portable достаточно закрыть программу и убрать распакованную папку, предварительно сохранив нужные данные.
+
+В обоих вариантах оставьте рядом с EXE исходный `portable.dat`. Он выбирает локальный профиль для GUI и CLI. В имени `memreduct-rs-preview.ini` сохранена совместимость с тестовыми сборками. Перед переходом с Preview завершите её через трей. Старая C-версия и Preview имеют отдельные установки. Автоматического переноса их профилей нет.
+
+## English
+
+[Download Mem Reduct Rust for Windows](https://github.com/MrRazull/memreduct/releases/latest). Choose **x64** for Intel or AMD and **ARM64** for Windows on Arm. This is an independent Rust port of [Henry++'s Mem Reduct](https://github.com/henrypp/memreduct).
+
+- **Installer** — open the setup MSI and choose **Install**. Start the app from the Start menu. Exit from the tray before running a newer MSI of the same architecture. The per-user installer keeps your settings during upgrades and removal.
+- **Portable** — extract the entire ZIP into a writable folder and run `app\memreduct-rs-gui.exe`. Keep `portable.dat` beside the executables. To migrate settings, copy only `memreduct-rs-preview.ini` from the old app folder after exiting.
+- **Security** — the builds are unsigned. Compare the download with the published SHA-256 list. Keep Windows security protections enabled.
+- **Usage** — press F2 for Settings. Closing hides the window. Choose **Exit** in the tray to quit. Click the cleanup button to start, or right-click for a read-only plan. Cleanup can require administrator rights and can temporarily slow down other applications.
+
+## CLI
+
+Run these read-only commands in PowerShell from the folder containing the EXEs.
+
+```powershell
+.\memreduct-rs.exe --version
+.\memreduct-rs.exe --status --json
+.\memreduct-rs.exe --clean --dry-run --json
 ```
-To activate portable mode, create "memreduct.ini" in application folder, or move it from "%APPDATA%\Henry++\Mem Reduct".
-```
 
-### System requirements:
-- Windows 7, 8, 8.1, 10, 11 (64-bit/ARM64)
-- An SSE2-capable CPU
-- <s>KB2533623</s> [KB3063858](https://www.microsoft.com/en-us/download/details.aspx?id=47442) update for Windows 7 was required
+The CLI never prompts to elevate. Use `--help` for details. Keep the profile marker with both executables.
 
-### Donate:
-- [Bitcoin](https://www.blockchain.com/btc/address/1LrRTXPsvHcQWCNZotA9RcwjsGcRghG96c) (BTC)
-- [Ethereum](https://www.blockchain.com/explorer/addresses/eth/0xe2C84A62eb2a4EF154b19bec0c1c106734B95960) (ETH)
-- [Yandex Money](https://yoomoney.ru/to/4100115776040583) (RUB)
-- [Paypal](https://paypal.me/henrypp) (USD)
+## License
 
-### GPG Signature:
-Binaries have GPG signature `memreduct.exe.sig` in application folder.
-
-- Public key: [pubkey.asc](https://raw.githubusercontent.com/henrypp/builder/master/pubkey.asc) ([pgpkeys.eu](https://pgpkeys.eu/pks/lookup?op=index&fingerprint=on&search=0x5635B5FD))
-- Key ID: 0x5635B5FD
-- Fingerprint: D985 2361 1524 AB29 BE73 30AC 2881 20A7 5635 B5FD
----
-- Website: [github.com/henrypp](https://github.com/henrypp)
-- Support: sforce5@mail.ru
----
-(c) 2011-2026 Henry++
+[GNU GPL v3](LICENSE). Original Mem Reduct © 2011–2026 Henry++. Rust port and Windows packaging by the contributors to this fork. The release includes the corresponding application and installer sources. See [RELEASING.md](RELEASING.md) to build the binaries and reproduce the installers.

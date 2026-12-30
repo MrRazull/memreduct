@@ -5,10 +5,12 @@
     verifier runs. No EXE, MSI or script from an archive is ever invoked.
 #>
 [CmdletBinding()]
-param([string]$Evidence = "$PSScriptRoot/../reports/evidence/2026-12-28/rules")
+param([Parameter(Mandatory)][string]$Evidence)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/../scripts/memreduct-paths.ps1"
+. "$PSScriptRoot/../scripts/rust-preview-artifacts.ps1"
+$version = Get-MrRustVersion (Split-Path -Parent $PSScriptRoot)
 $validator = Join-Path $PSScriptRoot '../scripts/test-rust-ci-pins.ps1'
 $temp = Get-MrCanonicalPath ([IO.Path]::GetTempPath())
 $root = Join-Path $temp ('mr-ci-pins-' + [guid]::NewGuid().ToString('N'))
@@ -59,10 +61,10 @@ try {
             $package = Join-Path $root "$arch-$kind"
             $build = Join-Path $root "$arch-$kind-build"
             $null = New-Item -ItemType Directory -Path "$package/symbols","$build/cli","$build/gui"
-            $base = "memreduct-rs-preview-3.5.3-preview.1-$arch"
+            $base = "MemReduct-$version-$arch"
             $zip = [IO.Compression.ZipFile]::OpenRead((Convert-Path "$folder/memreduct-rs-preview-$arch.zip"))
             try {
-                $apps = @($zip.Entries.FullName | Where-Object { $_ -cmatch ('\A' + [regex]::Escape($base) + '-[0-9]{8}T[0-9]{9}Z\.zip\z') })
+                $apps = @($zip.Entries.FullName | Where-Object { $_ -cmatch ('\A' + [regex]::Escape($base) + '-portable\.zip\z') })
                 if ($apps.Count -ne 1) { throw 'Expected one archived preview ZIP' }
                 $app = $apps[0]
                 foreach ($name in $app,($app -creplace '\.zip$','-source.zip'),'pe-report.json') {
@@ -103,8 +105,8 @@ try {
             }
         }
 
-        # The recheck used the original native application, source and symbols.
-        $zip = [IO.Compression.ZipFile]::OpenRead((Convert-Path "$Evidence/acceptance/acceptance-$arch.zip"))
+        # The hosted artifacts come from the same commit as the application.
+        $zip = [IO.Compression.ZipFile]::OpenRead((Convert-Path "$Evidence/native/memreduct-rs-preview-$arch.zip"))
         try {
             # Exercise the optional standard-token path on the same GUI and
             # catalog before adding anything related to the hosted installer.
@@ -119,7 +121,8 @@ try {
             [IO.File]::Delete($uiaFile)
             $extra = @("$base-unsigned.msi","$base-msi-source.zip",'msi-basic.json','msi-source.json','desktop-basic.json','reference.json')
             $extra += 'desktop-locales-basic.json','desktop-uia-basic.json'
-            if ($arch -ceq 'x64') { $extra += 'msi-owner.json' }
+            $hasOwner = $null -ne $zip.GetEntry('msi-owner.json')
+            if ($hasOwner) { $extra += 'msi-owner.json' }
             foreach ($name in $extra) { Copy-MrFixtureEntry $zip $name (Join-Path $package $name) }
         } finally { $zip.Dispose() }
         $verify.Hosted = $true
@@ -129,7 +132,9 @@ try {
             throw 'Invalid hosted pins'
         }
         Write-Output "PASS $arch hosted package and receipts"
-        $success = if ($arch -ceq 'x64') { 'msi-owner.json' } else { 'msi-basic.json' }
+        $success = if ($hasOwner) { 'msi-owner.json' } else { 'msi-basic.json' }
+        Assert-MrPinsRejected $success '"upgraded":\s*true' '"upgraded":false' 'MSI acceptance'
+        Assert-MrPinsRejected $success '"downgradeRejected":\s*true' '"downgradeRejected":false' 'MSI acceptance'
         Assert-MrPinsRejected $success '"removed":\s*true' '"removed":false' 'MSI acceptance'
         Assert-MrPinsRejected $success '"forcedStop":\s*false' '"forcedStop":true' 'MSI acceptance'
         Assert-MrPinsRejected $success '"exit_x":\s*0' '"exit_x":"0"' 'MSI acceptance'
@@ -138,9 +143,9 @@ try {
         Assert-MrPinsRejected $success '"imageSha256":\s*"[0-9a-f]+"' ('"imageSha256":"' + $pins.cliSha256 + '"') 'imageSha256'
         Assert-MrPinsRejected $success '"passed":\s*true' '"passed":false,"passed":true' 'Duplicate'
         Assert-MrPinsRejected 'desktop-basic.json' '"elevated":\s*false' '"elevated":true' 'standard-user'
-        Assert-MrPinsRejected 'reference.json' '"commit":\s*"[0-9a-f]+"' ('"commit":"' + $commit + '"') 'reference'
+        Assert-MrPinsRejected 'reference.json' '"commit":\s*"[0-9a-f]+"' ('"commit":"' + ('0' * 40) + '"') 'reference'
         Assert-MrPinsRejected 'msi-owner.json' '' '' 'owner'
-        if ($arch -ceq 'x64') {
+        if ($hasOwner) {
             Assert-MrPinsRejected 'msi-basic.json' '"exit_i":\s*1625' '"exit_i":0' 'MSI acceptance'
         }
         Assert-MrPinsRejected 'msi-source.json' '"reproduced":\s*true' '"reproduced":false' 'MSI reproduction'

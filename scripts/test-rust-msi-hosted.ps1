@@ -8,10 +8,10 @@
 param(
     [Parameter(Mandatory)][ValidateSet('x64','arm64')][string]$Architecture,
     [Parameter(Mandatory)][string]$PackagePath,
-    [Parameter(Mandatory)][string]$PackageSha256,
-    [Parameter(Mandatory)][string]$SourceSha256,
+    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$PackageSha256,
+    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$SourceSha256,
     [Parameter(Mandatory)][string]$MsiPath,
-    [Parameter(Mandatory)][string]$MsiSha256,
+    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$MsiSha256,
     [switch]$HostedOwner
 )
 
@@ -20,6 +20,10 @@ $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:MR_HOST_TYPE -cne 'github-hosted' -or
     $env:MR_STANDARD_USER_TEST -cne 'once' -or $env:GITHUB_REPOSITORY -cne 'MrRazull/memreduct' -or
     $env:GITHUB_REF -cne 'refs/heads/codex/rust-windows-preview' -or $env:GITHUB_EVENT_NAME -cne 'push' -or
+    $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$' -or $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]+$' -or
+    $env:MR_PUSH_BASE -cnotmatch '^[a-f0-9]{40}$' -or $env:MR_PUSH_BASE -ceq $env:GITHUB_SHA -or
+    $SourceSha256 -ine $env:MR_SOURCE_SHA -or ($HostedOwner -and $PackageSha256 -ine $env:MR_PACKAGE_SHA) -or
+    (!$HostedOwner -and ($PackageSha256 -ine $env:MR_APP_SHA -or $MsiSha256 -ine $env:MR_MSI_SHA)) -or
     $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:RUNNER_OS -cne 'Windows' -or
     $env:RUNNER_ARCH -ine $Architecture -or $env:RUNNER_ARCH -cnotin 'X64','ARM64' -or
     $env:RUNNER_ARCH -ine [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -or
@@ -28,10 +32,15 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:MR_HOST_TYPE -cne '
 }
 . (Join-Path $PSScriptRoot 'memreduct-paths.ps1')
 . (Join-Path $PSScriptRoot 'gui-desktop-probes.ps1')
+. (Join-Path $PSScriptRoot 'rust-preview-artifacts.ps1')
+. (Join-Path $PSScriptRoot '../packaging/rust-msi/Layout.ps1')
 $root = (Get-MrCanonicalPath $env:RUNNER_TEMP).TrimEnd('\')
 $leaf = Split-Path -Leaf $root
 if ($root -ine (Get-MrCanonicalPath ([IO.Path]::GetTempPath())).TrimEnd('\') -or
     $root -ine (Get-MrCanonicalPath $env:TEMP).TrimEnd('\')) { throw 'Expected the runner TEMP directory' }
+$controller = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'test-hosted-basic-user.ps1')
+$pins = [regex]::Matches($controller,'(?m)^\$base = ''([a-f0-9]{40})''\r?$')
+if ($pins.Count -ne 1 -or $pins[0].Groups[1].Value -cne $env:MR_PUSH_BASE) { throw 'Unexpected controller pin' }
 if ($HostedOwner) {
     # Pin this specific push to the same parent as the standard-user
     # controller. Never request elevation or change an installer policy.
@@ -41,12 +50,10 @@ if ($HostedOwner) {
         $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$' -or $leaf -cnotmatch '^_temp$') {
         throw 'Expected the hosted owner checkout and one-use push'
     }
-    $controller = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'test-hosted-basic-user.ps1')
-    $pins = [regex]::Matches($controller,'(?m)^\$base = ''([a-f0-9]{40})''\r?$')
     $push = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
     $head = git -C $checkout rev-parse --verify HEAD
-    if ($LASTEXITCODE -or $head -cne $env:GITHUB_SHA -or $pins.Count -ne 1 -or
-        $pins[0].Groups[1].Value -cne $env:MR_PUSH_BASE -or $push.before -cne $env:MR_PUSH_BASE -or
+    if ($LASTEXITCODE -or $head -cne $env:GITHUB_SHA -or $push.created -or $push.deleted -or
+        $push.before -cne $env:MR_PUSH_BASE -or
         $push.after -cne $head -or $push.ref -cne $env:GITHUB_REF -or $push.forced) {
         throw 'Unexpected hosted owner revision'
     }
@@ -106,6 +113,8 @@ public static class MrHostedMsi {
         StringBuilder found, out uint actualContext, StringBuilder userSid, ref uint length);
     [DllImport("msi.dll", CharSet=CharSet.Unicode)]
     static extern int MsiQueryProductState(string product);
+    [DllImport("msi.dll", CharSet=CharSet.Unicode)]
+    static extern uint MsiGetProductInfo(string product, string property, StringBuilder value, ref uint length);
     [DllImport("advapi32.dll", SetLastError=true)]
     static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out SafeAccessTokenHandle token);
 
@@ -123,6 +132,14 @@ public static class MrHostedMsi {
         var path = new StringBuilder((int)count);
         if (!GetUserProfileDirectory(token, path, ref count)) throw new Win32Exception();
         return path.ToString();
+    }
+
+    public static string InstalledVersion(string product) {
+        uint count = 64;
+        var buffer = new StringBuilder((int)count);
+        uint result = MsiGetProductInfo(product, "VersionString", buffer, ref count);
+        if (result != 0) throw new InvalidOperationException("MSI version query failed: " + result);
+        return buffer.ToString();
     }
 
     public static bool Installed(string product, string sid) {
@@ -177,6 +194,8 @@ $report = [ordered]@{
     installed=$false; removed=$false; statuses=@(); guiLaunch=$null
     cleanupErrors=@(); registrationAbsent=$false; directoryAbsent=$false
     profilePreserved=$false; occupiedRejected=$false; fixtureRemoved=$false
+    upgraded=$false; previousProductRemoved=$false; userFilesPreserved=$false; reinstallPreserved=$false
+    downgradeRejected=$false; downgradeReasonVerified=$false
     shortcutVerified=$false; shortcutRemoved=$false; foreignShortcutPreserved=$false
     markerKeyInitiallyAbsent=$false; markersVerified=$false; markerKeyAbsent=$false
     occupiedReasonVerified=$false; menuReasonVerified=$false
@@ -234,7 +253,7 @@ function Get-MrMsiFailure([string]$Log) {
     } catch { return 'unreadable MSI log' }
 }
 
-function Assert-MrConflictReason([ValidateSet('occupied','menu')][string]$Tag, [string]$Reason) {
+function Assert-MrConflictReason([ValidateSet('occupied','menu','downgrade')][string]$Tag, [string]$Reason) {
     $log = Join-Path $root "msi-${Tag}_i.log"
     $verified = (Test-Path -LiteralPath $log -PathType Leaf) -and
         (Select-String -LiteralPath $log -SimpleMatch -CaseSensitive -Pattern $Reason -Quiet)
@@ -266,91 +285,229 @@ function Invoke-MrHostedMsi([string]$Action, [string]$Target, [string]$Tag=$Acti
     } finally { $process.Dispose() }
 }
 
+# The first stable release has no earlier public installer. Author a private,
+# lower ProductVersion with the exact CAB from the verified release. It never
+# enters the upload directory. File versions still describe the actual PEs.
+function New-MrPreviousMsi([string]$Path, [string]$CabPath) {
+    $fixture = [pscustomobject]@{
+        architecture=$receipt.architecture; version='3.5.999'; files=$receipt.files
+        sourceArchive=[pscustomobject]@{ sha256=$receipt.sourceSha256 }
+    }
+    $icon = Get-Item -LiteralPath (Join-Path $repo 'rust/resources/res/100.ico')
+    $layout = New-MrPreviewLayout $fixture $receipt.packageSha256 $receipt.cabinetSha256 $icon
+    if ([version]$layout.numericVersion -ge [version]$receipt.version -or
+        $layout.productCode -ceq $product -or $layout.packageCode -ceq $receipt.packageCode -or
+        $layout.upgradeCode -cne $receipt.upgradeCode -or $layout.markerKey -cne $markerKey -or
+        $layout.directory -cne $receipt.directory -or $layout.menuDirectory -cne $receipt.menuDirectory -or
+        $layout.shortcutName -cne $receipt.shortcutName) { throw 'Unexpected previous MSI layout' }
+    foreach ($row in $layout.tables.File.rows) {
+        if ($row[4]) { $row[4] = "$($receipt.version).0" }
+    }
+    $db = [MemReduct.Preview.Database]::new($MsiPath,$false)
+    try { $bytes = $db.ReadCabinet() } finally { $db.Dispose() }
+    $cab = [IO.File]::Open($CabPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try { $cab.Write($bytes,0,$bytes.Length) } finally { $cab.Dispose() }
+    if ((Get-MrSha256 $CabPath) -cne $receipt.cabinetSha256) { throw 'Unverified previous MSI cabinet' }
+    $db = [MemReduct.Preview.Database]::new($Path,$true)
+    try {
+        foreach ($item in $layout.summary.GetEnumerator()) { $db.SetSummary($item.Key,$item.Value) }
+        foreach ($table in $layout.tables.Values) {
+            $db.Execute($table.create,$null)
+            foreach ($row in $table.rows) { $db.Execute($table.insert,$row) }
+        }
+        $db.Execute('INSERT INTO `_Streams` (`Name`,`Data`) VALUES (?,?)',@('payload.cab',[IO.FileInfo]::new($CabPath)))
+        $db.Commit()
+    } finally { $db.Dispose() }
+    [MemReduct.Preview.Database]::NormalizeRootTimestamp($Path)
+    $report.previousVersion = $layout.numericVersion
+    $report.previousProductCode = $layout.productCode
+    $report.previousMsiSha256 = Get-MrSha256 $Path
+    $report.syntheticPrevious = $true
+    return $layout.productCode
+}
+
+function Assert-MrUserFiles {
+    if ((Get-MrCanonicalPath $installDir) -ine $installDir) { throw 'Unexpected profile directory' }
+    foreach ($file in $userFiles.GetEnumerator()) {
+        if ((Get-MrCanonicalPath $file.Key) -ine $file.Key -or
+            (Get-MrSha256 $file.Key) -cne $file.Value) { throw 'Changed or missing test user file' }
+    }
+}
+
+function Add-MrUserFile([string]$Name) {
+    $path = Join-Path $installDir $Name
+    if ((Get-MrCanonicalPath $path) -ine $path) { throw 'Unexpected user file path' }
+    $contents = [Text.Encoding]::ASCII.GetBytes("[memreduct]`r`nTestId=$([guid]::NewGuid().ToString('N'))`r`n")
+    $memory = [IO.MemoryStream]::new($contents)
+    try { $hash = (Get-FileHash -InputStream $memory).Hash.ToLowerInvariant() }
+    finally { $memory.Dispose() }
+    $file = [IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try { $userFiles.Add($path,$hash); $file.Write($contents,0,$contents.Length) }
+    finally { $file.Dispose() }
+    Assert-MrUserFiles
+}
+
 function Assert-MrProfileOnly {
     Assert-MrMarkerState absent
-    if ([MrHostedMsi]::Installed($product,$testedSid) -or (Test-Path -LiteralPath $menuDir) -or
-        (Get-MrCanonicalPath $installDir) -ine $installDir -or
-        (Get-MrCanonicalPath $ini) -ine $ini -or
-        @(Get-ChildItem -LiteralPath $installDir -Force).Count -ne 1 -or
-        (Get-FileHash -LiteralPath $ini).Hash -cne $expectedHash) {
-        throw 'Expected no registration and only the original test INI'
+    Assert-MrUserFiles
+    if ([MrHostedMsi]::Installed($product,$testedSid) -or [MrHostedMsi]::Installed($previous,$testedSid) -or
+        (Test-Path -LiteralPath $menuDir) -or @(Get-ChildItem -LiteralPath $installDir -Force).Count -ne $userFiles.Count) {
+        throw 'Expected no registration, shortcut or installed files after removal'
     }
+}
+
+function Assert-MrProfileInstall([switch]$PreviousVersion) {
+    $active,$absent,$version = if ($PreviousVersion) {
+        $previous,$product,$report.previousVersion
+    } else {
+        $product,$previous,$receipt.version
+    }
+    if (![MrHostedMsi]::Installed($active,$testedSid) -or [MrHostedMsi]::Installed($absent,$testedSid) -or
+        [MrHostedMsi]::InstalledVersion($active) -cne $version) { throw 'Unexpected per-user product or version' }
+    Assert-MrInstalledFiles $userFiles.Count
+    Assert-MrUserFiles
 }
 
 function Test-MrHostedProfile {
     $report.stage = 'profile-preflight'
     Assert-MrMarkerState absent
     if ((Test-Path -LiteralPath $installDir) -or (Test-Path -LiteralPath $menuDir) -or
-        [MrHostedMsi]::Installed($product,$testedSid)) {
+        [MrHostedMsi]::Installed($product,$testedSid) -or [MrHostedMsi]::Installed($previous,$testedSid)) {
         throw 'Profile exercise needs a clean installation path'
     }
-    $ini = Join-Path $installDir 'memreduct-rs-preview.ini'
-    $contents = [Text.Encoding]::ASCII.GetBytes("[memreduct]`r`nTestId=$([guid]::NewGuid().ToString('N'))`r`n")
-    $memory = [IO.MemoryStream]::new($contents)
-    try { $expectedHash = (Get-FileHash -InputStream $memory).Hash }
-    finally { $memory.Dispose() }
-    $created = $false
+    $userFiles = @{}
     $failure = $null
+    $removing = $null
     try {
         $report.stage = 'profile-install'
         Invoke-MrHostedMsi 'i' $MsiPath 'profile_i'
-        if (![MrHostedMsi]::Installed($product,$testedSid)) { throw 'Profile reinstall not registered' }
-        Assert-MrInstalledFiles
+        Assert-MrProfileInstall
         $report.stage = 'profile-create'
-        $file = [IO.File]::Open($ini,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-        try { $created = $true; $file.Write($contents,0,$contents.Length) }
-        finally { $file.Dispose() }
-        $report.profileSha256 = (Get-FileHash -LiteralPath $ini).Hash
-        if ($report.profileSha256 -cne $expectedHash) { throw 'Test INI creation mismatch' }
+        Add-MrUserFile 'memreduct-rs-preview.ini'
+        Add-MrUserFile 'my-notes.txt'
+        $report.profileSha256 = $userFiles[(Join-Path $installDir 'memreduct-rs-preview.ini')]
         $report.stage = 'profile-uninstall'
+        $removing = $product
         Invoke-MrHostedMsi 'x' $product 'profile_x'
+        $removing = $null
         Assert-MrProfileOnly
         $report.profilePreserved = $true
-        $report.stage = 'occupied-directory'
+
+        # A retained profile is legal. An unrelated file at a managed path
+        # must block a fresh install and survive it byte for byte.
+        $report.stage = 'occupied-file'
+        Add-MrUserFile 'memreduct-rs.exe'
         Invoke-MrHostedMsi 'i' $MsiPath 'occupied_i' 1603
-        Assert-MrConflictReason occupied 'Back up and move the existing Rust preview directory first.'
+        Assert-MrConflictReason occupied 'A file already occupies a Mem Reduct Rust installation path.'
         Assert-MrProfileOnly
+        $collision = Join-Path $installDir 'memreduct-rs.exe'
+        [IO.File]::Delete($collision)
+        $userFiles.Remove($collision)
         $report.occupiedRejected = $true
+
+        $report.stage = 'previous-install'
+        Invoke-MrHostedMsi 'i' $previousPath 'previous_i'
+        Assert-MrProfileInstall -PreviousVersion
+        $report.stage = 'major-upgrade'
+        Invoke-MrHostedMsi 'i' $MsiPath 'upgrade_i'
+        Assert-MrProfileInstall
+        $report.previousProductRemoved = $true
+        $report.upgraded = $true
+        $report.stage = 'downgrade'
+        Invoke-MrHostedMsi 'i' $previousPath 'downgrade_i' 1603
+        Assert-MrConflictReason downgrade 'A newer or identical version of Mem Reduct Rust is already installed.'
+        Assert-MrProfileInstall
+        $report.downgradeRejected = $true
+        $report.stage = 'upgrade-uninstall'
+        $removing = $product
+        Invoke-MrHostedMsi 'x' $product 'upgrade_x'
+        $removing = $null
+        Assert-MrProfileOnly
+        $report.userFilesPreserved = $true
+        $report.stage = 'reinstall'
+        Invoke-MrHostedMsi 'i' $MsiPath 'reinstall_i'
+        Assert-MrProfileInstall
+        $report.stage = 'reinstall-uninstall'
+        $removing = $product
+        Invoke-MrHostedMsi 'x' $product 'reinstall_x'
+        $removing = $null
+        Assert-MrProfileOnly
+        $report.reinstallPreserved = $true
         $report.stage = 'profile-cleanup'
     } catch {
         $failure = $_.Exception.Message
     } finally {
-        # A failed assertion must not strand a successful reinstall. Never
-        # retry a failed /x or remove files whose identity cannot be proved.
-        $remove = ($report.Contains('exit_profile_i') -and $report.exit_profile_i -in 0,1641,3010 -and
-            !$report.Contains('exit_profile_x')) -or
-            ($report.Contains('exit_occupied_i') -and $report.exit_occupied_i -in 0,1641,3010)
-        if (!$remove -and (!$report.Contains('exit_profile_x') -or $report.exit_profile_x -eq 0)) {
-            try { $remove = [MrHostedMsi]::Installed($product,$testedSid) }
-            catch { $report.cleanupErrors += "profile registration $($_.Exception.Message)" }
-        }
-        if ($remove) {
-            try { Invoke-MrHostedMsi 'x' $product 'profile_cleanup_x' }
-            catch { $report.cleanupErrors += $_.Exception.Message }
-        }
-        if ($created) {
+        # Only these two ProductCodes were absent at preflight. Never retry
+        # a failed /x or remove files whose identity cannot be proved.
+        foreach ($code in $product,$previous) {
+            if ($removing -ceq $code) { continue }
             try {
-                if ((Get-MrCanonicalPath $installDir) -ine $installDir -or
-                    (Get-MrCanonicalPath $ini) -ine $ini -or (Get-FileHash -LiteralPath $ini).Hash -cne $expectedHash) {
-                    throw 'Refusing to delete an unexpected profile'
+                if ([MrHostedMsi]::Installed($code,$testedSid)) {
+                    $tag = if ($code -ceq $product) { 'profile_cleanup_x' } else { 'previous_cleanup_x' }
+                    Invoke-MrHostedMsi 'x' $code $tag
                 }
-                [IO.File]::Delete($ini)
+            } catch { $report.cleanupErrors += $_.Exception.Message }
+        }
+        if ($userFiles.Count) {
+            try {
+                Assert-MrProfileOnly
+                foreach ($path in $userFiles.Keys) { [IO.File]::Delete($path) }
                 [IO.Directory]::Delete($installDir,$false)
                 $report.fixtureRemoved = !(Test-Path -LiteralPath $installDir)
             } catch { $report.cleanupErrors += "profile cleanup $($_.Exception.Message)" }
         }
         try {
             Assert-MrMarkerState absent
-            $report.registrationAbsent = ![MrHostedMsi]::Installed($product,$testedSid)
+            $report.registrationAbsent = ![MrHostedMsi]::Installed($product,$testedSid) -and
+                ![MrHostedMsi]::Installed($previous,$testedSid)
             $report.directoryAbsent = !(Test-Path -LiteralPath $installDir)
             $report.shortcutRemoved = !(Test-Path -LiteralPath $menuDir)
             $report.removed = $report.registrationAbsent -and $report.directoryAbsent -and $report.shortcutRemoved
         } catch { $report.removed = $false; $report.cleanupErrors += $_.Exception.Message }
     }
-    if ($failure -or $report.cleanupErrors.Count -or !$report.profilePreserved -or
+    if ($failure -or $report.cleanupErrors.Count -or !$report.profilePreserved -or !$report.upgraded -or
+        !$report.previousProductRemoved -or !$report.downgradeRejected -or !$report.downgradeReasonVerified -or
+        !$report.userFilesPreserved -or !$report.reinstallPreserved -or
         !$report.occupiedRejected -or !$report.fixtureRemoved -or !$report.removed) {
         $details = @($failure) + $report.cleanupErrors
         throw "MSI stage=$($report.stage), removed=$($report.removed), $($details -join ' | ')"
+    }
+}
+
+function Test-MrHostedUpgrade {
+    $report.stage = 'previous-package'
+    $folder = Join-Path $root ('mr-previous-' + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $folder
+    if ((Get-MrCanonicalPath $folder) -ine $folder -or !(Test-MrChildPath $folder $root)) { throw 'Unexpected MSI scratch directory' }
+    $previousPath = Join-Path $folder 'previous.msi'
+    $cabPath = Join-Path $folder 'payload.cab'
+    $previous = New-MrPreviousMsi $previousPath $cabPath
+    $lock = [IO.File]::OpenRead($previousPath)
+    try {
+        if ((Get-MrSha256 $previousPath) -cne $report.previousMsiSha256) { throw 'Modified previous installer' }
+        $db = [MemReduct.Preview.Database]::new($previousPath,$false)
+        try {
+            $cab = [IO.MemoryStream]::new($db.ReadCabinet())
+            try {
+                if ((Get-FileHash -InputStream $cab).Hash -ine $receipt.cabinetSha256) { throw 'Modified previous payload' }
+            } finally { $cab.Dispose() }
+            $icon = [IO.MemoryStream]::new($db.ReadIcon())
+            try {
+                $entry = @($sourceSet | Where-Object path -CEQ 'rust/resources/res/100.ico')
+                if ($entry.Count -ne 1 -or (Get-FileHash -InputStream $icon).Hash -ine $entry[0].sha256) {
+                    throw 'Previous installer icon differs from the verified sources'
+                }
+            } finally { $icon.Dispose() }
+        } finally { $db.Dispose() }
+        Test-MrHostedProfile
+    } finally {
+        $lock.Dispose()
+        if ((Get-MrCanonicalPath $folder) -ine $folder -or (Get-MrCanonicalPath $previousPath) -ine $previousPath -or
+            (Get-MrCanonicalPath $cabPath) -ine $cabPath -or (Get-MrSha256 $previousPath) -cne $report.previousMsiSha256 -or
+            (Get-MrSha256 $cabPath) -cne $receipt.cabinetSha256) { throw 'Refusing to delete an unexpected previous package' }
+        [IO.File]::Delete($previousPath)
+        [IO.File]::Delete($cabPath)
+        [IO.Directory]::Delete($folder,$false)
     }
 }
 
@@ -401,7 +558,7 @@ function Test-MrMenuCollision {
         finally { $file.Dispose() }
         if ((Get-FileHash -LiteralPath $shortcut).Hash -cne $expected) { throw 'Menu fixture mismatch' }
         Invoke-MrHostedMsi 'i' $MsiPath 'menu_i' 1603
-        Assert-MrConflictReason menu 'The Rust preview Start menu directory already exists.'
+        Assert-MrConflictReason menu 'The Mem Reduct Rust Start menu shortcut already exists.'
         Assert-MrMarkerState absent
         if ([MrHostedMsi]::Installed($product,$testedSid) -or (Test-Path -LiteralPath $installDir) -or
             (Get-MrCanonicalPath $shortcut) -ine $shortcut -or
@@ -433,10 +590,10 @@ function Test-MrMenuCollision {
         [MrHostedMsi]::Installed($product,$testedSid)) { throw 'Start menu fixture not removed' }
 }
 
-function Assert-MrInstalledFiles {
+function Assert-MrInstalledFiles([int]$ExtraFiles=0) {
     Assert-MrMarkerState installed
     if ((Get-MrCanonicalPath $installDir) -ine $installDir -or
-        @(Get-ChildItem -LiteralPath $installDir -Force).Count -ne 5 -or $receipt.files.Count -ne 5) {
+        @(Get-ChildItem -LiteralPath $installDir -Force).Count -ne (5 + $ExtraFiles) -or $receipt.files.Count -ne 5) {
         throw 'Unexpected installation directory or file count'
     }
     foreach ($item in $receipt.files) {
@@ -595,14 +752,20 @@ try {
         SourceSha256=$SourceSha256; MsiPath=$MsiPath; MsiSha256=$MsiSha256
     }
     $receipt = & (Join-Path $PSScriptRoot 'package-rust-msi.ps1') @inputs -VerifyOnly -PassThru
+    $arch = $report.architecture
+    $directory = if ($arch -ceq 'arm64') { 'Mem Reduct Rust ARM64' } else { 'Mem Reduct Rust x64' }
+    $repo = Split-Path -Parent $PSScriptRoot
+    $sourceSet = @(Get-MrRustSources $repo)
     if ($receipt.msiSha256 -ine $MsiSha256 -or $receipt.packageSha256 -ine $PackageSha256 -or
-        ($HostedOwner -and ($receipt.gitHead -cne $env:MR_PUSH_BASE -or $receipt.gitDirty)) -or
-        $receipt.sourceSha256 -ine $SourceSha256 -or $receipt.directory -cne "Mem Reduct Rust Preview $($report.architecture)" -or
-        $receipt.productCode -cnotmatch '^\{[A-F0-9-]{36}\}$' -or $receipt.signed -or $receipt.productionReady) {
+        $receipt.gitHead -cne $env:GITHUB_SHA -or $receipt.gitDirty -or $receipt.architecture -cne $arch -or
+        $receipt.sourceSha256 -ine $SourceSha256 -or $receipt.sourceInventorySha256 -cne (Get-MrSourceHash $sourceSet) -or
+        $receipt.directory -cne $directory -or $receipt.version -cne (Get-MrRustVersion $repo) -or
+        $receipt.productCode -cne (Get-MrPreviewGuid "product/$arch/$($receipt.version)/$($receipt.packageSha256)") -or
+        $receipt.upgradeCode -cne (Get-MrPreviewGuid "family/$arch") -or $receipt.signed -or $receipt.productionReady) {
         throw 'Missing or inconsistent MSI verification result'
     }
     $product = $receipt.productCode
-    $markerKey = 'Software\MemReductRustPreview-' + $product.Trim('{}')
+    $markerKey = 'Software\MemReductRust-' + $receipt.upgradeCode.Trim('{}')
     if ($receipt.markerKey -cne $markerKey) { throw 'Unexpected MSI marker location' }
     $report.productCode = $product
     $report.gitHead = $receipt.gitHead
@@ -612,7 +775,7 @@ try {
     $installDir = Join-Path $local $receipt.directory
     $programs = [Environment]::GetFolderPath('Programs','DoNotVerify')
     if (!$programs -or (Get-MrCanonicalPath $programs) -ine $programs -or !(Test-MrChildPath $programs $env:APPDATA) -or
-        $receipt.menuDirectory -cne "$($receipt.directory) $($receipt.version) $($receipt.packageSha256.Substring(0,12))" -or
+        $receipt.menuDirectory -cne $receipt.directory -or
         $receipt.shortcutName -cne "$($receipt.directory).lnk") { throw 'Expected a private user Start menu directory' }
     $menuDir = Join-Path $programs $receipt.menuDirectory
     $shortcut = Join-Path $menuDir $receipt.shortcutName
@@ -625,7 +788,8 @@ try {
         $report.stage = 'install'
         Invoke-MrHostedMsi 'i' $MsiPath
         $report.stage = 'registration'
-        if (![MrHostedMsi]::Installed($product,$testedSid)) { throw 'No per-user product registration' }
+        if (![MrHostedMsi]::Installed($product,$testedSid) -or
+            [MrHostedMsi]::InstalledVersion($product) -cne $receipt.version) { throw 'Unexpected per-user product registration' }
         $report.stage = 'files'
         Assert-MrInstalledFiles
         $report.installed = $true
@@ -658,12 +822,12 @@ try {
         } catch { $report.cleanupErrors += "after /x $($_.Exception.Message)" }
         try {
             $report.directoryAbsent = !(Test-Path -LiteralPath $installDir)
-            if (!$report.directoryAbsent) { $report.cleanupErrors += 'Preview directory remains' }
+            if (!$report.directoryAbsent) { $report.cleanupErrors += 'Installation directory remains' }
             $report.shortcutRemoved = !(Test-Path -LiteralPath $menuDir)
             if (!$report.shortcutRemoved) { $report.cleanupErrors += 'Start menu directory remains' }
-        } catch { $report.cleanupErrors += 'Cannot check preview directory' }
+        } catch { $report.cleanupErrors += 'Cannot check installation directory' }
         try { Assert-MrMarkerState absent }
-        catch { $report.cleanupErrors += 'Cannot confirm removal of preview HKCU markers' }
+        catch { $report.cleanupErrors += 'Cannot confirm removal of MSI HKCU markers' }
         $report.removed = $report.Contains('exit_x') -and $report.exit_x -eq 0 -and
             $report.registrationAbsent -and $report.directoryAbsent -and $report.shortcutRemoved -and $report.markerKeyAbsent
     }
@@ -686,7 +850,7 @@ try {
         !$report.guiLaunch.passed -or $report.guiLaunch.forcedStop) {
         throw 'Incomplete MSI exercise'
     }
-    Test-MrHostedProfile
+    Test-MrHostedUpgrade
     Test-MrMenuCollision
     if (!$report.markerKeyInitiallyAbsent -or !$report.markersVerified -or !$report.markerKeyAbsent -or
         !$report.occupiedReasonVerified -or !$report.menuReasonVerified) { throw 'Incomplete marker or conflict checks' }
