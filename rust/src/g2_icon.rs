@@ -20,7 +20,8 @@
 
 use crate::output::format_bytes_size;
 use crate::g2_timer::{SnapshotKind, TimerCycle, TimerMode};
-use crate::status::{MemoryMetrics, MemoryMonitor, MemorySnapshot, MetricHistory, Reading, Sample};
+use crate::status::{MemoryMetrics, MemoryMonitor, MemorySnapshot, Reading, Sample};
+use std::fmt::Write;
 use std::sync::OnceLock;
 
 /// `NOTIFYICONDATAW.szTip` is 128 WCHAR including the terminator.
@@ -418,6 +419,36 @@ pub fn utf16_prefix(text: &str, max_units: usize) -> Vec<u16> {
     units
 }
 
+// Compare exactly the inputs used by the four-line tooltip. The monitor
+// still records every sample (including byte counts and timestamps).
+#[derive(PartialEq, Eq)]
+struct TooltipReadings {
+    percents: [Option<u32>; 3],
+    empty_pagefile: bool,
+    headroom: Option<u64>,
+    stale_ms: [Option<u64>; 4],
+}
+
+impl TooltipReadings {
+    fn read(monitor: &MemoryMonitor) -> Option<Self> {
+        // Until the first attempt we show the legacy three-line placeholder.
+        monitor.physical.latest()?;
+        let now = monitor.now_ms;
+        let channels = [&monitor.physical, &monitor.pagefile, &monitor.system_cache];
+        Some(Self {
+            percents: channels.map(|m| m.value().and_then(|v| v.usage_percent)),
+            empty_pagefile: monitor.pagefile.value().is_some_and(|m| m.total_bytes == 0),
+            headroom: monitor.commit.value().map(|m| m.available_bytes),
+            stale_ms: [
+                monitor.physical.stale_age_ms(now),
+                monitor.pagefile.stale_age_ms(now),
+                monitor.system_cache.stale_age_ms(now),
+                monitor.commit.stale_age_ms(now),
+            ],
+        })
+    }
+}
+
 /// Tray tooltip payload: UTF-16 code units without a terminating NUL, at most
 /// [`TOOLTIP_MAX_UNITS`] units. The host copies them into `szTip` and appends
 /// NUL.
@@ -452,55 +483,53 @@ impl Tooltip {
     /// Do not let a long translation push a stale marker or the fourth
     /// measurement past the shell's 127-unit limit. Compact labels preserve
     /// all four values, including an explicit successful empty pagefile.
-    fn from_monitor(labels: &TooltipLabels, monitor: &MemoryMonitor) -> Self {
+    fn set_readings(&mut self, labels: &TooltipLabels, readings: &TooltipReadings) {
         let ru = labels.russian;
         let missing = if ru { "н/д" } else { "n/a" };
-        let pct = |metric: &MetricHistory<MemoryMetrics>| {
-            format_percent(metric.value().and_then(|m| m.usage_percent), missing)
-        };
-        let pagefile = if monitor.pagefile.value().is_some_and(|m| m.total_bytes == 0) {
-            if ru { "нет" } else { "none" }.to_owned()
-        } else {
-            pct(&monitor.pagefile)
-        };
-        // The measured cache denominator is its peak, not installed RAM.
-        // Keep that qualification even when the shell requires short labels.
-        let cache = monitor.system_cache.value().and_then(|m| m.usage_percent).map_or_else(
-            || missing.to_owned(),
-            |p| if ru { format!("{p}% от пика") } else { format!("{p}% of peak") },
-        );
-        let headroom = monitor.commit.value().map_or_else(
-            || missing.to_owned(), |m| memory_amount(m.available_bytes, ru),
-        );
-        let now = monitor.now_ms;
-        let values = [
-            (pct(&monitor.physical), monitor.physical.stale_age_ms(now)),
-            (pagefile, monitor.pagefile.stale_age_ms(now)),
-            (cache, monitor.system_cache.stale_age_ms(now)),
-            (headroom, monitor.commit.stale_age_ms(now)),
-        ];
-        let render = |names: [&str; 4]| {
-            let mut text = String::new();
-            for (index, (value, age)) in values.iter().enumerate() {
-                if index > 0 { text.push_str("\r\n"); }
-                text.push_str(names[index]);
+        let long = [&*labels.physical, &*labels.pagefile, &*labels.system_cache,
+            if ru { "Запас до лимита" } else { "Commit headroom" }];
+        let short = if ru { ["ОЗУ", "Подкачка", "Кэш", "Запас"] }
+            else { ["RAM", "Pagefile", "Cache", "Headroom"] };
+        let mut text = String::with_capacity(192);
+        let mut render = |names: [&str; 4]| {
+            text.clear();
+            for (i, name) in names.into_iter().enumerate() {
+                if i > 0 { text.push_str("\r\n"); }
+                text.push_str(name);
                 text.push_str(": ");
-                text.push_str(value);
-                if let Some(age) = age {
+                if i == 3 {
+                    match readings.headroom {
+                        Some(bytes) => text.push_str(&memory_amount(bytes, ru)),
+                        None => text.push_str(missing),
+                    }
+                } else if i == 1 && readings.empty_pagefile {
+                    text.push_str(if ru { "нет" } else { "none" });
+                } else if let Some(percent) = readings.percents[i] {
+                    let _ = write!(text, "{percent}%");
+                    if i == 2 { text.push_str(if ru { " от пика" } else { " of peak" }); }
+                } else {
+                    text.push_str(missing);
+                }
+                if let Some(age) = readings.stale_ms[i] {
                     text.push_str(" · ");
-                    text.push_str(&stale_text(*age, ru));
+                    text.push_str(&stale_text(age, ru));
                 }
             }
-            text
+            self.units.clear();
+            self.units.extend(text.encode_utf16().take(TOOLTIP_MAX_UNITS + 1));
+            self.units.len() <= TOOLTIP_MAX_UNITS
         };
-        let long = render([&labels.physical, &labels.pagefile, &labels.system_cache,
-            if ru { "Запас до лимита" } else { "Commit headroom" }]);
-        if long.encode_utf16().count() <= TOOLTIP_MAX_UNITS {
-            return Self::from_text(&long);
+        // One UTF-16 unit maps to at most three UTF-8 bytes. Avoid copying
+        // arbitrary-length catalog entries that cannot possibly fit.
+        if long.iter().all(|name| name.len() <= 3 * TOOLTIP_MAX_UNITS) && render(long) {
+            return;
         }
-        let names = if ru { ["ОЗУ", "Подкачка", "Кэш", "Запас"] }
-            else { ["RAM", "Pagefile", "Cache", "Headroom"] };
-        Self::from_text(&render(names))
+        if !render(short) {
+            self.units.truncate(TOOLTIP_MAX_UNITS);
+            if matches!(self.units.last().copied(), Some(0xD800..=0xDBFF)) {
+                self.units.pop();
+            }
+        }
     }
 
     /// UTF-16 code units without a terminator.
@@ -1008,32 +1037,28 @@ impl TrayPresenter {
 
     pub fn observe_cycle(&mut self, snapshot: &MemorySnapshot, cycle: TimerCycle, now: u64) {
         let (base, full) = Self::validity(cycle.mode);
-        match cycle.snapshot {
-            SnapshotKind::Light => self.monitor.observe_light(snapshot.sample(), now, base),
-            SnapshotKind::Heavy => self.monitor.observe_full(snapshot, now, base, full),
-        }
-        self.sync_monitor();
+        self.update_monitor(|monitor| match cycle.snapshot {
+            SnapshotKind::Light => monitor.observe_light(snapshot.sample(), now, base),
+            SnapshotKind::Heavy => monitor.observe_full(snapshot, now, base, full),
+        });
     }
 
     pub fn observe_light(&mut self, sample: Sample, mode: TimerMode, now: u64) {
-        self.monitor.observe_light(sample, now, Self::validity(mode).0);
-        self.sync_monitor();
+        self.update_monitor(|monitor| monitor.observe_light(sample, now, Self::validity(mode).0));
     }
 
     pub fn refresh_age(&mut self, now: u64) {
-        self.monitor.refresh_age(now);
-        self.sync_monitor();
+        self.update_monitor(|monitor| monitor.refresh_age(now));
     }
 
     pub fn note_resume(&mut self, now: u64) {
-        self.monitor.note_resume(now);
-        self.sync_monitor();
+        self.update_monitor(|monitor| monitor.note_resume(now));
     }
 
-    fn sync_monitor(&mut self) {
-        if self.monitor.physical.latest().is_none() {
-            return;
-        }
+    fn update_monitor(&mut self, update: impl FnOnce(&mut MemoryMonitor)) {
+        let previous = TooltipReadings::read(&self.monitor);
+        update(&mut self.monitor);
+        let Some(readings) = TooltipReadings::read(&self.monitor) else { return; };
         // A successful empty pagefile replaces any prior percentage. A
         // failed read keeps the last value with its own stale indication.
         let next = TrayValues {
@@ -1046,15 +1071,17 @@ impl TrayPresenter {
             self.values = next;
         }
         self.recompute_key();
-        self.update_tooltip();
+        if previous.as_ref() != Some(&readings) {
+            self.tooltip.set_readings(&self.labels, &readings);
+        }
     }
 
     fn update_tooltip(&mut self) {
-        self.tooltip = if self.monitor.physical.latest().is_some() {
-            Tooltip::from_monitor(&self.labels, &self.monitor)
+        if let Some(readings) = TooltipReadings::read(&self.monitor) {
+            self.tooltip.set_readings(&self.labels, &readings);
         } else {
-            Tooltip::from_values(&self.labels, &self.values)
-        };
+            self.tooltip = Tooltip::from_values(&self.labels, &self.values);
+        }
     }
 
     /// Explorer was (re)started: it forgot the icon. Clear the retry count and
@@ -1132,22 +1159,25 @@ impl TrayPresenter {
                     };
                 };
                 if sink.send(change, Some(token), self.tooltip.units()) {
-                    let previous = self.accepted.take();
-                    self.accepted = Some(InstalledIcon {
-                        key: self.key.clone(),
-                        token,
-                        tooltip: self.tooltip.clone(),
-                        registration: Registration::Confirmed,
-                    });
-                    self.pending_icon = None;
-                    self.reset_retry();
-                    if let Some(previous) = previous {
-                        if previous.token != token {
-                            // Only now, after the shell accepted the new icon,
-                            // may the old HICON be destroyed.
-                            sink.destroy_icon(previous.token);
+                    // Only mutate the installed state after acknowledgement.
+                    // A tooltip-only update keeps both the font and the buffer.
+                    if let Some(installed) = &mut self.accepted {
+                        if let Some((key, _)) = self.pending_icon.take() {
+                            installed.key = key;
                         }
+                        installed.tooltip.units.clone_from(&self.tooltip.units);
+                        installed.registration = Registration::Confirmed;
+                        if installed.token != token {
+                            sink.destroy_icon(installed.token);
+                            installed.token = token;
+                        }
+                    } else {
+                        let (key, _) = self.pending_icon.take().expect("first icon was created above");
+                        self.accepted = Some(InstalledIcon {
+                            key, token, tooltip: self.tooltip.clone(), registration: Registration::Confirmed,
+                        });
                     }
+                    self.reset_retry();
                     FlushOutcome::Applied(change)
                 } else {
                     if change == TrayChange::Modify && let Some(installed) = &mut self.accepted {
@@ -1685,6 +1715,73 @@ mod tests {
         assert_eq!(p.key().percent, Some(42));
         assert_eq!(p.tooltip(), &fresh);
         assert_eq!(p.rows.get(), Some(&rows));
+    }
+
+    #[test]
+    fn tooltip_inputs_track_bytes_only_where_the_display_uses_them() {
+        let mut p = TrayPresenter::default();
+        let cycle = TimerCycle {
+            at_ms: 0, mode: TimerMode::WindowVisible,
+            kind: crate::g2_timer::CycleKind::Periodic { tick: 0 },
+            snapshot: SnapshotKind::Heavy, auto_decision: false,
+        };
+        let mut data = full(42);
+        data.pagefile = Reading::Unavailable;
+        p.observe_cycle(&data, cycle, 0);
+        let before = TooltipReadings::read(p.monitor());
+        let shown = p.tooltip().clone();
+        assert!(shown.text().contains("Pagefile: n/a"));
+        data.physical = metric(42, 4 * GIB, 8 * GIB);
+        data.observed_at_ms = 25;
+        p.observe_cycle(&data, cycle, 25);
+        assert!(TooltipReadings::read(p.monitor()) == before);
+        assert_eq!(p.tooltip(), &shown);
+        assert_eq!(p.values().physical.unwrap().free_bytes, 4 * GIB);
+        assert_eq!(p.monitor().physical.last_success_ms(), Some(25));
+
+        data.pagefile = degenerate();
+        p.observe_cycle(&data, cycle, 25);
+        assert!(p.tooltip().text().contains("Pagefile: none"));
+        for free in [1, 2, 0] {
+            data.commit = Reading::Available(crate::status::CommitMetrics::new(8 * GIB, 8 * GIB - free));
+            p.observe_cycle(&data, cycle, 25);
+            assert!(p.tooltip().text().contains(&format!("headroom: {free} B")));
+        }
+        let _ = p.set_labels(TooltipLabels {
+            physical: "🚀".repeat(4096), russian: true, ..Default::default()
+        });
+        let ru = p.tooltip().text();
+        assert!(ru.starts_with("ОЗУ: 42%"));
+        assert!(ru.contains("Подкачка: нет"));
+        assert!(ru.ends_with("Запас: 0 Б"));
+        p.observe_cycle(&data, cycle, 50);
+        assert_eq!(p.tooltip().text(), ru);
+        p.note_resume(60);
+        let aged = p.tooltip().text();
+        assert_eq!(aged.matches("устар. 0с").count(), 4);
+        p.refresh_age(1_100);
+        assert_eq!(p.tooltip().text().matches("устар. 1с").count(), 4);
+        assert!(String::from_utf16(p.tooltip().units()).is_ok());
+    }
+
+    #[test]
+    fn tooltip_only_update_keeps_the_acknowledged_copy_until_success() {
+        let mut p = TrayPresenter::default();
+        let mut sink = FakeSink::new();
+        let _ = p.observe(&full(42));
+        assert_eq!(p.flush(0, &mut sink), FlushOutcome::Applied(TrayChange::Add));
+        let old = p.accepted.as_ref().unwrap().clone();
+        let _ = p.set_labels(TooltipLabels { physical: "RAM".into(), ..Default::default() });
+        sink.fail_next(1);
+        assert!(matches!(p.flush(1, &mut sink), FlushOutcome::Failed { .. }));
+        assert_eq!(p.accepted.as_ref().unwrap().tooltip, old.tooltip);
+        assert_ne!(p.tooltip(), &old.tooltip);
+        assert_eq!(p.flush(1_001, &mut sink), FlushOutcome::Applied(TrayChange::Add));
+        let installed = p.accepted.as_ref().unwrap();
+        assert_eq!(installed.token, old.token);
+        assert_eq!(&installed.tooltip, p.tooltip());
+        assert_eq!(p.pending_change(), TrayChange::None);
+        assert_eq!(sink.live.len(), 1);
     }
 
     #[test]

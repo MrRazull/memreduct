@@ -591,6 +591,23 @@ fn read_light_sample(
     }
 }
 
+// A completion and a regular cycle can share one WM_TIMER dispatch. Keep
+// the completion timestamp, and never reuse it across a slow history write
+// or for an automatic decision after the history has been validated.
+fn cycle_sample(
+    completion: Option<Sample>,
+    automatic: bool,
+    read_physical: impl FnOnce() -> Reading<MemoryMetrics>,
+    now_ms: impl Fn() -> u64,
+) -> Sample {
+    if !automatic && let Some(sample) = completion
+        && sample.fresh_usage_percent(now_ms(), 0).is_some()
+    {
+        return sample;
+    }
+    read_light_sample(read_physical, now_ms)
+}
+
 /// Builds the read-only snapshot for one timer cycle.
 ///
 /// The physical reading (`win::light_memory_reading`) is taken exactly once
@@ -606,10 +623,10 @@ fn read_light_sample(
 ///   `PagefileBuffer` is reused across heavy ticks.
 fn capture_snapshot(
     kind: SnapshotKind,
-    now_ms: impl FnOnce() -> u64,
+    sample: Sample,
     pagefile_buffer: &mut win::PagefileBuffer,
 ) -> MemorySnapshot {
-    let Sample { observed_at_ms, physical } = read_light_sample(win::light_memory_reading, now_ms);
+    let Sample { observed_at_ms, physical } = sample;
     match kind {
         SnapshotKind::Light => MemorySnapshot {
             observed_at_ms,
@@ -5380,24 +5397,19 @@ impl Host {
     /// that slot so a failed/suppressed post can no longer leave the job
     /// active forever. Completion still goes through the same coordinator
     /// path as the normal message.
-    fn poll_worker_completion(&mut self) {
-        let Some(record) = &self.worker else {
-            return;
-        };
+    fn poll_worker_completion(&mut self) -> Option<Sample> {
+        let record = self.worker.as_ref()?;
         if record.handle.as_ref().is_some_and(|handle| !handle.is_finished()) {
-            return;
+            return None;
         }
-        let Some(hwnd) = self.window.as_ref().map(Window::hwnd) else {
-            return;
-        };
-        let Some(record) = self.worker.take() else {
-            return;
-        };
-        self.log.line(&format!(
+        let hwnd = self.main_hwnd()?;
+        let record = self.worker.take()?;
+        self.log.line_args(format_args!(
             "worker: timer poll found completed job id={} generation={} (WM_APP_JOB_DONE not required)",
             record.id, record.generation
         ));
-        self.complete_worker(hwnd, record);
+        let sample = self.complete_worker(hwnd, record);
+        self.desktop.as_ref().map(|_| sample)
     }
 
     fn on_job_done(&mut self, hwnd: Hwnd, wparam: Wparam, lparam: Lparam) {
@@ -5438,7 +5450,7 @@ impl Host {
 
     /// Accepts an already-matched worker outcome. Shared by the posted
     /// message and by the UI timer's slot poll.
-    fn complete_worker(&mut self, hwnd: Hwnd, record: WorkerRecord) {
+    fn complete_worker(&mut self, hwnd: Hwnd, record: WorkerRecord) -> Sample {
         let now = self.now_ms();
         let WorkerRecord {
         id,
@@ -5556,6 +5568,7 @@ impl Host {
         if self.exiting {
             self.post_quit_once();
         }
+        sample
     }
 
     fn finish_desktop_cleanup(
@@ -5716,13 +5729,11 @@ impl Host {
         }
     }
 
-    fn handle_cycle(&mut self, cycle: TimerCycle, now: u64) {
+    fn handle_cycle(&mut self, cycle: TimerCycle, now: u64, completion: Option<Sample>) {
         let origin = self.origin;
-        let snapshot = capture_snapshot(
-            cycle.snapshot,
-            || runtime_ms(origin.elapsed().as_millis() as u64),
-            &mut self.pagefile_buffer,
-        );
+        let sample = cycle_sample(completion, cycle.auto_decision && self.auto_active(),
+            win::light_memory_reading, || self.now_ms());
+        let snapshot = capture_snapshot(cycle.snapshot, sample, &mut self.pagefile_buffer);
         let physical_percent = snapshot.physical.as_ref().and_then(|metrics| metrics.usage_percent);
         let kind = match cycle.snapshot {
             SnapshotKind::Light => "light",
@@ -6071,7 +6082,7 @@ impl Host {
         // A posted WM_APP_JOB_DONE is only an optimization. The worker has
         // already published its outcome in the slot before posting, so if the
         // post was lost the timer is still able to complete the active job.
-        self.poll_worker_completion();
+        let completion = self.poll_worker_completion();
         self.show_operation_progress();
         if self.menu_open && self.smoke.is_some() {
             // The menu's modal loop is running; do not take a cycle or exit
@@ -6101,7 +6112,7 @@ impl Host {
         }
         let auto_due = self.auto_timer_deadline.take().is_some_and(|due| now >= due);
         if let Some(cycle) = self.timer.on_timer(now) {
-            self.handle_cycle(cycle, now);
+            self.handle_cycle(cycle, now, completion);
             if let Some(smoke) = &mut self.smoke {
                 smoke.observe_cycle(cycle);
             }
@@ -7966,6 +7977,30 @@ mod tests {
     }
 
     #[test]
+    fn cycle_reuses_only_a_valid_same_millisecond_desktop_completion_without_auto() {
+        let recent = Sample::available(50, MemoryMetrics::from_total_used(100, 42));
+        let current = Sample::available(50, MemoryMetrics::from_total_used(100, 70));
+        for (prior, automatic, reuse) in [
+            (Some(recent), false, true),
+            (Some(recent), true, false),
+            (None, false, false),
+            (Some(Sample::unavailable(50)), false, false),
+            (Some(Sample::api_error(50, "fixture", 5)), false, false),
+            (Some(Sample::available(50, MemoryMetrics::default())), false, false),
+            (Some(Sample { observed_at_ms: 49, ..recent }), false, false),
+            (Some(Sample { observed_at_ms: 51, ..recent }), false, false),
+        ] {
+            let reads = Cell::new(0);
+            let result = cycle_sample(prior, automatic, || {
+                reads.set(reads.get() + 1);
+                current.physical
+            }, || 50);
+            assert_eq!(reads.get(), if reuse { 0 } else { 1 });
+            assert_eq!(result, if reuse { recent } else { current });
+        }
+    }
+
+    #[test]
     fn physical_sample_is_timestamped_after_the_read() {
         let clock_ms = std::cell::Cell::new(1_000);
         let physical = Reading::Available(MemoryMetrics::from_total_used(100, 90));
@@ -7985,7 +8020,7 @@ mod tests {
     #[test]
     fn light_snapshot_reads_only_physical_and_keeps_heavy_fields_unavailable() {
         let mut pagefile_buffer = win::PagefileBuffer::new();
-        let snapshot = capture_snapshot(SnapshotKind::Light, || 123, &mut pagefile_buffer);
+        let snapshot = capture_snapshot(SnapshotKind::Light, read_light_sample(win::light_memory_reading, || 123), &mut pagefile_buffer);
         assert_eq!(snapshot.observed_at_ms, 123);
         match &snapshot.physical {
             Reading::Available(metrics) => {
@@ -8002,7 +8037,7 @@ mod tests {
     #[test]
     fn heavy_snapshot_fills_pagefile_cache_and_commit_from_heavy_reader() {
         let mut pagefile_buffer = win::PagefileBuffer::new();
-        let snapshot = capture_snapshot(SnapshotKind::Heavy, || 456, &mut pagefile_buffer);
+        let snapshot = capture_snapshot(SnapshotKind::Heavy, read_light_sample(win::light_memory_reading, || 456), &mut pagefile_buffer);
         assert_eq!(snapshot.observed_at_ms, 456);
         assert!(matches!(snapshot.physical, Reading::Available(_)));
         match &snapshot.commit {
@@ -8044,10 +8079,10 @@ mod tests {
 
         // The same persistent buffer serves the next heavy cycle; the light
         // path still does not request any heavy fields.
-        let second = capture_snapshot(SnapshotKind::Heavy, || 789, &mut pagefile_buffer);
+        let second = capture_snapshot(SnapshotKind::Heavy, read_light_sample(win::light_memory_reading, || 789), &mut pagefile_buffer);
         assert!(matches!(second.pagefile, Reading::Available(_)));
         assert!(matches!(second.system_cache, Reading::Available(_)));
-        let light = capture_snapshot(SnapshotKind::Light, || 790, &mut pagefile_buffer);
+        let light = capture_snapshot(SnapshotKind::Light, read_light_sample(win::light_memory_reading, || 790), &mut pagefile_buffer);
         assert_eq!(light.pagefile, Reading::Unavailable);
         assert_eq!(light.system_cache, Reading::Unavailable);
         assert_eq!(light.commit, Reading::Unavailable);

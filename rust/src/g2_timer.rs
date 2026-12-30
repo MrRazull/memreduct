@@ -317,17 +317,19 @@ impl TimerDeadlines {
     /// external attempts and history restored before the first live attempt.
     pub fn from_scheduler(now_ms: MonoMillis, scheduler: &AutoScheduler) -> Self {
         let policy = scheduler.policy();
-        let status = scheduler.status();
-        let mut deadlines = Self::from_auto_status(now_ms, &policy, &status);
-        if !status.in_flight && (policy.interval_enabled || policy.threshold_enabled) {
-            deadlines.next_interval_deadline_ms = scheduler
-                .interval_remaining_ms(now_ms)
-                .map(|remaining| now_ms.saturating_add(remaining))
-                .filter(|&deadline| deadline > now_ms);
-            let expiry = now_ms.saturating_add(scheduler.pause_remaining_ms(now_ms));
-            deadlines.next_backoff_expiry_ms = (expiry > now_ms).then_some(expiry);
+        if scheduler.in_flight() || !(policy.interval_enabled || policy.threshold_enabled) {
+            return Self::default();
         }
-        deadlines
+
+        let future = |remaining| {
+            let deadline = now_ms.saturating_add(remaining);
+            (deadline > now_ms).then_some(deadline)
+        };
+        Self {
+            next_interval_deadline_ms: scheduler.interval_remaining_ms(now_ms).and_then(future),
+            next_backoff_expiry_ms: future(scheduler.pause_remaining_ms(now_ms)),
+            next_shell_retry_ms: None,
+        }
     }
 }
 
@@ -1396,6 +1398,77 @@ mod tests {
         assert_eq!(deadlines.next_interval_deadline_ms, Some(25_500));
         assert_eq!(deadlines.next_backoff_expiry_ms, Some(16_500));
         assert_eq!(scheduler.consecutive_failures(), 0);
+    }
+
+    #[test]
+    fn scheduler_deadlines_keep_pre_boot_history_and_external_pause() {
+        let policy = AutoPolicy {
+            interval_enabled: true,
+            interval_ms: 2_000,
+            min_pause_ms: 1_000,
+            ..AutoPolicy::default()
+        };
+        let history = crate::status::PersistedAutoHistory {
+            strict_success_unix_ms: Some(49_000),
+            auto_finished_unix_ms: Some(49_500),
+            consecutive_failures: 3,
+            ..Default::default()
+        };
+        // Both anchors predate the monotonic origin. The interval ends at
+        // -900 + 2,000, and the third failure's backoff ends at -400 + 4,000.
+        let mut scheduler = AutoScheduler::with_persisted_history(
+            policy, 100, 50_000, None, Some(history),
+        );
+        for (now, interval, pause) in [
+            (100, Some(1_100), Some(3_600)),
+            (1_100, None, Some(3_600)),
+            (3_500, None, Some(3_600)),
+        ] {
+            assert_eq!(TimerDeadlines::from_scheduler(now, &scheduler), TimerDeadlines {
+                next_interval_deadline_ms: interval,
+                next_backoff_expiry_ms: pause,
+                next_shell_retry_ms: None,
+            });
+        }
+
+        // The interval remains overdue while a later manual failure extends the pause.
+        scheduler.note_external_attempt(3_500, AttemptOutcome::Failure).unwrap();
+        let pause_only = TimerDeadlines {
+            next_backoff_expiry_ms: Some(4_500),
+            ..TimerDeadlines::default()
+        };
+        assert_eq!(TimerDeadlines::from_scheduler(3_600, &scheduler), pause_only);
+        scheduler.set_policy(AutoPolicy {
+            threshold_enabled: true,
+            interval_enabled: false,
+            ..policy
+        });
+        assert_eq!(TimerDeadlines::from_scheduler(3_600, &scheduler), pause_only);
+        assert_eq!(TimerDeadlines::from_scheduler(4_500, &scheduler), TimerDeadlines::default());
+    }
+
+    #[test]
+    fn scheduler_deadlines_handle_reversed_and_saturated_clocks() {
+        let policy = AutoPolicy {
+            interval_enabled: true,
+            interval_ms: 1_000,
+            min_pause_ms: 100,
+            ..AutoPolicy::default()
+        };
+        // A synthetic time before the success gives zero elapsed pause.
+        let scheduler = AutoScheduler::with_last_success(policy, Some(100));
+        assert_eq!(TimerDeadlines::from_scheduler(50, &scheduler), TimerDeadlines {
+            next_interval_deadline_ms: Some(1_100),
+            next_backoff_expiry_ms: Some(150),
+            next_shell_retry_ms: None,
+        });
+        let scheduler = AutoScheduler::with_last_success(policy, Some(u64::MAX - 5));
+        assert_eq!(TimerDeadlines::from_scheduler(u64::MAX - 1, &scheduler), TimerDeadlines {
+            next_interval_deadline_ms: Some(u64::MAX),
+            next_backoff_expiry_ms: Some(u64::MAX),
+            next_shell_retry_ms: None,
+        });
+        assert_eq!(TimerDeadlines::from_scheduler(u64::MAX, &scheduler), TimerDeadlines::default());
     }
 
     #[test]

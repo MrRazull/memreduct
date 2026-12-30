@@ -59,9 +59,24 @@ impl Text {
 struct DisplayedReadings {
     memory: [Option<MemoryMetrics>; 3],
     commit: Option<(CommitMetrics, bool)>,
+    level: Option<(Pressure, u8, bool)>,
 }
 
 impl DisplayedReadings {
+    fn show_level(
+        &mut self, percent: Option<u32>, levels: [u32; 2], russian: bool,
+        set: impl FnOnce(&str) -> bool,
+    ) -> Pressure {
+        let pressure = Pressure::from_percent(percent, levels);
+        // The text depends on the active threshold, not the exact RAM usage.
+        // Keep paint independent of a failed text update and retry next time.
+        let next = percent.map(|_| (pressure, pressure.threshold(levels), russian));
+        if next.is_none() || self.level != next {
+            self.level = if set(&pressure.caption(percent, levels, russian)) { next } else { None };
+        }
+        pressure
+    }
+
     fn changes(&mut self, monitor: &MemoryMonitor) -> ([bool; 3], bool) {
         fn fresh<T: Copy>(history: &MetricHistory<T>, now: u64) -> Option<T> {
             history.value().copied().filter(|_| history.stale_age_ms(now).is_none())
@@ -353,8 +368,7 @@ impl Dashboard {
         let ru = labels.language() == "Русский";
         let percent = monitor.physical.value().and_then(|m| m.usage_percent)
             .filter(|_| monitor.physical.stale_age_ms(now).is_none());
-        let pressure = Pressure::from_percent(percent, levels);
-        self.level.set(&pressure.caption(percent, levels, ru));
+        let pressure = self.displayed.show_level(percent, levels, ru, |text| self.level.set(text));
         if pressure != self.pressure {
             self.pressure = pressure;
             PAINT.with(|state| {
@@ -597,13 +611,17 @@ impl Pressure {
         }
     }
 
-    fn caption(self, percent: Option<u32>, [warning, danger]: [u32; 2], russian: bool) -> String {
-        if percent.is_none() { return String::new(); }
+    fn threshold(self, [warning, danger]: [u32; 2]) -> u8 {
         let threshold = match self {
             Self::Normal => warning.min(danger),
             Self::Warning => warning,
             Self::Danger => danger,
         };
+        threshold.min(100) as u8
+    }
+
+    fn caption(self, percent: Option<u32>, levels: [u32; 2], russian: bool) -> String {
+        if percent.is_none() { return String::new(); }
         // Automatic cleanup has an independent trigger in the rules card.
         let label = match (russian, self) {
             (true, Self::Normal) => "Цвет значка до",
@@ -611,7 +629,7 @@ impl Pressure {
             (false, Self::Normal) => "Icon color below",
             (false, _) => "Icon color from",
         };
-        format!("{label} {}%", threshold.min(100))
+        format!("{label} {}%", self.threshold(levels))
     }
 }
 
@@ -890,6 +908,40 @@ mod tests {
         assert_eq!(line(Some(20), [80, 60], false), "Icon color below 60%");
         assert_eq!(line(Some(60), [80, 60], false), "Icon color from 60%");
         assert_eq!(line(Some(100), [101, 105], true), "Цвет значка от 100%");
+    }
+
+    #[test]
+    fn level_reuses_only_successful_fresh_captions_and_always_reports_the_color() {
+        let mut shown = DisplayedReadings::default();
+        let levels = [62, 88];
+        let mut formats = 0;
+        for i in 0..120 {
+            let pressure = shown.show_level(Some(70 + i % 2), levels, false, |text| {
+                formats += 1;
+                assert_eq!(text, "Icon color from 62%");
+                true
+            });
+            assert_eq!(pressure, Pressure::Warning);
+        }
+        assert_eq!(formats, 1);
+        for (percent, levels, ru, expected, ok, color) in [
+            (Some(70), [65, 88], false, "Icon color from 65%", true, Pressure::Warning),
+            (Some(70), [65, 88], true, "Цвет значка от 65%", true, Pressure::Warning),
+            (Some(88), levels, true, "Цвет значка от 88%", false, Pressure::Danger),
+            (Some(88), levels, true, "Цвет значка от 88%", true, Pressure::Danger),
+            (None, levels, true, "", false, Pressure::Normal),
+            (None, levels, true, "", true, Pressure::Normal),
+            (Some(88), levels, true, "Цвет значка от 88%", true, Pressure::Danger),
+        ] {
+            let mut called = false;
+            let pressure = shown.show_level(percent, levels, ru, |text| {
+                called = true;
+                assert_eq!(text, expected);
+                ok
+            });
+            assert!(called);
+            assert_eq!(pressure, color);
+        }
     }
 
     #[test]
