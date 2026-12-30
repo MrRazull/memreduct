@@ -183,6 +183,13 @@ try {
 
     Invoke-Package -Arguments @('-VerifyOnly', '-PackagePath', $stage)
     Write-Host 'PASS baseline staging verify'
+    $guide = [IO.File]::ReadAllText((Join-Path $stage 'README.txt'), [Text.UTF8Encoding]::new($false,$true))
+    if (!$guide.Contains('Распакуйте архив целиком') -or !$guide.Contains('Extract the whole ZIP') -or
+        !$guide.Contains('app\memreduct-rs-gui.exe') -or $guide -cmatch '\\u[0-9a-fA-F]{4}' -or
+        $guide.Contains([char]0xfffd)) {
+        throw 'Expected a readable UTF-8 portable guide in Russian and English'
+    }
+    Write-Host 'PASS UTF-8 portable guide and desktop launch instructions'
     # Exercise both VERSIONINFO reads beyond MAX_PATH, including rejection
     # of a role swap with regenerated hashes in the same deep directory.
     $longRoot = Join-Path $work 'long-path'

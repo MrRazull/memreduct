@@ -44,7 +44,7 @@ jobs:
     env:
       # One initial attempt of one direct push. The approval script independently
       # checks the event, commit, native runner, existing token and artifact pins.
-      MR_REQUIRE_HOSTED: ${{ github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == '4c0c6272ef4b4436729ff7e8be29dcef743ba99a' && github.event.after == github.sha && github.event.forced == false }}
+      MR_REQUIRE_HOSTED: ${{ github.repository == 'MrRazull/memreduct' && github.event_name == 'push' && github.ref == 'refs/heads/codex/rust-windows-preview' && github.run_attempt == 1 && github.event.before == '8294df64c633bd5e9b260eb19ca2eb461eb5a797' && github.event.after == github.sha && github.event.forced == false }}
       MR_ARCH: ${{ matrix.arch }}
       MR_PUSH_BASE: ${{ github.event.before }}
     steps:

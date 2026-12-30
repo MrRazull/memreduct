@@ -64,7 +64,7 @@ fn permitted() -> bool {
         ("GITHUB_REF", "refs/heads/codex/rust-windows-preview"),
         ("GITHUB_EVENT_NAME", "push"),
         ("GITHUB_RUN_ATTEMPT", "1"),
-        ("MR_PUSH_BASE", "4c0c6272ef4b4436729ff7e8be29dcef743ba99a"),
+        ("MR_PUSH_BASE", "8294df64c633bd5e9b260eb19ca2eb461eb5a797"),
         ("MEMREDUCT_DISPOSABLE_PROBE", "volume-80"),
     ];
     if std::env::args_os().len() != 1
