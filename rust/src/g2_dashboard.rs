@@ -7,7 +7,7 @@ use crate::g2_locale::{Labels, PreviewText, ids};
 pub(crate) use crate::g2_icon::memory_amount;
 use crate::g2_icon::stale_text;
 use crate::g2_win_gui::{self as win, Font, Hwnd, Lparam, Lresult, Rect, TextAlignment, Wparam};
-use crate::status::{MemoryMetrics, MemoryMonitor, MetricHistory, Reading};
+use crate::status::{CommitMetrics, MemoryMetrics, MemoryMonitor, MetricHistory, Reading};
 use crate::win::Win32Error;
 
 pub(crate) const DEFAULT_SIZE: (i32, i32) = (548, 558);
@@ -39,11 +39,43 @@ impl Text {
         Ok(Self { hwnd: win::create_display_text(parent, id, alignment)?, last: String::new() })
     }
 
-    fn set(&mut self, text: &str) {
-        if self.last != text && win::set_window_text(self.hwnd, text).is_ok() {
-            self.last.clear();
-            self.last.push_str(text);
+    fn set(&mut self, text: &str) -> bool {
+        if self.last == text { return true; }
+        if win::set_window_text(self.hwnd, text).is_err() { return false; }
+        self.last.clear();
+        self.last.push_str(text);
+        true
+    }
+
+    fn set_marked(&mut self, text: &str, age: Option<u64>, ru: bool) -> bool {
+        if age.is_none() { self.set(text) } else { self.set(&marked(text, age, ru)) }
+    }
+}
+
+// Keep only the numeric inputs of successfully displayed, fresh readings.
+// Errors, missed deadlines and resume always go through normal formatting;
+// this also makes the first successful recovery repaint identical numbers.
+#[derive(Default)]
+struct DisplayedReadings {
+    memory: [Option<MemoryMetrics>; 3],
+    commit: Option<(CommitMetrics, bool)>,
+}
+
+impl DisplayedReadings {
+    fn changes(&mut self, monitor: &MemoryMonitor) -> ([bool; 3], bool) {
+        fn fresh<T: Copy>(history: &MetricHistory<T>, now: u64) -> Option<T> {
+            history.value().copied().filter(|_| history.stale_age_ms(now).is_none())
         }
+        fn changed<T: Copy + Eq>(last: &mut Option<T>, next: Option<T>) -> bool {
+            let refresh = next.is_none() || *last != next;
+            *last = next;
+            refresh
+        }
+        let now = monitor.now_ms;
+        let readings = [&monitor.physical, &monitor.pagefile, &monitor.system_cache];
+        let memory = std::array::from_fn(|i| changed(&mut self.memory[i], fresh(readings[i], now)));
+        let commit = fresh(&monitor.commit, now).map(|value| (value, monitor.between_peak_bytes().is_some()));
+        (memory, changed(&mut self.commit, commit))
     }
 }
 
@@ -68,14 +100,18 @@ impl Metric {
         })
     }
 
-    fn show_percent(&mut self, percent: Option<u32>, suffix: &str) {
-        let text = percent.map_or_else(|| "—".to_owned(), |value| format!("{value}%{suffix}"));
-        self.percent.set(&text);
+    fn show_percent(&mut self, percent: Option<u32>, suffix: Option<&str>) -> bool {
+        let applied = match (percent, suffix) {
+            (None, _) => self.percent.set("—"),
+            (Some(value), Some(suffix)) => self.percent.set(&format!("{value}% {suffix}")),
+            (Some(value), None) => self.percent.set(&format!("{value}%")),
+        };
         let position = percent.unwrap_or(0);
         if self.position != position {
             win::set_memory_bar(self.bar, position);
             self.position = position;
         }
+        applied
     }
 }
 
@@ -89,6 +125,7 @@ struct DashboardFonts {
 
 pub(crate) struct Dashboard {
     parent: Hwnd,
+    displayed: DisplayedReadings,
     metrics: [Metric; 3],
     level: Text,
     physical_available: Text,
@@ -116,6 +153,7 @@ impl Dashboard {
         } else { None };
         Ok(Self {
             parent,
+            displayed: DisplayedReadings::default(),
             metrics: [
                 Metric::new(parent, 0, true)?,
                 Metric::new(parent, 1, false)?,
@@ -174,7 +212,12 @@ impl Dashboard {
         Ok(())
     }
 
+    pub(crate) fn invalidate_readings(&mut self) {
+        self.displayed = DisplayedReadings::default();
+    }
+
     pub(crate) fn set_rtl(&mut self, rtl: bool) {
+        if self.rtl != rtl { self.invalidate_readings(); }
         self.rtl = rtl;
         for metric in &self.metrics {
             for hwnd in [metric.title.hwnd, metric.percent.hwnd, metric.detail.hwnd, metric.bar] {
@@ -328,42 +371,43 @@ impl Dashboard {
                 win::color_memory_bar(self.metrics[0].bar, palette.usage(pressure), palette.track);
             }
         }
-        let physical_title = if ru { "Оперативная память" }
-            else { labels.text(ids::IDS_GROUP_1) };
+        let (changed, commit_changed) = self.displayed.changes(monitor);
+        if !commit_changed && !changed.contains(&true) { return; }
 
         let amount = |bytes| memory_amount(bytes, ru);
         let available = |bytes| available_text(labels.text(ids::IDS_ITEM_2), &amount(bytes), self.rtl);
         let of = PreviewText::Of.get(labels);
-        let current = PreviewText::Current.get(labels);
-        let peak = PreviewText::Peak.get(labels);
         let pending = PreviewText::ReadingMemory.get(labels);
         let unavailable = PreviewText::Unavailable.get(labels);
 
-        let readings = [
-            (physical_title, &monitor.physical),
-            (labels.pagefile_title(), &monitor.pagefile),
-            (labels.cache_title(), &monitor.system_cache),
-        ];
-        let suffix = format!(" {}", PreviewText::OfPeak.get(labels));
         for (index, metric) in self.metrics.iter_mut().enumerate() {
-            let (title, reading) = readings[index];
-            metric.title.set(&marked(title, reading.stale_age_ms(now), ru));
+            if !changed[index] { continue; }
+            let (title, reading) = match index {
+                0 => (if ru { "Оперативная память" } else { labels.text(ids::IDS_GROUP_1) }, &monitor.physical),
+                1 => (labels.pagefile_title(), &monitor.pagefile),
+                _ => (labels.cache_title(), &monitor.system_cache),
+            };
+            let mut applied = metric.title.set_marked(title, reading.stale_age_ms(now), ru);
             let value = reading.value();
-            metric.show_percent(value.and_then(|m| m.usage_percent), if index == 2 { &suffix } else { "" });
+            let suffix = (index == 2).then(|| PreviewText::OfPeak.get(labels));
+            applied &= metric.show_percent(value.and_then(|m| m.usage_percent), suffix);
             let detail = reading_text(reading, pending, unavailable, |m: &MemoryMetrics| {
+                if index == 1 && m.total_bytes == 0 { return PreviewText::NoPagefile.get(labels).to_owned(); }
                 let (used, total) = (amount(m.used_bytes), amount(m.total_bytes));
                 match index {
                     0 => format!("{} {used} {of} {total}", PreviewText::Used.get(labels)),
-                    1 if m.total_bytes == 0 => PreviewText::NoPagefile.get(labels).to_owned(),
                     1 => format!("{used} / {total}  ·  {}", available(m.available_bytes)),
-                    _ => format!("{current} {used}  ·  {peak} {total}"),
+                    _ => format!("{} {used}  ·  {} {total}", PreviewText::Current.get(labels), PreviewText::Peak.get(labels)),
                 }
             });
-            metric.detail.set(&detail);
+            applied &= metric.detail.set(&detail);
+            if index == 0 {
+                let free = value.map_or_else(String::new, |m| available(m.available_bytes));
+                applied &= self.physical_available.set(&free);
+            }
+            if !applied { self.displayed.memory[index] = None; }
         }
-        let free = monitor.physical.value()
-            .map_or_else(String::new, |m| available(m.available_bytes));
-        self.physical_available.set(&free);
+        if !commit_changed { return; }
         let age = monitor.commit.stale_age_ms(now);
         let headroom_label = match (ru, age.is_some()) {
             (true, false) => "Запас до лимита выделения",
@@ -375,14 +419,14 @@ impl Dashboard {
             || if monitor.commit.latest().is_some() { unavailable } else { "—" }.to_owned(),
             |m| amount(m.available_bytes),
         );
-        self.headroom.set(&marked(&available_text(headroom_label, &headroom, self.rtl), age, ru));
+        let mut applied = self.headroom.set_marked(&available_text(headroom_label, &headroom, self.rtl), age, ru);
         let title = if age.is_some() {
             if ru { "Выделено" } else { "Commit" }
         } else { PreviewText::Commit.get(labels) };
-        self.commit_title.set(&marked(title, age, ru));
+        applied &= self.commit_title.set_marked(title, age, ru);
         let commit = reading_text(&monitor.commit, pending, unavailable,
             |m| format!("{} {of} {}", amount(m.committed_bytes), amount(m.limit_bytes)));
-        self.commit_value.set(&commit);
+        applied &= self.commit_value.set(&commit);
         let peak = monitor.commit.value().and_then(|value| value.peak_bytes);
         let title = match (ru, monitor.between_peak_bytes().is_some()) {
             (true, true) => "Новый пик выделения между опросами",
@@ -391,7 +435,8 @@ impl Dashboard {
             (false, false) => "Commit peak since startup",
         };
         let peak = peak.map_or_else(|| "—".to_owned(), amount);
-        self.commit_peak.set(&marked(&format!("{title} · {peak}"), age, ru));
+        applied &= self.commit_peak.set_marked(&format!("{title} · {peak}"), age, ru);
+        if !applied { self.displayed.commit = None; }
     }
 
     pub(crate) fn show_rules(&mut self, threshold: &str, interval: &str) {
@@ -932,6 +977,87 @@ mod tests {
                 assert!(content - button - px(6) >= restart);
             }
         }
+    }
+
+    #[test]
+    fn fresh_channel_formatting_follows_visible_sampling_without_losing_byte_changes() {
+        use crate::status::MemorySnapshot;
+        // The visible window samples RAM once a second and the other channels
+        // every other second. Never use an equal integer percent as a shortcut.
+        for changing in [false, true] {
+            let mut monitor = MemoryMonitor::default();
+            let mut shown = DisplayedReadings::default();
+            let mut passes = [0; 4];
+            for tick in 0..120u64 {
+                let at = tick * 1_000;
+                let used = 1_000_000_000 + if changing { tick * 4_096 } else { 0 };
+                let metric = Reading::Available(MemoryMetrics::from_total_used(2_000_000_000, used));
+                let snapshot = MemorySnapshot {
+                    observed_at_ms: at, physical: metric, pagefile: metric, system_cache: metric,
+                    commit: Reading::Available(CommitMetrics { peak_bytes: Some(1_500_000_000),
+                        ..CommitMetrics::new(2_000_000_000, used) }),
+                };
+                if tick % 2 == 0 {
+                    monitor.observe_full(&snapshot, at, 1_500, 2_500);
+                } else {
+                    monitor.observe_light(snapshot.sample(), at, 1_500);
+                }
+                assert_eq!(snapshot.sample().usage_percent(), Some(50));
+                let ([ram, page, cache], commit) = shown.changes(&monitor);
+                for (count, change) in passes.iter_mut().zip([ram, page, cache, commit]) {
+                    *count += u32::from(change);
+                }
+            }
+            assert_eq!(passes, if changing { [120, 60, 60, 60] } else { [1; 4] });
+            println!("120 ticks, changing={changing}, formats per channel={passes:?}, fixed bytes={}",
+                     std::mem::size_of::<DisplayedReadings>());
+        }
+    }
+
+    #[test]
+    fn unchanged_bytes_never_hide_errors_staleness_resume_or_a_new_peak_caption() {
+        use crate::status::MemorySnapshot;
+        let mut monitor = MemoryMonitor::default();
+        let mut shown = DisplayedReadings::default();
+        let all = ([true; 3], true);
+        let none = ([false; 3], false);
+        assert_eq!(shown.changes(&monitor), all);
+        let metric = Reading::Available(MemoryMetrics::from_total_used(100, 50));
+        let mut snapshot = MemorySnapshot {
+            observed_at_ms: 0, physical: metric, pagefile: metric, system_cache: metric,
+            commit: Reading::Available(CommitMetrics { peak_bytes: Some(60), ..CommitMetrics::new(100, 50) }),
+        };
+        monitor.observe_full(&snapshot, 0, 1_500, 2_500);
+        assert_eq!(shown.changes(&monitor), all);
+        assert_eq!(shown.changes(&monitor), none);
+        snapshot.observed_at_ms = 1_000;
+        snapshot.commit = Reading::Available(CommitMetrics { peak_bytes: Some(70), ..CommitMetrics::new(100, 50) });
+        monitor.observe_full(&snapshot, 1_000, 1_500, 2_500);
+        assert_eq!(monitor.between_peak_bytes(), Some(70));
+        assert_eq!(shown.changes(&monitor), ([false; 3], true));
+        snapshot.observed_at_ms = 2_000;
+        monitor.observe_full(&snapshot, 2_000, 1_500, 2_500);
+        assert_eq!(monitor.between_peak_bytes(), None);
+        assert_eq!(shown.changes(&monitor), ([false; 3], true));
+        monitor.refresh_age(3_501);
+        assert_eq!(shown.changes(&monitor), ([true, false, false], false));
+        monitor.note_resume(3_502);
+        assert_eq!(shown.changes(&monitor), all);
+        snapshot.observed_at_ms = 4_000;
+        monitor.observe_full(&snapshot, 4_000, 1_500, 2_500);
+        assert_eq!(shown.changes(&monitor), all);
+        snapshot.observed_at_ms = 5_000;
+        snapshot.pagefile = Reading::ApiError { api: "fixture", code: 5 };
+        monitor.observe_full(&snapshot, 5_000, 1_500, 2_500);
+        for at in [5_000, 6_000] {
+            monitor.refresh_age(at);
+            assert_eq!(shown.changes(&monitor), ([false, true, false], false));
+        }
+        snapshot.observed_at_ms = 6_001;
+        snapshot.pagefile = metric;
+        monitor.observe_full(&snapshot, 6_001, 1_500, 2_500);
+        assert_eq!(shown.changes(&monitor), ([false, true, false], false));
+        assert_eq!(shown.changes(&monitor), none);
     }
 
     #[test]

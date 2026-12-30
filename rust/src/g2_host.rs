@@ -130,11 +130,11 @@ fn queue_resume_refresh(timer: &mut AdaptiveTimer, event: Wparam) -> bool {
 #[derive(Clone)]
 struct Logger {
     origin: Instant,
-    inner: Arc<Mutex<LoggerInner>>,
+    inner: Option<Arc<Mutex<LoggerInner>>>,
 }
 
 struct LoggerInner {
-    file: Option<File>,
+    file: File,
     stdout: bool,
 }
 
@@ -146,18 +146,21 @@ impl Logger {
         let file = OpenOptions::new().create_new(true).write(true).open(path)?;
         Ok(Self {
             origin,
-            inner: Arc::new(Mutex::new(LoggerInner { file: Some(file), stdout: true })),
+            inner: Some(Arc::new(Mutex::new(LoggerInner { file, stdout: true }))),
         })
     }
 
     fn line(&self, message: &str) {
+        self.line_args(format_args!("{message}"));
+    }
+
+    fn line_args(&self, message: std::fmt::Arguments<'_>) {
+        let Some(inner) = &self.inner else { return; };
         let elapsed_ms = self.origin.elapsed().as_millis();
         let line = format!("[t={elapsed_ms:>6}ms] {message}");
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(file) = guard.file.as_mut() {
-                let _ = writeln!(file, "{line}");
-                let _ = file.flush();
-            }
+        if let Ok(mut guard) = inner.lock() {
+            let _ = writeln!(guard.file, "{line}");
+            let _ = guard.file.flush();
             if guard.stdout {
                 let mut stdout = std::io::stdout().lock();
                 if writeln!(stdout, "{line}").and_then(|()| stdout.flush()).is_err() {
@@ -168,7 +171,7 @@ impl Logger {
     }
 
     fn silent(origin: Instant) -> Self {
-        Self { origin, inner: Arc::new(Mutex::new(LoggerInner { file: None, stdout: false })) }
+        Self { origin, inner: None }
     }
 }
 
@@ -714,7 +717,7 @@ impl TraySink for RealTraySink {
             Ok(icon) => {
                 self.icons.push((token, icon));
                 self.stats.created += 1;
-                self.log.line(&format!(
+                self.log.line_args(format_args!(
                     "tray: rendered HICON token={} text={text:?} percent={:?}",
                     token.0, key.percent
                 ));
@@ -722,7 +725,7 @@ impl TraySink for RealTraySink {
             }
             Err(error) => {
                 self.stats.render_failures += 1;
-                self.log.line(&format!(
+                self.log.line_args(format_args!(
                     "tray: render_tray_icon failed: {error} (token {} has no icon)",
                     token.0
                 ));
@@ -742,7 +745,7 @@ impl TraySink for RealTraySink {
                 };
                 let Some(hicon) = self.icon(token) else {
                     self.stats.failures += 1;
-                    self.log.line(&format!("tray: unknown icon token {}", token.0));
+                    self.log.line_args(format_args!("tray: unknown icon token {}", token.0));
                     return false;
                 };
                 let data = NotifyIconDataW::new(self.hwnd, TRAY_ICON_ID)
@@ -768,7 +771,7 @@ impl TraySink for RealTraySink {
                         );
                         let reused = action == NotifyIconAction::Modify;
                         let method = if reused { "NIM_MODIFY reused icon" } else { "NIM_ADD ok" };
-                        self.log.line(&format!(
+                        self.log.line_args(format_args!(
                             "tray: {method}; NIM_SETVERSION({}) ok={version_ok}",
                             g2_win_gui::NOTIFYICON_VERSION_4
                         ));
@@ -777,7 +780,7 @@ impl TraySink for RealTraySink {
                     }
                 } else {
                     self.stats.failures += 1;
-                    self.log.line(&format!("tray: {change:?} failed (Shell_NotifyIconW=false)"));
+                    self.log.line_args(format_args!("tray: {change:?} failed (Shell_NotifyIconW=false)"));
                 }
                 accepted.is_some()
             }
@@ -4780,6 +4783,11 @@ impl Host {
             desktop.hotkey_startup_error = None;
         }
         desktop.labels = desktop.catalog.select(desktop.settings.language.as_deref());
+        // A catalog switch can change every caption even when both languages
+        // are LTR. Invalidate before any fallible editor updates or Win32 calls.
+        if let Some(dashboard) = self.dashboard.as_mut() {
+            dashboard.invalidate_readings();
+        }
         self.coordinator.set_policy(desktop_policy(desktop));
         let _ = self.tray.set_labels(tooltip_labels(&desktop.labels));
         if let Some(hwnd) = hwnd {
@@ -5187,10 +5195,10 @@ impl Host {
         }
         let number = self.auto_evaluations + 1;
         let sample = self.last_sample;
-        let sample_physical = match sample.and_then(|value| value.usage_percent()) {
-            Some(percent) => format!("{percent}%"),
-            None => "n/a".to_owned(),
-        };
+        let sample_physical = self.smoke.as_ref().map(|_| {
+            sample.and_then(|value| value.usage_percent())
+                .map_or_else(|| "n/a".to_owned(), |percent| format!("{percent}%"))
+        }).unwrap_or_default();
         let hwnd = self
             .window
             .as_ref()
@@ -5209,7 +5217,7 @@ impl Host {
                 self.update_dashboard_status();
                 self.auto_starts += 1;
                 self.jobs_started += 1;
-                self.log.line(&format!(
+                self.log.line_args(format_args!(
                     "auto: eval#{number} at {now} ms ({context}) sample_physical={sample_physical} -> \
                      Started job id={} source={:?} triggers={:?} started_ms={} generation={} \
                      (FakeBackend only; elevation SIMULATED)",
@@ -5221,7 +5229,7 @@ impl Host {
                 wait_remaining_ms,
             } => {
                 self.auto_throttled += 1;
-                self.log.line(&format!(
+                self.log.line_args(format_args!(
                     "auto: eval#{number} at {now} ms ({context}) sample_physical={sample_physical} -> \
                      Throttled triggers={triggers:?} wait_remaining_ms={wait_remaining_ms} \
                      (min_pause/backoff; no start)"
@@ -5229,13 +5237,13 @@ impl Host {
             }
             AutoEvaluation::Idle => {
                 self.auto_idle += 1;
-                self.log.line(&format!(
+                self.log.line_args(format_args!(
                     "auto: eval#{number} at {now} ms ({context}) sample_physical={sample_physical} -> Idle"
                 ));
             }
             AutoEvaluation::Deferred { active_id } => {
                 self.auto_deferred += 1;
-                self.log.line(&format!(
+                self.log.line_args(format_args!(
                     "auto: eval#{number} at {now} ms ({context}) sample_physical={sample_physical} -> \
                      Deferred active_id={active_id} (auto_reeval pending; no decide while a job is active)"
                 ));
@@ -5243,17 +5251,17 @@ impl Host {
             AutoEvaluation::StartFailed { triggers, reason } => {
                 self.show_worker_start_failure(true, reason);
                 self.auto_start_failures += 1;
-                self.log.line(&format!(
+                self.log.line_args(format_args!(
                     "auto: eval#{number} at {now} ms ({context}) sample_physical={sample_physical} -> \
                      StartFailed triggers={triggers:?} reason={reason:?} (no retry here)"
                 ));
             }
             AutoEvaluation::Closing => {
                 self.log
-                    .line(&format!("auto: eval#{number} at {now} ms ({context}) -> Closing"));
+                    .line_args(format_args!("auto: eval#{number} at {now} ms ({context}) -> Closing"));
             }
             AutoEvaluation::Inconsistent => {
-                self.log.line(&format!(
+                self.log.line_args(format_args!(
                     "auto: eval#{number} at {now} ms ({context}) -> Inconsistent \
                      (scheduler in_flight without an active job)"
                 ));
@@ -5720,11 +5728,11 @@ impl Host {
             SnapshotKind::Light => "light",
             SnapshotKind::Heavy => "heavy",
         };
-        let cycle_name = match cycle.kind {
+        let cycle_name = self.smoke.as_ref().map(|_| match cycle.kind {
             CycleKind::Periodic { tick } => format!("periodic#{tick}"),
             CycleKind::Refresh { reason } => format!("refresh({reason:?})"),
-        };
-        if self.smoke.is_some() {
+        });
+        if let Some(cycle_name) = &cycle_name {
         let metrics_percent = |metrics: &MemoryMetrics| match metrics.usage_percent {
             Some(value) => format!("{value}%"),
             None => "n/a".to_owned(),
@@ -5817,7 +5825,8 @@ impl Host {
         }
 
         if self.auto_active() && cycle.auto_decision {
-            let context = format!("cycle={cycle_name} mode={:?} snapshot={kind}", cycle.mode);
+            let context = cycle_name.map(|name| format!("cycle={name} mode={:?} snapshot={kind}", cycle.mode))
+                .unwrap_or_default();
             self.evaluate_auto_now(self.now_ms(), &context);
         }
     }
@@ -6877,6 +6886,34 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn silent_desktop_skips_formatting_while_smoke_keeps_its_log() {
+        struct CountDisplay(Cell<usize>);
+        impl std::fmt::Display for CountDisplay {
+            fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.set(self.0.get() + 1);
+                out.write_str("Idle")
+            }
+        }
+        let value = CountDisplay(Cell::new(0));
+        let desktop = Logger::silent(Instant::now());
+        for _ in 0..120 {
+            desktop.line_args(format_args!("auto: {value}"));
+        }
+        assert_eq!(value.0.get(), 0);
+
+        let folder = TempProfile::new(b"");
+        let path = folder.dir.join("smoke.log");
+        let smoke = Logger::smoke(&path, Instant::now()).unwrap();
+        smoke.inner.as_ref().unwrap().lock().unwrap().stdout = false;
+        smoke.line_args(format_args!("auto: {value}"));
+        smoke.clone().line("second line");
+        assert_eq!(value.0.get(), 1);
+        let log = std::fs::read_to_string(path).unwrap();
+        let messages: Vec<_> = log.lines().map(|line| line.split_once("ms] ").unwrap().1).collect();
+        assert_eq!(messages, ["auto: Idle", "second line"]);
     }
 
     fn report_with(

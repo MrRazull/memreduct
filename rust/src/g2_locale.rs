@@ -80,6 +80,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// Name of the language file next to the executable
@@ -447,7 +448,36 @@ pub fn decode_lng(bytes: &[u8]) -> Result<String, LocaleError> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LanguageStrings {
     name: String,
-    entries: BTreeMap<u16, String>,
+    text: String,
+    entries: Vec<(u16, Range<usize>)>,
+}
+
+impl LanguageStrings {
+    // Keep a single text allocation per language. The temporary map orders
+    // the IDs, so equivalent sections remain equal regardless of file order.
+    fn new(name: &str, values: BTreeMap<u16, &str>) -> Self {
+        let mut text = String::with_capacity(values.values().map(|value| value.len()).sum());
+        let entries = values
+            .into_iter()
+            .map(|(id, value)| {
+                let start = text.len();
+                text.push_str(value);
+                (id, start..text.len())
+            })
+            .collect();
+        Self {
+            name: name.to_owned(),
+            text,
+            entries,
+        }
+    }
+
+    fn get(&self, id: u16) -> Option<&str> {
+        let index = self.entries.binary_search_by_key(&id, |(key, _)| *key).ok()?;
+        self.text
+            .get(self.entries[index].1.clone())
+            .filter(|value| !value.is_empty())
+    }
 }
 
 /// Parsed `memreduct.lng`: an ordered list of language sections.
@@ -472,7 +502,7 @@ impl LocaleCatalog {
     #[must_use]
     pub fn parse(text: &str) -> Self {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let mut languages: Vec<LanguageStrings> = Vec::new();
+        let mut languages: Vec<(&str, BTreeMap<u16, &str>)> = Vec::new();
         let mut current: Option<usize> = None;
 
         for raw_line in text.split('\n') {
@@ -487,13 +517,10 @@ impl LocaleCatalog {
                     current = None;
                     continue;
                 }
-                let index = match languages.iter().position(|language| language.name == name) {
+                let index = match languages.iter().position(|(existing, _)| *existing == name) {
                     Some(index) => index,
                     None => {
-                        languages.push(LanguageStrings {
-                            name: name.to_owned(),
-                            entries: BTreeMap::new(),
-                        });
+                        languages.push((name, BTreeMap::new()));
                         languages.len() - 1
                     }
                 };
@@ -513,13 +540,14 @@ impl LocaleCatalog {
             let Ok(id) = key.parse::<u16>() else {
                 continue;
             };
-            let language = &mut languages[index];
             // First occurrence wins, including an empty value (C _r_parseini).
-            if !language.entries.contains_key(&id) {
-                language.entries.insert(id, value.to_owned());
-            }
+            languages[index].1.entry(id).or_insert(value);
         }
 
+        let languages = languages
+            .into_iter()
+            .map(|(name, values)| LanguageStrings::new(name, values))
+            .collect();
         Self { languages }
     }
 
@@ -547,11 +575,7 @@ impl LocaleCatalog {
     #[must_use]
     pub fn raw_string(&self, language: &str, id: u16) -> Option<&str> {
         let language = &self.languages[self.language_index(language)?];
-        language
-            .entries
-            .get(&id)
-            .map(String::as_str)
-            .filter(|text| !text.is_empty())
+        language.get(id)
     }
 
     /// The language-file timestamp from key `000` (`_r_locale_getversion`).
@@ -868,23 +892,23 @@ impl Labels {
     }
 
     fn from_section(language: &LanguageStrings, selection: LanguageSelection) -> Self {
-        let localized_count = language
+        // Both the label table and the catalog iterate in ascending ID order.
+        let mut localized = language
             .entries
             .iter()
-            .filter(|(id, text)| {
-                (STRING_ID_FIRST..=STRING_ID_LAST).contains(id) && !text.is_empty()
+            .filter(|(id, range)| {
+                (STRING_ID_FIRST..=STRING_ID_LAST).contains(id) && !range.is_empty()
             })
-            .count();
-        let localized = |id: u16| {
-            language
-                .entries
-                .get(&id)
-                .map(String::as_str)
-                .filter(|text| !text.is_empty())
-        };
+            .peekable();
+        let mut localized_count = 0;
         let strings = std::array::from_fn(|index| {
             let id = STRING_ID_FIRST + index as u16;
-            localized(id)
+            localized
+                .next_if(|(key, _)| *key == id)
+                .map(|(_, range)| {
+                    localized_count += 1;
+                    &language.text[range.clone()]
+                })
                 .or_else(|| preview_region_translation(&language.name, id))
                 .or_else(|| english_string(id))
                 .map(str::to_owned)
@@ -896,8 +920,8 @@ impl Labels {
             strings,
             #[cfg(feature = "gui")]
             threshold_localized: [
-                localized(ids::IDS_TRAY_POPUP_2).is_some(),
-                localized(ids::IDS_AUTOREDUCTENABLE_CHK).is_some(),
+                language.get(ids::IDS_TRAY_POPUP_2).is_some(),
+                language.get(ids::IDS_AUTOREDUCTENABLE_CHK).is_some(),
             ],
         }
     }
@@ -1947,6 +1971,26 @@ mod tests {
         assert_eq!(labels.get(ids::IDS_CLEAN), Some("First"));
         assert_eq!(labels.get(ids::IDS_UPDATE_YES), Some("Second section"));
         assert_eq!(labels.localized_count(), 2);
+    }
+
+    #[test]
+    fn unsorted_unicode_entries_keep_first_values_and_catalog_equality() {
+        let catalog = LocaleCatalog::parse(
+            "[Test]\n999=末尾🌎\n086=\n017=  Привет=мир  \n[Test]\n086=ignored\n000=42\n001=آغاز\n",
+        );
+        let sorted = LocaleCatalog::parse(
+            "[Test]\n000=42\n001=آغاز\n017=  Привет=мир  \n086=\n999=末尾🌎\n",
+        );
+        assert_eq!(catalog, sorted);
+        assert_eq!(catalog.language_version("Test"), Some("42"));
+        assert_eq!(catalog.raw_string("Test", 1), Some("آغاز"));
+        assert_eq!(catalog.raw_string("Test", 17), Some("  Привет=мир  "));
+        assert_eq!(catalog.raw_string("Test", 86), None);
+        assert_eq!(catalog.raw_string("Test", 999), Some("末尾🌎"));
+        let labels = catalog.select(Some("Test"));
+        assert_eq!(labels.localized_count(), 2);
+        assert_eq!(labels.get(86), english_string(86));
+        assert_eq!(labels.get(999), None);
     }
 
     #[test]

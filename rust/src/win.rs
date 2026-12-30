@@ -2059,16 +2059,25 @@ pub struct VolumeFlushReport {
 }
 
 impl VolumeFlushReport {
-    /// Aggregate NTSTATUS as returned by `_app_flushvolumecache` (first volume
-    /// open/flush error wins over an enumeration error).
+    /// The first volume open/flush error wins over an enumeration error.
+    /// A failed Win32 call with no last-error code yields `STATUS_UNSUCCESSFUL`.
     pub fn status(&self) -> NtStatus {
         if let Some(error) = self.first_error {
             error
         } else if let Some(error) = self.enumeration_error {
-            ntstatus_from_win32(error.code())
+            volume_error_status(error)
         } else {
             STATUS_SUCCESS
         }
+    }
+}
+
+// Only called after a volume API explicitly failed. A missing last-error
+// code cannot turn that failure into a successful region.
+fn volume_error_status(error: Win32Error) -> NtStatus {
+    match error.code() {
+        ERROR_SUCCESS => STATUS_UNSUCCESSFUL,
+        code => ntstatus_from_win32(code),
     }
 }
 
@@ -2097,7 +2106,7 @@ fn flush_enumerated_volumes<V>(
             Ok(volume) => volume,
             Err(error) => {
                 report.open_failures += 1;
-                record_first_error(&mut report, ntstatus_from_win32(error.code()));
+                record_first_error(&mut report, volume_error_status(error));
                 continue;
             }
         };
@@ -3406,6 +3415,45 @@ mod tests {
             },
         );
         assert_eq!(report.status(), ntstatus_from_win32(write_protected.code()));
+    }
+
+    #[test]
+    fn volume_scan_open_failure_without_last_error_is_still_the_first_failure() {
+        let mut paths = [
+            Ok(r"\\?\Volume{00000000-0000-0000-0000-000000000001}\".to_owned()),
+            Ok(r"\\?\Volume{00000000-0000-0000-0000-000000000002}\".to_owned()),
+            Err(Win32Error(ERROR_ACCESS_DENIED)),
+        ]
+        .into_iter();
+        let report = flush_enumerated_volumes(
+            || paths.next(),
+            |path| {
+                if path.ends_with("1}") {
+                    Err(Win32Error(ERROR_SUCCESS))
+                } else {
+                    Ok(())
+                }
+            },
+            |_| STATUS_SUCCESS,
+        );
+        assert_eq!(report.volumes_seen, 2);
+        assert_eq!(report.open_failures, 1);
+        assert_eq!(report.volumes_flushed, 1);
+        assert_eq!(report.first_error, Some(STATUS_UNSUCCESSFUL));
+        assert_eq!(report.enumeration_error, Some(Win32Error(ERROR_ACCESS_DENIED)));
+        assert_eq!(report.status(), STATUS_UNSUCCESSFUL);
+    }
+
+    #[test]
+    fn volume_scan_enumeration_failure_without_last_error_is_not_an_empty_scan() {
+        let mut paths = [Err(Win32Error(ERROR_SUCCESS))].into_iter();
+        let report = flush_enumerated_volumes(
+            || paths.next(),
+            |_| -> Result<(), Win32Error> { panic!("no enumerated volume") },
+            |_| panic!("no opened volume"),
+        );
+        assert_eq!(report.enumeration_error, Some(Win32Error(ERROR_SUCCESS)));
+        assert_eq!(report.status(), STATUS_UNSUCCESSFUL);
     }
 
     #[test]

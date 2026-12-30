@@ -21,6 +21,7 @@
 use crate::output::format_bytes_size;
 use crate::g2_timer::{SnapshotKind, TimerCycle, TimerMode};
 use crate::status::{MemoryMetrics, MemoryMonitor, MemorySnapshot, MetricHistory, Reading, Sample};
+use std::sync::OnceLock;
 
 /// `NOTIFYICONDATAW.szTip` is 128 WCHAR including the terminator.
 pub const TOOLTIP_MAX_UNITS: usize = 127;
@@ -819,9 +820,9 @@ struct InstalledIcon {
 /// Pure icon/tray presenter. Owns the displayed values, the desired
 /// [`IconKey`]/[`Tooltip`], the last accepted shell state and the retry state.
 ///
-/// The host calls [`TrayPresenter::observe`] with each fresh snapshot, applies
-/// the returned [`RowDiff`] to the list view, then calls
-/// [`TrayPresenter::flush`] with monotonic time and its [`TraySink`].
+/// The desktop uses [`TrayPresenter::observe_cycle`] and renders the shared
+/// monitor directly. Only list-view clients need the nine formatted rows or
+/// the [`RowDiff`] returned by [`TrayPresenter::observe`].
 #[derive(Clone, Debug)]
 pub struct TrayPresenter {
     settings: IconSettings,
@@ -830,7 +831,7 @@ pub struct TrayPresenter {
     values: TrayValues,
     key: IconKey,
     tooltip: Tooltip,
-    rows: ListRows,
+    rows: OnceLock<ListRows>,
     visible: bool,
     accepted: Option<InstalledIcon>,
     /// An HICON the shell has not accepted yet (retry or TaskbarCreated
@@ -854,7 +855,6 @@ impl TrayPresenter {
         let values = TrayValues::default();
         let key = IconKey::from_settings(&settings, values.physical_percent());
         let tooltip = Tooltip::from_values(&labels, &values);
-        let rows = ListRows::from_values(&labels, &values);
         Self {
             settings,
             labels,
@@ -862,7 +862,7 @@ impl TrayPresenter {
             values,
             key,
             tooltip,
-            rows,
+            rows: OnceLock::new(),
             visible: true,
             accepted: None,
             pending_icon: None,
@@ -901,10 +901,14 @@ impl TrayPresenter {
         &self.tooltip
     }
 
-    /// Desired list rows, recomputed after `observe`/`set_labels`.
+    /// Current list rows, formatted only on demand.
     #[must_use]
     pub fn rows(&self) -> &ListRows {
-        &self.rows
+        self.rows.get_or_init(|| ListRows::from_values(&self.labels, &self.values))
+    }
+
+    fn take_rows(&mut self) -> ListRows {
+        self.rows.take().unwrap_or_else(|| ListRows::from_values(&self.labels, &self.values))
     }
 
     /// Whether the tray icon is wanted. Initially true; set false for a hidden
@@ -949,18 +953,21 @@ impl TrayPresenter {
     /// Returns `true` if the [`IconKey`] changed, i.e. a new HICON is needed.
     #[must_use]
     pub fn set_settings(&mut self, settings: IconSettings) -> bool {
+        let next = IconKey::from_settings(&settings, self.icon_percent());
+        let changed = self.key != next;
         self.settings = settings;
-        let previous = self.key.clone();
-        self.recompute_key();
-        self.key != previous
+        self.key = next;
+        changed
     }
 
     /// Replace the localised labels. Returns which of the nine rows changed
     /// (only unavailable rows depend on the `unknown` placeholder).
     #[must_use]
     pub fn set_labels(&mut self, labels: TooltipLabels) -> RowDiff {
+        let old = (self.labels.unknown != labels.unknown).then(|| self.take_rows());
         self.labels = labels;
-        self.update_text()
+        self.update_tooltip();
+        old.map_or(RowDiff::EMPTY, |rows| rows.diff(self.rows()))
     }
 
     /// Show or hide the tray icon. On exit call `set_visible(false)` and
@@ -974,9 +981,15 @@ impl TrayPresenter {
     /// whose text or colour percent changed since the previous call.
     #[must_use]
     pub fn observe(&mut self, snapshot: &MemorySnapshot) -> RowDiff {
-        self.values.observe(snapshot);
+        let mut next = self.values;
+        if !next.observe(snapshot) {
+            return RowDiff::EMPTY;
+        }
+        let old = self.take_rows();
+        self.values = next;
         self.recompute_key();
-        self.update_text()
+        self.update_tooltip();
+        old.diff(self.rows())
     }
 
     /// Shared, read-only view. Rendering a window or tooltip never performs
@@ -1023,25 +1036,25 @@ impl TrayPresenter {
         }
         // A successful empty pagefile replaces any prior percentage. A
         // failed read keeps the last value with its own stale indication.
-        self.values = TrayValues {
+        let next = TrayValues {
             physical: self.monitor.physical.value().and_then(TrayMetric::from_value),
             pagefile: self.monitor.pagefile.value().and_then(TrayMetric::from_value),
             system_cache: self.monitor.system_cache.value().and_then(TrayMetric::from_value),
         };
+        if self.values != next {
+            self.rows.take();
+            self.values = next;
+        }
         self.recompute_key();
-        let _ = self.update_text();
+        self.update_tooltip();
     }
 
-    fn update_text(&mut self) -> RowDiff {
+    fn update_tooltip(&mut self) {
         self.tooltip = if self.monitor.physical.latest().is_some() {
             Tooltip::from_monitor(&self.labels, &self.monitor)
         } else {
             Tooltip::from_values(&self.labels, &self.values)
         };
-        let next = ListRows::from_values(&self.labels, &self.values);
-        let diff = RowDiff::between(&self.rows, &next);
-        self.rows = next;
-        diff
     }
 
     /// Explorer was (re)started: it forgot the icon. Clear the retry count and
@@ -1152,10 +1165,16 @@ impl TrayPresenter {
         }
     }
 
-    fn recompute_key(&mut self) {
+    fn icon_percent(&self) -> Option<u32> {
         let fresh = self.monitor.physical.stale_age_ms(self.monitor.now_ms).is_none();
-        let percent = self.values.physical_percent().filter(|_| fresh);
-        self.key = IconKey::from_settings(&self.settings, percent);
+        self.values.physical_percent().filter(|_| fresh)
+    }
+
+    fn recompute_key(&mut self) {
+        let percent = self.icon_percent();
+        if self.key.percent != percent {
+            self.key = IconKey::from_settings(&self.settings, percent);
+        }
     }
 
     fn reset_retry(&mut self) {
@@ -1617,6 +1636,55 @@ mod tests {
         let before = values;
         assert!(!values.observe(&snap(Reading::Unavailable, Reading::Unavailable, Reading::Unavailable)));
         assert_eq!(values, before);
+    }
+
+    #[test]
+    fn monitor_keeps_rows_lazy_and_list_clients_get_exact_diffs() {
+        let mut p = TrayPresenter::default();
+        let mode = TimerMode::WindowVisible;
+        p.observe_light(full(42).sample(), mode, 0);
+        assert!(p.rows.get().is_none());
+        let old = p.rows().clone();
+        let mut next = full(42);
+        next.physical = metric(42, 4 * GIB, 8 * GIB);
+        next.observed_at_ms = 250;
+        p.observe_light(next.sample(), mode, 250);
+        assert_eq!(p.key().percent, Some(42));
+        assert!(p.rows.get().is_none());
+        assert_eq!(old.diff(p.rows()).bits(), 1 << 1);
+        p.observe_light(full(42).sample(), mode, 300);
+        assert!(p.rows.get().is_none());
+        let diff = p.set_labels(TooltipLabels { unknown: "—".into(), ..Default::default() });
+        assert_eq!(diff.bits(), 0b111_111_000);
+        assert_eq!(p.rows().as_array()[3].text, "—");
+        let old = p.rows().clone();
+        let diff = p.observe(&next);
+        assert_eq!(diff, old.diff(p.rows()));
+        assert_eq!(diff.bits(), 0b111_111_010);
+        assert_eq!(p.observe(&next), RowDiff::EMPTY);
+        assert_eq!(p.rows(), &ListRows::from_values(p.labels(), &p.values()));
+        assert!(p.set_settings(IconSettings::for_dpi(192)));
+        assert_eq!(p.key().dpi, 192);
+        assert!(!p.set_settings(IconSettings::for_dpi(192)));
+    }
+
+    #[test]
+    fn resume_and_recovery_only_change_freshness_for_equal_samples() {
+        let mut p = TrayPresenter::default();
+        let mode = TimerMode::WindowVisible;
+        let mut data = full(42);
+        p.observe_light(data.sample(), mode, 0);
+        let rows = p.rows().clone();
+        let fresh = p.tooltip().clone();
+        p.note_resume(10);
+        assert_eq!(p.key().percent, None);
+        assert_ne!(p.tooltip(), &fresh);
+        assert_eq!(p.rows.get(), Some(&rows));
+        data.observed_at_ms = 100;
+        p.observe_light(data.sample(), mode, 100);
+        assert_eq!(p.key().percent, Some(42));
+        assert_eq!(p.tooltip(), &fresh);
+        assert_eq!(p.rows.get(), Some(&rows));
     }
 
     #[test]
